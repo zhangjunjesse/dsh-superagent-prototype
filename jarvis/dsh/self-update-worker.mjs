@@ -150,7 +150,7 @@ export async function verifyService(home, release, started, expectRoot, deps = {
   const {
     paths = resolveRuntimePaths(home), isPidAlive = defaultIsPidAlive, fetchImpl = globalThis.fetch,
     expectedChildren = [], recovering = false,
-    verifyTimeoutMs = 60_000, releaseTimeoutMs = Math.min(30_000, verifyTimeoutMs),
+    verifyTimeoutMs = 60_000, releaseTimeoutMs = deps.verifyTimeoutMs !== undefined ? Math.min(30_000, verifyTimeoutMs) : 180_000,
     minSoakMs = 10_000, pollMs = 300, delay: sleep = delay, now = () => performance.now(),
   } = deps;
   const { pid } = started;
@@ -265,7 +265,7 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
     startService, stopService, inspectState, createPrecisionBackup, restorePrecisionBackup, atomicSwitchReleaseLink,
     pruneOldReleasesAndBackups, delay, fetchImpl: globalThis.fetch, isPidAlive: defaultIsPidAlive,
     probePort: defaultProbePort, pollMs: 300, maxProbeAgeMs: 4000, candidateGraceMs: 30_000,
-    verifyTimeoutMs: 60_000, ...deps,
+    ...deps,
   };
   const unlock = acquireUpdateLock(home);
   let tx, profile, runtimePaths, oldOwner, nodePath, candidate, launcher, stopped = false, switching = false;

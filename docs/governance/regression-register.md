@@ -812,3 +812,11 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
   3. `jarvis/process-runtime/manager.mjs` 与 `jarvis/dsh/self-update-worker.mjs`：`#startVerification` 异常分支保留已有 `item.error` 并补落盘新错误；`rootRunning` 与 `childReadiness` 透传脱敏后的 `error` / `startup.error` 明细，不再在退回时丢弃具体启动报错。
   4. `src/process-runtime/runtime.ts`、`jarvis/dsh/self-update-stage.mjs` 与 `scripts/self-update-stage.mjs`：新增纯只读 `checkStoredStartupPrompts`（复用 `verificationDatabase` 的只读与侧文件门禁、`settings()` 只读适配，并按 `OriginalProcess` 镜像规则将 `sj-qa-verifier`/`sj-quality-reviewer` 匹配至 `'read-verify'`）及 `checkLiveHomeCompatibility`（校验 `original-adoption.json`、`HealthInspector` SQLite/工作区/技能、`root` 与运行中子部门提示词兼容），在打包阶段即拦截不兼容，并将已停止旧版部门的自定义提示词差异列为脱敏提示。
 - **独立复查结果**：Gemini Pro 两轮只读盲审：首轮检出 3 项 P1 与 6 项 P2；已修复全部 3 项 P1 及 5 项 P2（保留离线 `HealthInspector` 不接宿主机扩展目录的 fail-closed 边界），第二轮正式签收 **`APPROVED`**（0 P0 / 0 P1 / 2 非阻塞 P2）。
+
+## 2026-12-30 · 大库首次迁移释放超时与 v2 首次启动退回兼容防线
+
+- **现象与实单证据**：PR #63 在在线 4318 实单切换（交易 `88fafba3`，冷备 `backup-88fafba3`）中，`root` 于 1.74 秒完成启动并通过 10 秒 `verifying`，但 `releasing` 阶段因 `startLogs()` 对 276 MB `operation-logs.sqlite` 执行首次 v2 索引迁移耗时约 39 秒，超过 30 秒释放超时导致回退；二次恢复阶段又因首次启动已执行确定性数据库初始化被误拦为 `SELF_UPDATE_NEWER_RECORDS`。
+- **永久防线**：
+  1. `jarvis/dsh/self-update-worker.mjs`：`runUpdateTransaction` 移除硬编码 `verifyTimeoutMs: 60_000`；`verifyService` 未显式传入 `verifyTimeoutMs` 时将默认 `releaseTimeoutMs` 放宽至 `180_000`（显式传入时仍保留 `Math.min(30_000, verifyTimeoutMs)` 上限）。
+  2. `jarvis/dsh/self-update.mjs`：`attachStoreReplay` 基于隔离副本 `store-replay.sqlite` 运行 `Store` 复现 `work_matter_links`、`matter_decisions_projection` 与 `worker_decision_events` 的确定性回填并按 `EXCEPT` 比对；`matter_attestation_key` 仅在冷备无此表、库中至多 1 行有效 32 字节密钥且 `attestationDependents` 全空时放行，轮换或关联写入即拒绝；`nativeStartupEvent` 配合单遍顶层及直属 `event` 键去重扫描（`hasUniqueTopLevelKeys`）、`Number.isInteger`/`bigint` 序号校验、`isNativeEvents` 跨表对称守卫与 `inspect` 的 `projected = false` 参数，仅忽略原生宿主启动 `restored` 信封与 `session/title` 事件，继续拦截普通事件、重复键、畸形 JSON 及网关 `events` 跨模式修改。
+- **独立复查**：Gemini Pro 三轮只读盲审，第 3 轮正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。

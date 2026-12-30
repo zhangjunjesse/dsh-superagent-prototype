@@ -1569,6 +1569,7 @@ const historyFilters = new Map([
   ['bridge_state', ['key', "key = 'legacy_seen'"]],
   ['slot_leases', ['status', "status = 'recovery-required'"]],
   ['hub_operations', ['kind', "kind IN ('land','writeback','undo')"]],
+  ['events', ['seq', 'NOT native_startup_event(seq, value)']],
 ]);
 
 function historyConflict(name) {
@@ -1638,49 +1639,218 @@ function materialHistoryJoin(db, fields, values) {
   return join;
 }
 
-function attachReplacementHistory(db, snapshot) {
-  // Both startup rules need a resolved block and a recorded requirement.
-  if (!historyColumns(db, 'saved', 'material_turn_blocks').has('resolved_by_message_id') ||
-      !historyColumns(db, 'saved', 'matter_constraints').size ||
-      !db.prepare('SELECT 1 FROM saved.material_turn_blocks WHERE resolved_by_message_id IS NOT NULL LIMIT 1').get()) {
-    return false;
-  }
+const replayTables = new Set(['material_rule_replacements', 'work_matter_links', 'matter_decisions_projection', 'worker_decision_events']);
+const attestationDependents = [
+  'matter_constraints', 'material_dispatches', 'material_rule_replacements',
+  'material_turn_blocks', 'material_turn_joins', 'material_turn_cursors',
+  'material_reuse_proofs', 'matter_authorizations', 'autonomy_grants',
+  'autonomy_charges', 'autonomy_pending', 'work_control_outbox', 'release_approvals',
+];
 
-  // Reuse Store's exact matching and ambiguous-filename parser. Seed only
-  // its two inputs from the verified private snapshot, without copying any
-  // triggers or letting Store migrate either side of the comparison.
-  const replay = join(dirname(snapshot), 'replacement-history.sqlite');
-  const seed = new DatabaseSync(replay);
+function skipJsonWs(raw, index) {
+  let i = index;
+  while (i < raw.length) {
+    const code = raw.charCodeAt(i);
+    if (code !== 32 && code !== 9 && code !== 10 && code !== 13) break;
+    i += 1;
+  }
+  return i;
+}
+
+function readJsonStringToken(raw, start) {
+  if (raw.charCodeAt(start) !== 34) return null;
+  let i = start + 1;
+  while (i < raw.length) {
+    const code = raw.charCodeAt(i);
+    if (code === 92) {
+      i += 2;
+      continue;
+    }
+    if (code === 34) {
+      return { value: JSON.parse(raw.slice(start, i + 1)), end: i + 1 };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function skipJsonValue(raw, start) {
+  const i = skipJsonWs(raw, start);
+  if (i >= raw.length) return -1;
+  const code = raw.charCodeAt(i);
+  if (code === 34) {
+    let j = i + 1;
+    while (j < raw.length) {
+      const ch = raw.charCodeAt(j);
+      if (ch === 92) {
+        j += 2;
+        continue;
+      }
+      if (ch === 34) return j + 1;
+      j += 1;
+    }
+    return -1;
+  }
+  if (code === 123 || code === 91) {
+    let j = i;
+    let depth = 0;
+    while (j < raw.length) {
+      const ch = raw.charCodeAt(j);
+      if (ch === 34) {
+        j += 1;
+        while (j < raw.length) {
+          const inner = raw.charCodeAt(j);
+          if (inner === 92) {
+            j += 2;
+            continue;
+          }
+          if (inner === 34) break;
+          j += 1;
+        }
+        if (j >= raw.length) return -1;
+        j += 1;
+        continue;
+      }
+      if (ch === 123 || ch === 91) depth += 1;
+      else if (ch === 125 || ch === 93) {
+        depth -= 1;
+        if (depth === 0) return j + 1;
+        if (depth < 0) return -1;
+      }
+      j += 1;
+    }
+    return -1;
+  }
+  let j = i;
+  while (j < raw.length) {
+    const ch = raw.charCodeAt(j);
+    if (ch === 44 || ch === 125 || ch === 93 || ch === 32 || ch === 9 || ch === 10 || ch === 13) break;
+    j += 1;
+  }
+  return j > i ? j : -1;
+}
+
+function hasUniqueTopLevelKeys(raw, start = 0) {
+  let i = skipJsonWs(raw, start);
+  if (raw.charCodeAt(i) !== 123) return null;
+  i = skipJsonWs(raw, i + 1);
+  const seen = new Set();
+  const ranges = new Map();
+  if (raw.charCodeAt(i) === 125) return { ranges, end: i + 1 };
+  while (i < raw.length) {
+    const keyToken = readJsonStringToken(raw, i);
+    if (!keyToken || seen.has(keyToken.value)) return null;
+    seen.add(keyToken.value);
+    i = skipJsonWs(raw, keyToken.end);
+    if (raw.charCodeAt(i) !== 58) return null;
+    const valStart = skipJsonWs(raw, i + 1);
+    ranges.set(keyToken.value, valStart);
+    const valEnd = skipJsonValue(raw, valStart);
+    if (valEnd < 0) return null;
+    i = skipJsonWs(raw, valEnd);
+    const sep = raw.charCodeAt(i);
+    if (sep === 44) {
+      i = skipJsonWs(raw, i + 1);
+      continue;
+    }
+    if (sep === 125) return { ranges, end: i + 1 };
+    return null;
+  }
+  return null;
+}
+
+function nativeStartupEvent(seq, raw) {
+  if (!(typeof seq === 'number' ? Number.isInteger(seq) : typeof seq === 'bigint') || typeof raw !== 'string') return 0;
   try {
-    seed.prepare('ATTACH DATABASE ? AS source').run(snapshot);
-    seed.exec(`CREATE TABLE matter_constraints AS SELECT * FROM source.matter_constraints;
-      CREATE TABLE material_turn_blocks AS SELECT * FROM source.material_turn_blocks`);
-  } finally { seed.close(); }
-  const { Store } = createRequire(import.meta.url)('../store.mjs');
-  new Store(replay).close();
-  db.prepare('ATTACH DATABASE ? AS replay').run(replay);
-  return true;
+    // Reject duplicate JSON object keys (including \uXXXX escapes) on the root envelope
+    // and direct event object without scanning inside restored.events[] payloads or strings.
+    const root = hasUniqueTopLevelKeys(raw);
+    if (!root) return 0;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0;
+    if (typeof parsed.sessionId !== 'string' || !parsed.sessionId) return 0;
+    if (parsed.kind === 'restored') return Array.isArray(parsed.events) ? 1 : 0;
+    if (parsed.kind !== 'event') return 0;
+    const eventPos = root.ranges.get('event');
+    if (eventPos === undefined || !hasUniqueTopLevelKeys(raw, eventPos)) return 0;
+    return parsed.event?.type === 'session/title' ? 1 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function attachStoreReplay(db, snapshot, triggerTable) {
+  // Reuse Store's exact normalization, link/decision backfill, and replacement
+  // matching on a private scratch copy isolated from both backup and live DBs.
+  try {
+    const hasSettings = ['id', 'revision', 'value'].every(column => historyColumns(db, 'saved', 'settings').has(column));
+    const hasReplacements = historyColumns(db, 'saved', 'material_turn_blocks').has('resolved_by_message_id') &&
+      historyColumns(db, 'saved', 'matter_constraints').size > 0 &&
+      !!db.prepare('SELECT 1 FROM saved.material_turn_blocks WHERE resolved_by_message_id IS NOT NULL LIMIT 1').get();
+    if (!hasSettings && !hasReplacements) return false;
+
+    const replay = join(dirname(snapshot), 'store-replay.sqlite');
+    const seed = new DatabaseSync(replay);
+    try {
+      seed.prepare('ATTACH DATABASE ? AS source').run(snapshot);
+      if (hasSettings) {
+        seed.exec(`CREATE TABLE settings (id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, value TEXT NOT NULL);
+          INSERT INTO settings(id, revision, value) SELECT id, revision, value FROM source.settings;`);
+      }
+      if (hasReplacements) {
+        seed.exec(`CREATE TABLE matter_constraints AS SELECT * FROM source.matter_constraints;
+          CREATE TABLE material_turn_blocks AS SELECT * FROM source.material_turn_blocks;`);
+      }
+    } finally { seed.close(); }
+    const { Store } = createRequire(import.meta.url)('../store.mjs');
+    new Store(replay).close();
+    db.prepare('ATTACH DATABASE ? AS replay').run(replay);
+    return true;
+  } catch {
+    throw historyConflict(triggerTable);
+  }
 }
 
 function checkHistoryRows(db, snapshot) {
+  db.function('native_startup_event', { deterministic: true }, nativeStartupEvent);
   const tables = db.prepare(`SELECT lower(name) AS name FROM main.sqlite_schema WHERE type='table'
     UNION SELECT lower(name) FROM saved.sqlite_schema WHERE type='table'`).all();
+  let replayed;
   for (const { name } of tables) {
     if (!protectedHistory.has(name)) continue;
     const [key, predicate] = historyFilters.get(name) ?? [];
-    const inspect = schema => {
-      const fields = historyColumns(db, schema, name);
-      const filter = key && fields.has(key) ? ' WHERE ' + predicate : '';
+    const filterApplies = (schemaFields, otherFields, projected = true) => {
+      if (!key || (!schemaFields.has(key) && (!projected || otherFields?.get(key)?.dflt_value == null))) return false;
+      if (name !== 'events') return true;
+      const isNativeEvents = fields => fields.has('seq') && fields.has('value') && !fields.has('id') && !fields.has('semantic_key');
+      return isNativeEvents(schemaFields) && (!otherFields?.size || isNativeEvents(otherFields));
+    };
+    const inspect = (schema, fields, otherFields) => {
+      const filter = filterApplies(fields, otherFields, false) ? ' WHERE ' + predicate : '';
       const from = `FROM ${schema}."${name}" AS j`;
       const populated = fields.size > 0 && !!db.prepare('SELECT 1 ' + from + filter + ' LIMIT 1').get();
       return { fields, from, populated };
     };
-    const live = inspect('main');
-    let saved = inspect('saved');
+    const liveFields = historyColumns(db, 'main', name);
+    const savedFields = historyColumns(db, 'saved', name);
+    const live = inspect('main', liveFields, savedFields);
+    let saved = inspect('saved', savedFields, liveFields);
+    if (name === 'matter_attestation_key' && !saved.fields.size) {
+      let stats, hasDeps;
+      try {
+        stats = live.fields.has('id') && live.fields.has('value')
+          ? db.prepare("SELECT count(*) AS count, sum(CASE WHEN typeof(id) = 'integer' AND id = 1 AND typeof(value) = 'blob' AND length(value) = 32 THEN 1 ELSE 0 END) AS valid FROM main.matter_attestation_key").get()
+          : null;
+        hasDeps = attestationDependents.some(dep =>
+          historyColumns(db, 'main', dep).size > 0 && !!db.prepare(`SELECT 1 FROM main."${dep}" LIMIT 1`).get());
+      } catch { throw historyConflict(name); }
+      if (stats && (!stats.count || (stats.count === 1 && stats.valid === 1)) && !hasDeps) continue;
+      throw historyConflict(name);
+    }
     // Store only backfills on first creation. Compare even an empty live
-    // table against that result so deleting every replacement is detected.
-    if (name === 'material_rule_replacements' && !saved.fields.size && attachReplacementHistory(db, snapshot)) {
-      saved = inspect('replay');
+    // table against that result so deleting every backfilled row is detected.
+    if (replayTables.has(name) && !saved.fields.size && (replayed ??= attachStoreReplay(db, snapshot, name))) {
+      saved = inspect('replay', historyColumns(db, 'replay', name), liveFields);
     }
     if (!live.populated && !saved.populated) continue;
     if (!live.fields.size || !saved.fields.size) throw historyConflict(name);
@@ -1694,7 +1864,7 @@ function checkHistoryRows(db, snapshot) {
       const columns = fields.map(field => `${values.get(field)} AS ${quote(field)}`).join(', ');
       // Apply a newly introduced filter column (e.g. slot_leases.status)
       // after projecting its default. Keep all rows if the key is unknown.
-      const filter = key && (available.has(key) || other.fields.get(key)?.dflt_value != null) ? ' WHERE ' + predicate : '';
+      const filter = filterApplies(available, other.fields) ? ' WHERE ' + predicate : '';
       return `SELECT ${projection}, count(*) FROM (SELECT ${columns} ${from})${filter} GROUP BY ${projection}`;
     };
     // Compare canonical multisets in SQLite. Both additions and deletions
