@@ -13,7 +13,9 @@ import type { TriggerContext } from '../sources/kind.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
-import type { Effects } from './effects.ts'
+import { Later, type Effects } from './effects.ts'
+import { type DeterministicAdmission, internalTaskRiskInput } from '../process-runtime/deterministic-admission.ts'
+import { evaluateTaskRiskProfile } from './scoped-router.ts'
 import type { TaskMaterialRequirement } from '../process-runtime/task-materials.ts'
 
 const nameLimit = 32
@@ -114,6 +116,8 @@ export class MasterAssessor implements Assessor {
   /** Per-evaluation read caches and thread contexts, keyed by `evalId`. */
   private readonly evals = new Map<string, EvalReads>()
   private readonly controller = new AbortController()
+  private deterministicAdmission?: DeterministicAdmission
+  private readonly cards = new Map<string, Promise<Record<string, unknown> | undefined>>()
   /** Registers the handler that relays each Eval's candidate card, which a link lookup may delay for seconds. */
   constructor(private readonly host: AssessorHost) {
     // Start the evaluation deadline only after the main Session receives the candidate card, so a busy Session does not consume evaluation time.
@@ -121,9 +125,37 @@ export class MasterAssessor implements Assessor {
       const candidate = this.host.engine.candidate(triggerId)
       if (candidate?.evalId !== evalId) return
       if (interrupted) return this.host.resumeAssessment?.(triggerId, evalId, interrupted.threadKey, interrupted.turn)
-      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
+      const card = await this.prepareCandidate(candidate)
+      if (!card || !this.live(evalId, candidate.triggers[0]!)) return
+      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...card }))
       this.host.engine.candidateDelivered(evalId)
     }, { limit: () => host.paused() ? 0 : 4 })
+  }
+  /** Installed only by a live organization owner. Standalone Sources have no delegation authority. */
+  bindDeterministicAdmission(owner: DeterministicAdmission): void {
+    if (this.deterministicAdmission === owner) return
+    owner.bindPlanReview()
+    this.deterministicAdmission = owner
+  }
+  /** A retry and the durable effect must share the same catalog inspection and decision. */
+  prepareCandidate(candidate: Candidate): Promise<Record<string, unknown> | undefined> {
+    const { evalId } = candidate
+    const existing = this.cards.get(evalId)
+    if (existing) return existing
+    const pending = this.inspectCandidate(candidate).finally(() => this.cards.delete(evalId))
+    this.cards.set(evalId, pending)
+    return pending
+  }
+  private async inspectCandidate(candidate: Candidate) {
+    // This is also the original host's live catalog refresh. An empty list of ready
+    // targets cannot establish that the organization has no configured children.
+    const card = await this.host.candidateCard(candidate)
+    const trigger = candidate.triggers[0]!
+    if (!this.live(candidate.evalId, trigger)) return
+    if (this.controller.signal.aborted || this.host.paused()) throw new Later('接单已暂停，恢复后会继续处理。')
+    if (this.deterministicAdmission?.accept(candidate, this.host.selectTarget)) return
+    const input = internalTaskRiskInput(trigger)
+    return input ? { ...card, risk_profile: evaluateTaskRiskProfile(input) } : card
   }
   /** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */
   request(candidate: Candidate): void { this.host.effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) }
@@ -137,7 +169,10 @@ export class MasterAssessor implements Assessor {
   /** Whether `evalId` is still the active evaluation for `trigger`. */
   private live(evalId: string, trigger: Trigger): boolean { return this.host.engine.candidate(trigger.id)?.evalId === evalId }
   /** Drop an Eval's context and reads once it finishes; any running load for it discards its result. */
-  release(evalId: string): void { this.evals.delete(evalId) }
+  release(evalId: string): void {
+    this.evals.delete(evalId)
+    this.deterministicAdmission?.recordRouterDecision(evalId)
+  }
   /** Resolve the active evaluation for a trigger; historical triggers have none, and explicit requests are routed instead. */
   private evalFor(triggerId: string): { candidate: Candidate; trigger: Trigger } {
     const candidate = this.host.engine.candidate(triggerId)

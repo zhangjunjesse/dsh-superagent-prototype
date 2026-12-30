@@ -19,6 +19,15 @@ function ticketRecord(stateDir, ticketId) {
   } finally { db.close(); }
 }
 
+/** The caller has already passed the system API login check. Resolve the
+ * exact conversation or a server-side principal, never the URL's producer. */
+export function authenticatedMaterialConsumer(system, req, artifact) {
+  const grants = system.materialGrants ?? system.manager?.materialGrants;
+  if (typeof grants?.authenticatedConsumer !== 'function')
+    throw new UserError('无法核对当前任务的文件读取权限。', 403);
+  return grants.authenticatedConsumer(req, artifact);
+}
+
 /** Only explicitly registered, existing task files are served, behind the system API's authentication. */
 export async function handleArtifactRequest({ path, req, res, system }) {
   const match = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/artifacts\/([^/]+)\/(.+)$/.exec(path);
@@ -28,13 +37,46 @@ export async function handleArtifactRequest({ path, req, res, system }) {
   try { ticketId = decodeURIComponent(match[2]); fileName = decodeURIComponent(match[3]); }
   catch { throw new UserError('成果地址无效', 400); }
   if (!fileName || fileName.includes('\0') || fileName.includes('\\') || fileName.includes(':') || isAbsolute(fileName)) throw new UserError('成果地址无效', 400);
+  const version = /^@version\/([^/]+)\/([a-f0-9]{64})\/(.+)$/.exec(fileName);
+  // Resolve the authenticated principal in the host, never from an URL parameter. Once enabled,
+  // neither a historical link nor a missing grant can fall through to the old workspace index.
+  const owner = () => system.materialGrants === undefined ? system.manager?.materialGrants : system.materialGrants;
+  const grants = owner(), consumer = system.materialConsumer;
+  if (grants !== undefined || consumer !== undefined) {
+    let handle;
+    try {
+      const artifact = grants.resolveArtifactVersion({ instanceId: match[1], ticketId,
+        assignmentId: version?.[1], bundle: version?.[2], path: version?.[3] ?? fileName });
+      const viewer = () => consumer === undefined
+        ? authenticatedMaterialConsumer(system, req, artifact) : consumer.call(system, req, artifact);
+      const { receiver, ticketId: consumerTicket, assignmentId, grantId } = await viewer();
+      const request = { receiver, ticketId: consumerTicket, assignmentId, artifact, grantId };
+      const grant = grants.authorizeMaterialGrant(request);
+      handle = await open(grant.readOnlyPath, 'r');
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size !== artifact.version.size) throw new UserError('成果版本核验失败', 409);
+      const check = async () => {
+        const active = await viewer();
+        if (owner() !== grants || system.materialConsumer !== consumer || active.receiver !== receiver ||
+            active.ticketId !== consumerTicket || active.assignmentId !== assignmentId || active.grantId !== grantId)
+          throw new UserError('查看权限已改变，请重新打开。', 403);
+        const current = grants.authorizeMaterialGrant({ ...request, grantId: grant.grantId, fd: handle.fd });
+        if (!grant.grantId || current?.grantId !== grant.grantId || current.readOnlyPath !== grant.readOnlyPath)
+          throw new UserError('查看权限已改变，请重新打开。', 403);
+      };
+      await check();
+      return await sendArtifact(req, res, handle, grant.readOnlyPath, stat.size, undefined, check);
+    } catch (error) {
+      if (res.headersSent || error instanceof UserError) throw error;
+      throw new UserError('无法查看这份成果，请核对当前任务和读取权限。', 403);
+    } finally { await handle?.close(); }
+  }
   let item, index;
   try {
     item = system.manager.instance(match[1]);
     index = JSON.parse(await readFile(join(item.config.stateDir, 'task-files.json'), 'utf8'));
   } catch { throw new UserError('未找到此任务成果', 404); }
   const task = index.version === 1 && Object.hasOwn(index.tasks ?? {}, ticketId) ? index.tasks[ticketId] : undefined;
-  const version = /^@version\/([^/]+)\/([a-f0-9]{64})\/(.+)$/.exec(fileName);
   // Even a legacy unversioned link must never expose an unreported edit to a versioned draft.
   const current = task?.currentBundle;
   const registered = version ? task?.versions?.find(artifact => artifact.assignmentId === version[1]
@@ -73,20 +115,29 @@ export async function handleArtifactRequest({ path, req, res, system }) {
     handle = await open(file, 'r');
     const stat = await handle.stat();
     if (!stat.isFile()) throw new UserError('成果不是可下载的文件', 404);
-    const download = new URL(req.url, 'http://localhost').searchParams.get('download') === '1';
-    res.writeHead(200, {
-      'Content-Type': download ? 'application/octet-stream' : (types[extname(file).toLowerCase()] ?? 'application/octet-stream'),
-      'Content-Length': immutable ? immutable.length : stat.size, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
-      'Content-Disposition': `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(basename(file))}`,
-      // Generated HTML must never gain this application's origin or access its authenticated APIs.
-      'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'",
-    });
-    if (req.method === 'HEAD') res.end();
-    else if (immutable) res.end(immutable);
-    else await pipeline(handle.createReadStream({ autoClose: false }), res);
-    return true;
+    return await sendArtifact(req, res, handle, file, stat.size, immutable);
   } catch (error) {
     if (error instanceof UserError || res.headersSent) throw error;
     throw new UserError('成果文件已不存在或暂时无法读取', 404);
   } finally { await handle?.close(); }
+}
+
+async function sendArtifact(req, res, handle, file, size, immutable, check) {
+  const download = new URL(req.url, 'http://localhost').searchParams.get('download') === '1';
+  res.writeHead(200, {
+    'Content-Type': download ? 'application/octet-stream' : (types[extname(file).toLowerCase()] ?? 'application/octet-stream'),
+    'Content-Length': immutable ? immutable.length : size, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
+    'Content-Disposition': `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(basename(file))}`,
+    // Generated HTML must never gain this application's origin or access its authenticated APIs.
+    'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'",
+  });
+  if (req.method === 'HEAD') res.end();
+  else if (immutable) res.end(immutable);
+  else await pipeline(handle.createReadStream({ autoClose: false }), async function* (chunks) {
+    for await (const chunk of chunks) {
+      if (check) await check();
+      yield chunk;
+    }
+  }, res);
+  return true;
 }

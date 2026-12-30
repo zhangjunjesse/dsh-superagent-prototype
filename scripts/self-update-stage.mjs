@@ -28,6 +28,7 @@ try {
     if (values.json) console.log(JSON.stringify(release, null, 2));
     else {
       console.log(`已准备好更新「${release.title}」，尚未切换运行版本。\n版本编号  ${release.releaseId}\n提交  ${release.commit}\n改动文件  ${release.changedFiles.length} 个\n快照目录  ${release.snapshotPath}`);
+      console.log(release.dependencyMode === 'shared' ? '已复用相同版本的依赖。' : '已安装并保存这个版本需要的依赖。');
       if (release.browser.status !== 'passed') console.log(release.browser.status === 'unavailable'
         ? '没有找到 Chrome，未检查浏览器页面。' : '已按要求跳过 Chrome 检查。');
     }

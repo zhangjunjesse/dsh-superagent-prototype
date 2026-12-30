@@ -1,7 +1,11 @@
 /** Word counting and string formatting utilities for IM message limits and templates. */
 const words = new Intl.Segmenter('zh', { granularity: 'word' })
 export const IM_WORDS = 100
-export const NOTE_WORDS = 30
+/** Legacy orchestrator_route parameter only. prompts/dispatch.md and its tool schema
+ * share this limit. Delegation carries the source and requirements independently. */
+const optionalRoutingNoteWords = 30
+/** @deprecated Only retained for the existing orchestrator_route schema and its contract tests. */
+export { optionalRoutingNoteWords as NOTE_WORDS }
 /** Counts word-like segments across Chinese, English, and mixed text, ignoring punctuation. */
 export function wordCount(text: string): number {
   let count = 0

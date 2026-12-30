@@ -1,4 +1,17 @@
 import { UserError } from '../config.mjs';
+import { stripVTControlCharacters } from 'node:util';
+
+// The account and API-key plugins use console.error for their info callback.
+// Match the entire success message so failures mentioning a previous load
+// (including a load followed by an error on the same line) stay on stderr.
+export function isModelListSuccess(line) {
+  const message = stripVTControlCharacters(String(line)).trim();
+  return /^\[(?:dsh-)?llm-[\w.-]+\]\s+(?:loaded \d+ models?(?: from https?:\/\/\S+)?|model listing from https?:\/\/\S+ loaded \d+ model\(s\), skipped \d+ row\(s\))\.?$/i.test(message);
+}
+
+export function classifyPluginLogLevel(line, original = 'error') {
+  return isModelListSuccess(line) ? 'info' : original;
+}
 
 // pi-ai's generic discovery currently drops /models.effort. Keep its execution
 // adapter and update only the explicitly opted-in provider's model descriptors.

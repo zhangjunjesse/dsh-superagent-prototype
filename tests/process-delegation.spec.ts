@@ -28,6 +28,7 @@ type Context = { runtime: ProcessRuntime; call(name: string, args: unknown): Pro
 function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider;
   blockedRouter?: (turn: NativeTurn) => Promise<void> } = {}) {
   const configs = { parent: configuration('parent'), child: configuration('child') }
+  if (options.holdPreparation) configs.child.deterministicPreparation = false
   if (options.parentTools) configs.parent.workerTools = options.parentTools
   const calls: { instance: string; request: ProcessRun }[] = [], transport: DelegationRequest[] = [], stops: string[] = []
   const catalogReads: { instance: string; targets: ProcessRuntimeConfig['delegationTargets'] }[] = []
@@ -604,6 +605,16 @@ describe('single-hop SuperJarvis delegation', () => {
     expect(h.nodes.parent.config.workerTools).toEqual(['read', 'grep'])
     expect(state.delegations.outgoing).toEqual([])
   })
+  it('R3-01 · honors an opaque child’s verifier skill from the live catalog before any submission', async () => {
+    const h = pair()
+    h.configs.parent.delegationTargets![0]!.roleSkills = ['sj-independent-test']
+    await h.nodes.parent.chat({ id: 'verifier-catalog', text: 'Verify the order changes.' })
+    const state = await h.until(value => value.tickets[0]?.assignments.at(-1)?.report?.state === 'blocked')
+    expect(h.nodes.parent.config.delegationTargets![0]!.roleSkills).toEqual(['sj-independent-test'])
+    expect(state.tickets[0]?.assignments.at(-1)?.report?.summary).toContain('拉取请求还没通过检查')
+    expect(state.delegations.outgoing).toEqual([])
+    expect(h.transport).toEqual([])
+  })
   it('rejects a catalog tool change after that child has any actual saved assignment binding', async () => {
     const h = pair({ parentTools: ['read', 'grep'] })
     await h.nodes.parent.chat({ id: 'bound-original', text: 'Read the original bound child marker.' })
@@ -784,7 +795,7 @@ describe('single-hop SuperJarvis delegation', () => {
       const parent = await h.nodes.parent.state(), child = await h.nodes.child.state()
       throw new Error(JSON.stringify({ turns, verified, parentTickets: parent.tickets, childTickets: child.tickets,
         parentDelegations: parent.delegations.outgoing, childDelegations: child.delegations.incoming,
-        nativeErrors: h.nativeErrors }), { cause: error })
+        nativeErrors: h.nativeErrors }, (_, value) => value instanceof Error ? value.stack : value), { cause: error })
     }
     const child = (await h.nodes.child.state()).tickets
     expect(child).toHaveLength(1); expect(child[0]?.inputs.filter(input => input.kind === 'trigger')).toHaveLength(1)

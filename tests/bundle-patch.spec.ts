@@ -30,7 +30,7 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual(['dsh-superagent-jarvis-gateway', 'dsh-superagent-jarvis', 'dsh-superagent-jarvis-panel',
     'dsh-superagent-original-panel', 'dsh-superagent-jarvis-preset', 'dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-worker-preset',
-    'dsh-superagent-router-preset'])
+    'dsh-superagent-worker-child-preset', 'dsh-superagent-router-preset'])
   expect(rows.find(row => row.id === 'dsh-superagent-original-panel')).toMatchObject({
     name: './node_modules/dsh-superagent/jarvis/dsh/superagent-panel/index.mjs', disabled: true,
   })
@@ -39,16 +39,24 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
   }
   expect(rows.find(row => row.id === 'dsh-superagent-jarvis-gateway')?.name).toBe('dsh-superagent/jarvis-gateway')
   const preset = presetOf(rows, WORKER_PRESET)
+  const childPreset = presetOf(rows, 'dsh-superagent-worker-child')
   expect(preset.id).toBe(WORKER_PRESET)
+  expect(childPreset.id).toBe('dsh-superagent-worker-child')
   const plugins = flat(preset.plugins)
+  const childPlugins = flat(childPreset.plugins)
   const named = (name: string) => plugins.filter(row => row.name === name).map(row => row.config)
   expect(named('@deepseek-ai/dsh-bash-sandbox')).toEqual([{ timeoutMs: 60000, maxTimeoutMs: 600000 }])
   expect(named('@deepseek-ai/dsh-pwsh-sandbox')).toEqual([{ timeoutMs: 60000, maxTimeoutMs: 600000 }])
   expect(named('@deepseek-ai/dsh-tool-jobs')).toEqual([{ waitTimeoutMs: 60000, maxWaitTimeoutMs: 600000 }])
   expect(named('@deepseek-ai/dsh-tool-web')).toEqual([expect.objectContaining({ fetch: false })])
-  // Spawned subagents run under standard, whose shell moves a command to the background only after 60 s; forked ones, which would run under
-  // this preset, are left out.
-  expect(named('@deepseek-ai/dsh-tool-subagent')).toEqual([expect.objectContaining({ provider: 'spawn', agentPreset: 'standard' })])
+  // Spawned subagents run under dsh-superagent-worker-child so they share the exact workspace discovery boundaries.
+  expect(named('@deepseek-ai/dsh-tool-subagent')).toEqual([expect.objectContaining({ provider: 'spawn', agentPreset: 'dsh-superagent-worker-child' })])
+  expect(childPlugins.filter(row => row.name === '@deepseek-ai/dsh-skill-filesystem').map(row => row.config)).toEqual([
+    { includeDefaultRoots: false, customSkillDirs: [] },
+  ])
+  expect(childPlugins.filter(row => row.name === '@deepseek-ai/dsh-agent-instructions').map(row => row.config)).toEqual([
+    { maxBytes: 65536, projectRootMarkers: ['.git', '.jarvis-workspace-root'] },
+  ])
   // What a worker needs, and none of what asks a person, presents, plans, changes the profile, schedules, sets goals or runs workflows.
   for (const name of ['@deepseek-ai/dsh-tool-fs', '@deepseek-ai/dsh-tool-fs-search', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-skill',
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-compaction-basic',

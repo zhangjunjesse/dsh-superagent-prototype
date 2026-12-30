@@ -1,19 +1,69 @@
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { types } from 'node:util';
 
-// A private, empty SQLite file provides an OS-released mutex across the host
-// and its business processes. No authority or business data lives in this file.
-// Both critical sections are synchronous. Neither performs IPC or awaits a job.
+export const revisionNames = Object.freeze(['executionEpoch', 'topologyRevision', 'capabilityRevision', 'repoGrantRevision']);
+function scopeKey(scope = {}) {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope) ||
+      Object.keys(scope).some(name => !['instanceId', 'ticketId'].includes(name))) throw new Error('Invalid launch scope');
+  const { instanceId, ticketId } = scope;
+  const fields = ticketId !== undefined ? [instanceId, ticketId] : instanceId !== undefined ? [instanceId] : [];
+  if (fields.some(id => typeof id !== 'string' || !id.trim() || id.includes('\0'))) throw new Error('Invalid launch scope');
+  return JSON.stringify(fields);
+}
+
+// A private SQLite file provides an OS-released mutex across the host and its
+// business processes. Only monotonic invalidations and consumed attempt keys
+// persist. A durable record can never authorize a launch on its own.
 export class LaunchLock {
   constructor(root) {
     const file = join(root, 'operation-launch.sqlite');
     this.db = new DatabaseSync(file);
     chmodSync(file, 0o600);
-    this.db.exec('PRAGMA busy_timeout=1000');
+    this.db.exec(`PRAGMA busy_timeout=1000;
+      PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS launch_revisions(
+        scope TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+        executionEpoch INTEGER NOT NULL DEFAULT 0, topologyRevision INTEGER NOT NULL DEFAULT 0,
+        capabilityRevision INTEGER NOT NULL DEFAULT 0, repoGrantRevision INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS supply_attempts(
+        request TEXT NOT NULL, attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 3),
+        PRIMARY KEY(request,attempt)
+      ) STRICT;`);
+    this.current = this.db.prepare(`SELECT max(paused) AS paused,
+      ${revisionNames.map(name => 'coalesce(sum(' + name + '),0) AS ' + name).join(',')}
+      FROM launch_revisions WHERE scope IN ('[]',?,?)`);
+  }
+  revisions(scope = {}) {
+    const { paused, ...values } = this.current.get(scopeKey({ instanceId: scope.instanceId }), scopeKey(scope));
+    return { ...values, notPausedOrStopped: !paused };
+  }
+  // One autocommit statement serializes with BEGIN IMMEDIATE on every connection.
+  // A resume advances the epoch too. A queued start cannot survive pause/resume.
+  #advance(name, scope, paused) {
+    if (this.db.isTransaction || !revisionNames.includes(name)) throw new Error('Invalid launch change');
+    return this.db.prepare(`INSERT INTO launch_revisions(scope,${name},paused) VALUES(?,1,?)
+      ON CONFLICT(scope) DO UPDATE SET ${name}=${name}+1${paused === undefined ? '' : ',paused=excluded.paused'}
+      RETURNING ${name}`).get(scopeKey(scope), Number(!!paused))[name];
+  }
+  bumpRevision(name, scope) { return this.#advance(name, scope); }
+  pause(scope) { return this.#advance('executionEpoch', scope, true); }
+  resume(scope) { return this.#advance('executionEpoch', scope, false); }
+  consumeSupplyAttempt(action) {
+    const { instanceId, ticketId, decisionId, delegationId, childInstanceId, operation, repoId, headSha, path, attempt } = action;
+    const key = createHash('sha256').update(JSON.stringify([instanceId, ticketId, decisionId, delegationId,
+      childInstanceId, operation, repoId, headSha, path])).digest('hex');
+    // Claim before launch, including across restarts and concurrent hosts.
+    if (this.db.isTransaction || this.db.prepare(`INSERT INTO supply_attempts(request,attempt)
+      SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM supply_attempts WHERE request=? AND attempt>=?)`)
+      .run(key, attempt, key, attempt).changes !== 1)
+      throw new Error('这次补交资料已经处理过，请查看原来的结果。');
   }
   run(action) {
+    if (types.isAsyncFunction(action) || types.isGeneratorFunction(action)) throw new Error('Launch must be synchronous');
     this.db.exec('BEGIN IMMEDIATE');
     try { return action(); }
     finally { this.db.exec('ROLLBACK'); }

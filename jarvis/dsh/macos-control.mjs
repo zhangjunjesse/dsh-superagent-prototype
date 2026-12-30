@@ -12,12 +12,15 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { open, readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  createSafeLogPipe, installRedactingLogFilter, readPrivateLaunchUrl, readServerLogTail, redactServerLog,
+} from './server-log-filter.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '../..');
@@ -57,7 +60,7 @@ export function buildEnv(extra = {}, baseEnv = process.env, nodeExec = process.e
 }
 
 export function redactTokens(text) {
-  return String(text ?? '').replace(/([?&]token=)[A-Za-z0-9_-]+/g, '$1<REDACTED>').replace(/\btoken=[A-Za-z0-9_-]+/g, 'token=<REDACTED>');
+  return redactServerLog(text);
 }
 
 export function validLaunchUrl(value, port = 4318) {
@@ -67,6 +70,10 @@ export function validLaunchUrl(value, port = 4318) {
 }
 
 export async function latestLaunchUrl(homePath, port = 4318) {
+  const owner = readRuntimeRecord(homePath);
+  const url = await readPrivateLaunchUrl(homePath, owner?.pid);
+  if (validLaunchUrl(url, port) && sameRuntimeOwner(owner, readRuntimeRecord(homePath))) return url;
+  // Already-running profiles from before the upgrade only published this line.
   const logPath = join(homePath, 'server.log');
   if (!existsSync(logPath)) return undefined;
   const file = await open(logPath, 'r');
@@ -496,7 +503,7 @@ export async function startService(homePath, deps = {}) {
         loginUrl,
       };
     }
-    throw new ControlError(1, 'launch-unavailable', '服务正在运行，但无法校验登录认证入口，请检查 server.log 后重试。');
+    throw new ControlError(1, 'launch-unavailable', '服务正在运行，但无法验证登录地址，请检查服务状态后重试。');
   }
   if (initial.status === 'conflict' && !isLockHeld(resolvedHome, { isPidAlive })) {
     throw new ControlError(2, 'port-conflict', `${initial.port} 端口已被其他程序占用，请释放端口后重试。${initial.detail ? `\n${initial.detail}` : ''}`);
@@ -554,17 +561,20 @@ export async function startService(homePath, deps = {}) {
 
     const { nodePath, launchScript, cwd, env } = launchCommand(readLaunchConfig(resolvedHome), deps.nodePath);
     if (launcherLockId) env.SUPERJARVIS_UPDATE_LAUNCH_ID = launcherLockId;
-    const logFd = openSync(join(resolvedHome, 'server.log'), 'a');
-    const errFd = openSync(join(resolvedHome, 'server.err.log'), 'a');
+    const logs = await createSafeLogPipe(resolvedHome, nodePath);
     let child;
     let spawnError;
     let exited = false;
     let exitCode = null;
     try {
+      // Opening the log pipes is asynchronous. Validate ownership again
+      // before starting the new service, exactly as for a direct launch.
+      assertSafeStartup(resolvedHome, { launcherLockId, isPidAlive });
+      assertOwnerExited(resolvedHome, isPidAlive);
       child = spawnImpl(nodePath, [launchScript, resolvedHome], {
         cwd, env,
         detached: true,
-        stdio: ['ignore', logFd, errFd],
+        stdio: logs.stdio,
       });
       child.once('error', error => { spawnError = error; });
       child.once('exit', code => {
@@ -574,8 +584,7 @@ export async function startService(homePath, deps = {}) {
       child.unref();
       deps.onSpawn?.(child);
     } finally {
-      closeSync(logFd);
-      closeSync(errFd);
+      logs.close(child?.pid);
     }
 
     while (Date.now() < deadline) {
@@ -855,6 +864,7 @@ export function renderLaunchAgentPlist(homePath, currentExecPath = process.execP
     <string>${escapeXml(nodePath)}</string>
     <string>${escapeXml(launchScript)}</string>
     <string>${escapeXml(resolvedHome)}</string>
+    <string>--launch-agent</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${escapeXml(cwd)}</string>
@@ -867,10 +877,6 @@ export function renderLaunchAgentPlist(homePath, currentExecPath = process.execP
   <true/>
   <key>KeepAlive</key>
   <false/>
-  <key>StandardOutPath</key>
-  <string>${escapeXml(join(resolvedHome, 'server.log'))}</string>
-  <key>StandardErrorPath</key>
-  <string>${escapeXml(join(resolvedHome, 'server.err.log'))}</string>
 </dict>
 </plist>
 `;
@@ -916,16 +922,10 @@ export function setAutostart(homePath, enabled) {
 
 export async function readRedactedLogs(homePath, lines = 40) {
   const resolvedHome = readLaunchConfig(homePath).homePath;
-  const tail = async name => {
-    const file = join(resolvedHome, name);
-    if (!existsSync(file)) return '';
-    const text = await readFile(file, 'utf8');
-    return redactTokens(text.split(/\r?\n/).slice(-lines).join('\n').trim());
-  };
   return {
     homePath: resolvedHome,
-    serverLog: await tail('server.log'),
-    serverErrLog: await tail('server.err.log'),
+    serverLog: readServerLogTail(join(resolvedHome, 'server.log'), lines),
+    serverErrLog: readServerLogTail(join(resolvedHome, 'server.err.log'), lines),
   };
 }
 
@@ -1068,7 +1068,7 @@ function sanitizePublicResult(result) {
   return safe;
 }
 
-export async function runCli(argv = process.argv.slice(2)) {
+export async function runCli(argv = process.argv.slice(2), printLogin = console.log) {
   const { command, subcommand, flags } = parseArgs(argv);
   if (flags.help || command === 'help') {
     printUsage();
@@ -1089,7 +1089,7 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   if (command === 'start') {
     const result = await startService(flags.home);
-    if (flags.printUrl) console.log(result.loginUrl);
+    if (flags.printUrl) printLogin(result.loginUrl);
     else if (flags.json) console.log(JSON.stringify(sanitizePublicResult(result), null, 2));
     else console.log(`SuperJarvis ${result.status === 'already-running' ? '已在运行' : '已启动'}（PID ${result.pid}），端口 ${result.port}`);
     return 0;
@@ -1184,8 +1184,12 @@ export async function runCli(argv = process.argv.slice(2)) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // --print-url is the explicit authenticated output of the start command.
+  // Never exempt its diagnostics, and never print the link in the logs view.
+  const output = process.stdout.write.bind(process.stdout);
+  installRedactingLogFilter();
   try {
-    process.exitCode = await runCli(process.argv.slice(2));
+    process.exitCode = await runCli(process.argv.slice(2), url => output(url + '\n'));
   } catch (error) {
     if (error instanceof ControlError) {
       console.error(redactTokens(error.message));

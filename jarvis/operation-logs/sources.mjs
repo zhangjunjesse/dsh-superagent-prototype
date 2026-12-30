@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import * as zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { NativeJournal } from '../process-runtime/native-journal.mjs';
-import { reviewAdmission, reviewKeys } from './correlation.mjs';
+import { attributedRefs, operationAttribution, reviewAdmission, reviewKeys, verifiedDelivery } from './correlation.mjs';
 import { delegationTimes } from './store.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 
@@ -229,9 +229,11 @@ export class Sources {
     if(runtime.store.db) {
       const stamp = databaseStamp(runtime.store.db, org);
       this.page(runtime.store.db,'daily-turn-bindings',`SELECT rowid AS log_rowid,json_extract(value,'$.id') AS id,json_extract(value,'$.requestId') AS requestId,
-        json_extract(value,'$.dshSessionId') AS dshSessionId,json_extract(value,'$.conversationId') AS conversationId,json_extract(value,'$.generation') AS generation
+        json_extract(value,'$.dshSessionId') AS dshSessionId,json_extract(value,'$.conversationId') AS conversationId,json_extract(value,'$.generation') AS generation,
+        json_extract(value,'$.attribution') AS attribution
         FROM turns WHERE rowid>? ORDER BY rowid LIMIT ?`,row=>{
-        this.bind(row.dshSessionId,org,'jarvis',{conversationId:row.conversationId,generation:row.generation});this.links.userRequest('root',row);
+        this.bind(row.dshSessionId,org,'jarvis',{conversationId:row.conversationId,generation:row.generation});
+        this.links.userRequest('root',{...row,attribution:parsed(row.attribution)});
       },stamp);
       this.page(runtime.store.db,'daily-switches','SELECT rowid AS log_rowid,value FROM session_switches WHERE rowid>? ORDER BY rowid LIMIT ?',row=>{
         const record=parsed(row.value);for(const part of [record.from,record.target])this.bind(part?.dshSessionId,org,'jarvis',{conversationId:part?.conversationId,generation:part?.generation});
@@ -282,7 +284,7 @@ export class Sources {
     return this.page(db,`${source}:${table}`,`SELECT rowid AS log_rowid,* FROM ${table} WHERE rowid>? ${condition} ORDER BY rowid LIMIT ?`,visit,stamp);
   }
   coreTable(db,source,table,org,visit,stamp) {
-    const condition = table === 'kv' ? "AND (key LIKE 'process-runtime:%' OR key LIKE 'process-delegation:%')" : '';
+    const condition = table === 'kv' ? "AND (key LIKE 'process-runtime:%' OR key LIKE 'process-delegation:%' OR key LIKE 'router:request:%')" : '';
     const key = `${source}:${table}`, prior = this.#coreChecks.get(key);
     if (!stamp || db.isTransaction !== false) return 0;
     const scope = JSON.stringify([org.organizationId, org.organizationName]);
@@ -399,17 +401,41 @@ export class Sources {
   }
   processRow(row,org) {
     const record=parsed(row.value),key=String(row.key);
+    // ScopedRouter persists its owner fields on the request. Retain only
+    // its identity, never the working brief or a mutable session default.
+    if (key.startsWith('router:request:')) {
+      const {instanceId,requestId,sessionId,routerRequestSeq,workRef,epoch}=record??{};
+      const valid=instanceId===org.organizationId && typeof requestId==='string' && requestId &&
+        typeof workRef==='string' && workRef && Number.isSafeInteger(epoch) && epoch>0 &&
+        Number.isSafeInteger(routerRequestSeq) && routerRequestSeq>0 &&
+        key==='router:request:'+identity(instanceId,requestId).slice(0,32) &&
+        sessionId===`router/${encodeURIComponent(instanceId)}/${encodeURIComponent(workRef)}/e${epoch}`;
+      const attribution=valid && operationAttribution(record.attribution??{...record,role:'router'},instanceId,'router',record);
+      const nativeRequestId=attribution && identity(sessionId,requestId,String(routerRequestSeq)).slice(0,32);
+      return this.snapshot('instance','router/request',key,attribution
+        ? {attribution,nativeRequestId,sessionId,routerRequestSeq,state:record.state}
+        : {error:'无法核对这次分派的任务编号'},org,'router',attribution?{sessionId,nativeRequestId}:{});
+    }
     // Inbound history without a transferable index is persisted as JSON null.
     // Keep that observation without inferring a delegation or losing its page.
     if (record === null) {
       return this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,'runtime');
     }
     const turn=key.startsWith('process-runtime:turn:')&&record.id?{id:record.id,requestId:'user:'+identity(record.id).slice(0,32),conversationId:'process:'+org.organizationId}:undefined;
-    if(turn)this.links.userRequest(org.organizationId,turn);
+    if(turn){
+      turn.attribution=record.attribution;
+      this.links.userRequest(org.organizationId,turn);
+    }
     if (key.startsWith('process-delegation:help:') || key.startsWith('process-runtime:material-pull:')) {
       const help = key.startsWith('process-delegation:help:');
       const refs = { ticketId: record.ticketId, assignmentId: record.assignmentId,
         delegationId: record.delegationId ?? record.parent?.delegationId, requestId: record.id ?? record.stamp?.id };
+      if (help) refs.waitingHuman=!!record.attentionId && !record.reply && !record.superseded;
+      else {
+        refs.waitingMaterials=['activating','active'].includes(record.status);
+        if (Number.isSafeInteger(record.verified) && Number.isSafeInteger(record.started) && record.verified>=record.started)
+          refs.waitingMaterialsMs=record.verified-record.started;
+      }
       const problem = record.failure || (!record.decision && !record.superseded && record.modelFailure?.code);
       const status = help ? problem ? '协调受阻' : record.reply ? '已答复，等待接收方核实' : record.attentionId ? '等待用户决定'
         : record.supplier ? '已安排补件' : record.forwarded ? '已转上级' : '已收到，待处理'
@@ -424,7 +450,7 @@ export class Sources {
       const error = problem || (!help && ['interrupted','invalid'].includes(record.status) ? status : undefined);
       const summary = [brief.missing ?? brief.purpose, status, brief.target, problem].filter(Boolean).join(' · ');
       return this.snapshot('instance', help ? 'process-delegation/help' : 'process-runtime/material-pull', key,
-        { ...brief, status, error, summary }, org, help ? 'router' : 'worker', refs, at);
+        { ...brief, status, error, summary, attribution:record.attribution }, org, help ? 'router' : 'worker', refs, at);
     }
     const outbound=key.startsWith('process-delegation:out:'),incoming=key.startsWith('process-delegation:in:');
     const session=this.links.sessionRefs(org.organizationId,record.sessionKey,record.requestId);
@@ -446,7 +472,14 @@ export class Sources {
     return {...receipt,refs:outbound?refs:undefined,turn};
   }
   snapshot(source,kind,id,record,org,role,refs={},sourceAt,traceId) {
+    const raw=kind==='native-delivery' ? verifiedDelivery(record) && record.input.attribution : record?.attribution;
+    const attribution=operationAttribution(raw,org.organizationId,role,refs);
+    refs=attributedRefs(refs,attribution);
+    for(const name of ['slotWaitMs','handoffWaitMs','waitingMaterialsMs'])
+      if(Number.isSafeInteger(record?.[name]) && record[name]>=0) refs[name]=record[name];
+    if(typeof record?.waitingHuman==='boolean')refs.waitingHuman=record.waitingHuman;
     const observedAt=new Date().toISOString(),at=iso(sourceAt),link=this.links.find(org.organizationId,refs);
+    if (attribution && link.traceId) traceId=link.traceId;
     const cleanRefs=Object.fromEntries(Object.entries({...link.refs,...refs,observedAt,sourceAt:at,timeBasis:at?'source':'observed'}).filter(([,value])=>value!==undefined));
     const detail={provenance:'snapshot',observedAt,sourceAt:at,record};
     const key=`snapshot:${source}:${org.organizationId}:${kind}:${id}`;

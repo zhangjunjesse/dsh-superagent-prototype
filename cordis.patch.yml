@@ -85,7 +85,7 @@
       name: dsh-superagent/feishu-watch
       disabled: true
     # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
-    # Only the tools a worker needs. Spawned subagents keep the installed `standard` preset.
+    # Spawned workers use the same explicit skill and instruction roots.
     # Foreground waits default to 60 s and can be extended per call up to 10 min.
     - id: dsh-superagent-worker-preset
       name: '@deepseek-ai/dsh-agent-preset'
@@ -94,7 +94,7 @@
         name: dsh-superagent 执行器
         description: 系统自动选用，用于执行任务。命令默认在前台等待 60 秒，超时后转到后台继续运行。
         order: 90
-        plugins:
+        plugins: &workerPlugins
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
@@ -145,6 +145,10 @@
               maxWaitTimeoutMs: 600000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            # Shared preset. Each organization registers its own explicit roots on the Agent.
+            config:
+              includeDefaultRoots: false
+              customSkillDirs: []
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: compaction
@@ -188,7 +192,7 @@
                   toolName: subagent
                   modelSelection: true
                   modelDiscovery: true
-                  agentPreset: standard
+                  agentPreset: dsh-superagent-worker-child
           - id: tool-todo
             name: '@deepseek-ai/dsh-tool-todo'
             config:
@@ -198,6 +202,13 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
+    - id: dsh-superagent-worker-child-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-worker-child
+        name: 子任务助手
+        order: 92
+        plugins: *workerPlugins
     # Main Session (ROUTER_PRESET in src/app/sessions.ts). Limit shell and job waits to five seconds for noWait().
     # no subagents, web, file search or writes, todo list, questions to a person, presenting,
     # plan mode, plugin manager, scheduling, goals or workflows. No persona: the main Session's prompt is complete, so it has
@@ -249,6 +260,9 @@
               maxWaitTimeoutMs: 5000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              includeDefaultRoots: false
+              customSkillDirs: []
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: compaction

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { WorkerDecisionSchema, type WorkerDecision } from '../app/worker-decisions.ts'
-import { WorkerToolSchema } from './worker-capabilities.ts'
+import { AcceptanceSpecSchema } from '../core/acceptance-spec.ts'
+import { WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationSourceInputSchema, DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import type { ResearchReceipt } from './research-receipt.ts'
 import { WorkerHelpAnswerSchema, type WorkerHelpSnapshot } from '../core/worker-help.ts'
@@ -17,6 +18,8 @@ const id = z.string().min(1).max(200)
 export const CapabilitySchema = z.object({
   instanceId: id, organizationName: z.string().min(1).max(200), description: z.string().min(1).max(2000),
   tools: z.array(WorkerToolSchema),
+  role: id.optional(), roleSkill: id.optional(),
+  roleSkills: WorkerSkillsSchema.readonly().optional(), workerSkills: WorkerSkillsSchema.readonly().optional(),
 }).strict()
 export type Capability = z.infer<typeof CapabilitySchema>
 
@@ -78,6 +81,12 @@ export const DelegationRequestSchema = z.object({
   questionId: id.optional(), path: z.array(id).min(1).max(60),
   /** Completed receiving bindings preceding this send; absent only for old single-hop records. */
   lineage: LineageSchema.optional(),
+  /** A delegated snapshot already has a digest. Only the original acceptance may mint it. */
+  acceptanceSpec: z.preprocess((value, context) => {
+    if (!value || typeof value !== 'object' || !('acceptanceSpecDigest' in value) || typeof value.acceptanceSpecDigest !== 'string')
+      context.addIssue({ code: 'custom', message: '缺少原始验收要求的核对信息。' })
+    return value
+  }, AcceptanceSpecSchema).optional(),
   /** Optional only for persisted requests from the previous version. Every new proxy start supplies it. */
   taskContext: DelegationTaskContextSchema.extend({ researchSource: ResearchSourceSchema.optional() }).optional(),
   /** Original admitted human material for this control; supplied by the owning runtime, not model arguments. */
@@ -116,7 +125,12 @@ export const DelegationRequestSchema = z.object({
 export type DelegationRequest = z.infer<typeof DelegationRequestSchema>
 export interface DelegationEnvelope { sourceInstanceId: string; request: DelegationRequest }
 export const VerifiedArtifactSchema = z.object({ instanceId: id, ticketId: id, title: z.string().min(1).max(1000),
-  url: z.string().min(1).max(15000), downloadUrl: z.string().min(1).max(15020), assignmentId: id.optional(), version: ArtifactVersionSchema.optional() }).strict().refine(item => {
+  url: z.string().min(1).max(15000), downloadUrl: z.string().min(1).max(15020), assignmentId: id.optional(), version: ArtifactVersionSchema.optional(),
+  originWorkRef: id.optional(), producerTicketId: id.optional(), producerAssignmentId: id.optional() }).strict().refine(item => {
+  if (item.originWorkRef !== undefined || item.producerTicketId !== undefined || item.producerAssignmentId !== undefined) {
+    if (!item.version || !item.originWorkRef?.trim() || item.producerTicketId !== item.ticketId
+      || !item.assignmentId || item.producerAssignmentId !== item.assignmentId) return false
+  }
   const prefix = `/jarvis/api/system/${encodeURIComponent(item.instanceId)}/artifacts/${encodeURIComponent(item.ticketId)}/`
   const path = item.version && item.assignmentId ? `@version/${encodeURIComponent(item.assignmentId)}/${item.version.bundle ?? item.version.sha256}/${item.version.path.split('/').map(encodeURIComponent).join('/')}` : undefined
   return item.url.startsWith(prefix) && item.url.length > prefix.length && !/[?#]/.test(item.url) && item.downloadUrl === `${item.url}?download=1`

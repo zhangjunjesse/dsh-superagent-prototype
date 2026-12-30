@@ -1,12 +1,22 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { JSDOM } from 'jsdom'
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { discoverGithubCli, GithubConnection, normalizeGithubRepository, type GithubConnectionDependencies,
   type GithubConnectionInput, type GithubConnectionRunner } from '../src/app/github-connection.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
+import { managementApi, type HttpHost } from '../src/app/http.ts'
+import { DepartmentGithubAccount, receivingConfig } from '../src/client/github-connection.tsx'
+import { zh } from '../src/client/locales.ts'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { SettingsProvider } from '../src/client/settings-kit.tsx'
 import { powershellQuote } from '../src/infra/command-line.ts'
 import * as portable from '../src/infra/github-portable.ts'
+import { click, find, settle, translator } from './fixtures/panel.tsx'
+import { server, usePanelServer } from './fixtures/panel-server.ts'
 
 const TOKEN = 'ghp_connection_test_secret_DO_NOT_PERSIST'
 const CANDIDATE_ID = '35ef1bfe-2249-4c25-9a96-895f48ebaa9b'
@@ -61,6 +71,102 @@ function fixture() {
   return { service, dependencies, lifetime, state, settings, credentials, runner, discover, stateDir, realCli, oldCli,
     candidate, input, finish, progress, restore, restart }
 }
+
+function connectionApi(f: ReturnType<typeof fixture>) {
+  const host: Pick<HttpHost, 'ready' | 'githubConnection'> = { ready: Promise.resolve(), githubConnection: f.service }
+  const call = managementApi(host as HttpHost)
+  return (body: unknown) => call({ method: 'POST', path: 'github/connection', body })
+}
+
+it.each(['token', 'existing'] as const)('connects a read-only department through the %s endpoint without pushing or enabling messages', async method => {
+  const f = fixture(), post = connectionApi(f)
+  f.runner.mockResolvedValueOnce('{"login":"reviewer","id":42}')
+    .mockResolvedValueOnce('{"full_name":"Canonical/Repo","permissions":{"pull":true,"push":false}}')
+  const response = await post(f.input({ method, accessMode: 'read-only', token: method === 'token' ? TOKEN : undefined }))
+  expect(response).toMatchObject({ status: 200, body: { job: { status: 'checking' } } })
+  expect((await f.finish()).job?.status).toBe('connected')
+  expect(f.state.value).toMatchObject({ enabled: false, config: { accessMode: 'read-only', repository: 'Canonical/Repo' } })
+  expect(f.runner.mock.calls.map(([, args]) => args[1])).toEqual(['user', 'repos/requested/repository'])
+  expect((await f.restart().read()).connection.login).toBe('reviewer')
+  expect(JSON.stringify(response) + f.progress() + JSON.stringify(f.settings.save.mock.calls)).not.toContain(TOKEN)
+
+  // Changing to a writing role must recheck push access and preserve the original read-only selection if it fails.
+  f.runner.mockResolvedValueOnce('{"login":"reviewer","id":42}')
+    .mockResolvedValueOnce('{"full_name":"Canonical/Repo","permissions":{"pull":true,"push":false}}')
+  await post(f.input({ revision: f.state.revision, method: 'existing', token: undefined, accessMode: 'write' }))
+  expect((await f.finish()).job?.errorCode).toBe('push-required')
+  expect(f.state.value.config).toMatchObject({ accessMode: 'read-only' })
+  await post(f.input({ revision: f.state.revision, method: 'existing', token: undefined, accessMode: 'write' }))
+  expect((await f.finish()).job?.status).toBe('connected')
+  expect(f.state.value.config).not.toHaveProperty('accessMode')
+})
+
+it('requires read permission, plus notification access when receiving messages, and rejects unknown modes before checking', async () => {
+  const f = fixture(), post = connectionApi(f)
+  for (const accessMode of ['read', 'admin', null, true]) {
+    expect(await post({ ...f.input(), accessMode })).toMatchObject({ status: 400, body: { issues: [{ path: 'accessMode' }] } })
+  }
+  expect(f.credentials.create).not.toHaveBeenCalled()
+  expect(f.runner).not.toHaveBeenCalled()
+  f.state.value.enabled = true
+  const input = f.input({ method: 'existing', token: undefined, accessMode: 'read-only' })
+  await post(input)
+  expect((await f.finish()).job?.errorCode).toBe('repository')
+  f.runner.mockResolvedValueOnce('{"login":"reviewer","id":42}')
+    .mockResolvedValueOnce('{"full_name":"Canonical/Repo","permissions":{"pull":true}}')
+    .mockRejectedValueOnce(new Error('No notifications'))
+  await post(input)
+  expect((await f.finish()).job?.errorCode).toBe('notifications')
+  expect(f.settings.save).not.toHaveBeenCalled()
+  f.runner.mockResolvedValueOnce('{"login":"reviewer","id":42}')
+    .mockResolvedValueOnce('{"full_name":"Canonical/Repo","permissions":{"pull":true}}')
+    .mockResolvedValueOnce('[]')
+  await post(input)
+  expect((await f.finish()).job?.status).toBe('connected')
+  expect(f.state.value).toMatchObject({ enabled: true, config: { accessMode: 'read-only' } })
+})
+
+describe('department repository access', () => {
+  let root: Root, dom: JSDOM
+  beforeEach(() => {
+    dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'http://localhost/' })
+    for (const key of ['document', 'window', 'sessionStorage', 'localStorage', 'HTMLElement'] as const)
+      vi.stubGlobal(key, dom.window[key])
+    root = createRoot(document.getElementById('root')!)
+  })
+  usePanelServer(() => { act(() => root.unmount()); dom.window.close() })
+  async function open() {
+    await act(async () => root.render(createElement(PanelProvider, { t: translator(zh),
+      children: createElement(SettingsProvider, { children: createElement(DepartmentGithubAccount, { open: true }) }) })))
+    await settle()
+  }
+  it('sends read-only verification through the connection form without turning on receiving', async () => {
+    server.settings.sources.github!.enabled = false
+    await open()
+    await click('只连接仓库，不接收消息')
+    await click('只读')
+    expect(find('只读').getAttribute('aria-selected')).toBe('true')
+    expect(document.querySelector('.dt-github-connection')!.textContent).not.toContain('读取、推送和通知访问权限')
+    await click(zh.githubDepartmentAccountSave)
+    expect(server.requests.filter(item => item.method !== 'GET')).toEqual([{ method: 'POST', path: 'github/connection',
+      body: { revision: 0, repository: 'acme/widgets', method: 'existing', accessMode: 'read-only' } }])
+    expect(server.settings.sources.github!.enabled).toBe(false)
+  })
+  it.each([true, false])('keeps the saved mode separate from drafts when receiving is %s', async enabled => {
+    server.settings.sources.github!.enabled = enabled
+    const config = server.settings.sources.github!.config
+    config.accessMode = 'read-only'
+    expect(receivingConfig(config)).not.toHaveProperty('accessMode')
+    await open()
+    expect(find('只读').getAttribute('aria-selected')).toBe('true')
+    expect(document.querySelector('.dt-github-connection')!.textContent)
+      .toContain(enabled ? '只需能读取仓库和通知' : '只需能读取仓库，无需推送权限')
+    await click('读写')
+    expect(document.querySelector('.dt-github-status')!.textContent).toContain('只读')
+    await click(zh.githubDepartmentAccountSave)
+    expect(server.requests.find(item => item.method === 'POST')?.body).toMatchObject({ accessMode: 'write' })
+  })
+})
 
 it.each([
   ['owner/repository', 'owner/repository'],

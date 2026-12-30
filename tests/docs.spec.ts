@@ -35,6 +35,14 @@ function listed(heading: string): string[] {
 }
 
 describe('documentation', () => {
+  it('lists the shared role skills and project runbooks in the architecture guide', () => {
+    const architecture = read('docs/007-architecture.md')
+    for (const directory of ['skills/sj-roles/', 'skills/project-runbooks/']) {
+      expect(architecture).toContain(directory)
+      for (const skill of files(directory).filter(file => file.endsWith('/SKILL.md')))
+        expect(architecture).toContain(basename(dirname(skill)))
+    }
+  })
   it('numbers documents consecutively from 000', () => {
     expect(numbered.map(name => name.slice(0, 3))).toEqual(numbered.map((_, index) => String(index).padStart(3, '0')))
   })

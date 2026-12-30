@@ -1,10 +1,13 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 import { CopySeedBodySchema } from '../../lib/process-runtime.js';
 import { parseName, UserError } from '../config.mjs';
 import { organizationPathLabel, SystemControlError } from '../process-runtime/control.mjs';
 import { collectSubtreeNodes } from '../process-runtime/organization-copy.mjs';
+import { getMatterById, LIMITS, MILESTONES, projectWriteToolName } from '../projects-matters.mjs';
+import { controlMatter, splitSiblingMatters } from './matter-control.mjs';
+import { artifactPreviewFields, bindSessionMaterialGrants, previewArtifactVersion } from './read-capabilities.mjs';
 
 export const orgInspectToolName = 'jarvis_org_inspect';
 export const orgManageToolName = 'jarvis_org_manage';
@@ -41,6 +44,19 @@ const copyFields = {
 };
 const rule = object({ id: string, name: string, enabled: boolean, instruction: string }, ['id', 'name', 'enabled', 'instruction']);
 const version = { type: 'integer' };
+const matterActions = ['pause', 'resume', 'cancel', 'complete', 'reopen', 'review', 'answer'];
+const matterFields = {
+  matterId: string, projectId: string, workRef: string,
+  revision: { ...version, description: '请先查看项目和事项，填写当时的 revision。' },
+  decision: { ...string, enum: ['accept_done', 'accept_advance', 'rework'] },
+  reason: string, nextMilestone: { ...string, enum: [...MILESTONES] },
+  answer: { ...string, description: '用户对当前问题的原话。' }, questionId: string, optionId: string,
+  optionIndex: { type: 'integer', minimum: 0 },
+  milestones: { type: 'array', minItems: 2, maxItems: LIMITS.maxBatchIds,
+    description: '分别列出同一项目下需要独立交付和验收的成果。拆分不会自动安排工作。',
+    items: object({ title: string, targetMilestone: { ...string, enum: [...MILESTONES] }, scope: string,
+      acceptanceCriteria: string }, ['title', 'targetMilestone']) },
+};
 const rules = { type: 'array', items: rule, description: '完整的分派规则列表，保留仍需使用的规则。不改规则时省略。' };
 const engineFields = {
   eval: object({ model, mode: { ...string, enum: ['off', 'observe', 'auto'] }, rules }),
@@ -52,9 +68,10 @@ const engineFields = {
 export const orgManagementToolDefinitions = Object.freeze([
   {
     name: orgInspectToolName,
-    description: '查看部门层级和运行状态（overview）、部门职责、任务设置和提示词历史（detail）、可选模型（models）。预览完整提示词（prompts_preview）或复制计划（copy_plan），不保存。详情和提示词预览须提供 instanceId，复制计划须指定 sourceId 和 targetParentId。',
+    description: '查看部门层级和运行状态（overview）、部门职责、任务设置和提示词历史（detail）、可选模型（models）。预览完整提示词（prompts_preview）或复制计划（copy_plan），不保存。详情和提示词预览须提供 instanceId，复制计划须指定 sourceId 和 targetParentId。查看已交付的文件用 preview_artifact，多份候选请用户选择，不要安排新工作。',
     parameters: object({
-      action: { ...string, enum: ['overview', 'detail', 'prompts_preview', 'models', 'copy_plan'] },
+      action: { ...string, enum: ['overview', 'detail', 'prompts_preview', 'models', 'copy_plan', 'preview_artifact'] },
+      ...artifactPreviewFields,
       instanceId, includeRootPrompt: boolean, ...promptFields, ...copyFields,
       promptHistoryOffset: { ...version, description: '查看较早的修改记录时填上一页的 nextOffset，从 0 开始。' },
       promptRevision: { ...version, description: '查看指定版本的任务提示词，省略时查看最新版。' },
@@ -80,9 +97,10 @@ export const orgManagementToolDefinitions = Object.freeze([
   },
   {
     name: orgControlToolName,
-    description: '按用户明确要求启动、停止或重启指定部门。整组启停包含所选部门及所有下级，默认从集团开始。对话中不能停止或重启集团，整组停止会跳过集团。',
+    description: '按用户明确要求启动、停止或重启指定部门。整组启停包含所选部门及所有下级，默认从集团开始。对话中不能停止或重启集团，整组停止会跳过集团。也可按用户要求操作选中的事项，填写 matterId 和 revision。pause 只做安全暂停。用 split_matter 拆分独立交付的事项，填写 projectId、revision、milestones，有原事项时带上 matterId。',
     parameters: object({
-      action: { ...string, enum: ['start', 'stop', 'restart', 'start_subtree', 'stop_subtree'] }, instanceId,
+      action: { ...string, enum: ['start', 'stop', 'restart', 'start_subtree', 'stop_subtree', ...matterActions, 'split_matter'] },
+      ...matterFields, instanceId,
       recoveryId: { ...string, description: '仅在重新启动前需要重试清理时，随 start 原样传入运行状态里本次的恢复编号。' },
     }, ['action']),
   },
@@ -99,6 +117,8 @@ export function orgManagementInstructions({ canInspect, canManage, canControl })
     canManage && '修改前必须先查看 detail，保存时原样填写版本。修改部门资料把 systemRevision 填到 revision，集团助手改名同时填 assistantRevision。只改并发数用 settingsRevision，可省略 revision。若填写 revision，发送修改前还会核对组织版本。部门资料和并发数分开保存，要分别核对结果。任务提示词把 promptRevision 填到 baseRevision，日常提示词用 rootPromptRevision。分派、规则、执行设置和并发数必须带上 settingsRevision，工具和技能必须带上 capabilitiesRevision。复制前必须用 copy_plan 预览，clone 必须带上预览的 planDigest 和 revision，并沿用 requestId。版本不符先重新查看，不能删掉版本号重试。',
     '大脑侧重理解目标和沟通，分派模型（Router）侧重判断职责和风险，执行模型（Worker）按任务所需的工具能力、质量和成本选择。分别设置模型和思考强度，只开放完成工作必需的工具和技能。',
     canControl && '用 jarvis_org_control 按指定范围启停。先启动上级再启动下级，按相反顺序停止。绝不能在对话中停止或重启集团中枢（root）。',
+    canControl && '用户明确要暂停、继续、取消、提前完成、重开、复核或回答当前事项时，先核对选中的事项和工作，再用 jarvis_org_control 的 pause、resume、cancel、complete、reopen、review 或 answer。等团队确认后再说已完成。强行中断、合并和发布必须请用户在页面亲自确认。',
+    canControl && '用户同时要求交付不同阶段的成果（如先交互 Demo，另行更新生产）时，用 split_matter 在同一项目创建并列事项，分别安排和验收，保留原有要求。只想看已有文件时，查询已有成果即可。',
     '分别说清已保存、立即生效、下次启动生效和仍在等待的设置。按实际运行状态逐项汇报。显示“等待设置”时说明缺什么、下一步去哪处理，不能说已能接单。部分失败要指出哪些已成功，避免重复执行。保存后若提示会话同步或连接异常，先核对最新状态，不要重复保存。',
     canManage && '删除时先调用一次 delete 取得影响说明和 confirmationToken。向用户说清部门全名、位置、删除影响和保留的资料，结束本轮。只有用户在同一对话的下一轮明确确认删除该部门后，才能带原 confirmationToken 和完全匹配的 confirmName 再调用。不能自行确认或把其他回复当同意，确认过期或部门有变化要重新说明。',
   ].filter(Boolean).join('\n');
@@ -111,6 +131,13 @@ export function fixedOrgManagementInstructions() {
 }
 
 const actionKeys = {
+  preview_artifact: Object.keys(artifactPreviewFields),
+  split_matter: ['projectId', 'revision', 'matterId', 'milestones'],
+  pause: ['matterId', 'workRef', 'revision', 'reason'], resume: ['matterId', 'workRef', 'revision'],
+  cancel: ['matterId', 'workRef', 'revision', 'reason'], complete: ['matterId', 'workRef', 'revision', 'reason'],
+  reopen: ['matterId', 'workRef', 'revision'],
+  review: ['matterId', 'workRef', 'revision', 'decision', 'nextMilestone', 'reason'],
+  answer: ['matterId', 'workRef', 'revision', 'answer', 'questionId', 'optionId', 'optionIndex'],
   overview: [], models: [], detail: ['instanceId', 'includeRootPrompt', 'promptHistoryOffset', 'promptRevision'],
   prompts_preview: ['instanceId', ...Object.keys(promptFields)], copy_plan: Object.keys(copyFields),
   create: ['id', 'parentId', ...Object.keys(info), 'workerTools', 'workerSkills', 'roleModels', 'prompts'],
@@ -133,7 +160,9 @@ function requiredId(id) {
 // DSH requires an object root and disallows if/then or oneOf beside type.
 // Enforce the action-specific required lists with the same schema validator.
 function requiredForEdit({ action, instanceId, changes, eval: router, policy, executor, workerCapabilities }) {
+  if (matterActions.includes(action)) return ['matterId', 'revision', ...(action === 'review' ? ['decision'] : [])];
   switch (action) {
+    case 'split_matter': return ['projectId', 'revision', 'milestones'];
     case 'clone': return ['revision', 'planDigest', 'requestId'];
     case 'update_prompts': return ['baseRevision'];
     case 'update_info': return [
@@ -158,6 +187,8 @@ function validateArgs(name, args) {
   const schema = { ...definition.parameters, required: ['action', ...required] };
   if (validateJsonSchemaValue(schema, args, '').length) {
     const missing = required.filter(key => args[key] === undefined);
+    if (actionKeys[args.action].includes('matterId'))
+      throw new UserError('请先查看项目和事项，核对编号、版本和本次操作的内容。');
     if (missing.length) throw new UserError('请先调用 jarvis_org_inspect 的 detail 查看部门详情，再填写查看时的版本号 ' + missing.join('、') + '。');
     throw new UserError('组织操作的参数格式不正确，请核对部门、操作和设置内容。');
   }
@@ -839,6 +870,76 @@ async function control(system, { action, instanceId = 'root', recoveryId }, chec
     ...(rootSkipped && { note: '已跳过集团中枢，当前对话可以继续。' }) };
 }
 
+// Bind host capabilities to this SystemControl, never to model arguments.
+const matterHosts = new WeakMap();
+export function bindMatterRuntime(system, runtime, tasks) {
+  if (!system) return;
+  // These are private, in-process adapters. Do not replace an existing owner
+  // or allow a partial configuration to fall back to legacy, unscoped files.
+  const { materialGrants, materialConsumer } = runtime.config?.systemManagement ?? {};
+  if (materialGrants !== undefined || materialConsumer !== undefined) {
+    const owner = system.materialGrants ?? system.manager?.materialGrants;
+    if (!owner && typeof materialGrants?.authorizeMaterialGrant === 'function') system.materialGrants = materialGrants;
+    if (!system.materialConsumer) {
+      system.materialConsumer = typeof materialConsumer === 'function' && (!owner || !materialGrants || owner === materialGrants)
+        ? materialConsumer : () => { throw new UserError('暂时无法核对文件的查看权限。', 403); };
+    }
+  } else bindSessionMaterialGrants(system, runtime);
+  matterHosts.set(system, { runtime, tasks });
+}
+
+function matterAccess(runtime, checkAccess, write) {
+  const origin = checkAccess?.();
+  if (origin?.source !== 'user' || !origin.userMessageId || !origin.conversationId || origin.autonomy ||
+      write && !runtime.allowed(projectWriteToolName)) throw new UserError('请在当前对话中确认事项和操作权限。', 403);
+  return origin;
+}
+
+// Retries of a single instruction share a key. The outbox also verifies the
+// complete payload, so a replay cannot substitute a different answer or scope.
+async function executeMatterCommand(runtime, input, authorize) {
+  const checkAccess = () => matterAccess(runtime, authorize, true);
+  const origin = checkAccess();
+  const split = input.action === 'split_matter';
+  const requestId = 'chat:' + createHash('sha256').update(JSON.stringify([
+    origin.conversationId, origin.userMessageId, input.action, input.matterId, input.projectId,
+  ])).digest('hex');
+  if (split) {
+    const { action, ...scope } = input;
+    return splitSiblingMatters(runtime, { ...scope, requestId }, { checkAccess });
+  }
+  return controlMatter(runtime, { ...input, requestId }, { checkAccess });
+}
+
+const projectActions = new Map([
+  ['pause_matter', 'pause'], ['resume_matter', 'resume'], ['cancel_matter', 'cancel'],
+  ['mark_done', 'complete'], ['close_early', 'complete'], ['reopen_matter', 'reopen'],
+]);
+
+// Called for each validated operation in the project tool's existing batch loop,
+// after the original per-turn consent checks. Preserve the batch result shape.
+export async function projectMatterControl(runtime, operation, revision, checkAccess) {
+  const { op, reason } = operation;
+  const matterId = operation.id ?? operation.matterId;
+  const action = projectActions.get(op);
+  if (!action) {
+    if (['delete_matter', 'restore_plan', 'assign_matter', 'update_matter'].includes(op)) {
+      const matter = getMatterById(runtime.store, matterId)?.matter;
+      const status = operation.targetStatus ?? operation.status;
+      if (matter?.workRefs.length && (op === 'delete_matter' || op === 'restore_plan' ||
+          status && status !== matter.status && [status, matter.status].some(state => ['paused', 'done', 'cancelled'].includes(state))))
+        throw new UserError('请先在事项中核对团队的工作，再确认这次操作。', 409);
+    }
+    return null;
+  }
+  const result = await executeMatterCommand(runtime, { action, matterId, revision,
+    ...(action === 'pause' && reason !== undefined && { reason }), ...(op === 'mark_done' && { markDone: true }) }, checkAccess);
+  const view = await runtime.projectsMatters();
+  matterAccess(runtime, checkAccess, true);
+  const matter = view.matters.find(item => item.id === matterId);
+  return { view, receipt: { op, id: matterId, title: matter?.title, status: matter?.status, control: result } };
+}
+
 /** One executor per daily runtime. Confirmation records never cross a restart. */
 export function createOrgManagementExecutor(options) {
   const { getSystem, getModelCatalog, getAssistantName, isImmediateNextDeliveredTurn } = options;
@@ -866,6 +967,23 @@ export function createOrgManagementExecutor(options) {
     if (!system) throw new UserError('组织管理暂不可用，请检查组织架构的运行状态。', 503);
     const manage = management(system, check, context.signal);
     const run = async () => {
+      if (args.action === 'preview_artifact' || args.action === 'split_matter' || matterActions.includes(args.action)) {
+        const host = matterHosts.get(system);
+        if (!host) throw new UserError('暂时无法核对任务和事项，请稍后重试。', 503);
+        const { runtime, tasks } = host;
+        const checkAccess = () => {
+          context.signal?.throwIfAborted();
+          const origin = matterAccess(runtime, context.checkAccess, args.action !== 'preview_artifact');
+          if (origin.userMessageId !== context.turnId || origin.conversationId !== context.conversationId)
+            throw new UserError('对话已切换，请重新确认。', 403);
+          return origin;
+        };
+        if (args.action === 'preview_artifact') {
+          const { action, ...filters } = args;
+          return previewArtifactVersion(runtime, filters, { tasks, checkAccess, signal: context.signal });
+        }
+        return executeMatterCommand(runtime, args, checkAccess);
+      }
       if (name === orgControlToolName) return control(system, args, check, context.signal);
       if (args.scope === 'root_jarvis') return rootPrompts(options, args, check, context.signal);
       switch (args.action) {

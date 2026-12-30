@@ -1,0 +1,3612 @@
+{
+  "version": 2,
+  "sources": [
+    "full-system-audit-and-decisions.md",
+    "last_message.md (50 + R01–R18)",
+    "zero-patchwork-master-redesign.md (U-01–U-05)"
+  ],
+  "scope": "保留 25 个问题的 50 行复审记录。原 A-01 的主仓和部门目录越界分别以 A-01a 和 A-01b 检查，共用一行。第 0 批只核对清单和测试，后续逐批累计核对实际调用和专项测试。移除旧机制前仍须独立核实故障实测、迁移、恢复和 L3 证据。",
+  "items": [
+    {
+      "id": "A-01a",
+      "category": "audit-subdefect",
+      "batch": 1,
+      "title": "隔离主仓与部门目录",
+      "description": "封闭Git、技能和项目说明搜索范围，按真实路径及当前租约限制文件与命令。",
+      "productionChecks": [
+        {
+          "description": "A-01a 限制Git向上搜索",
+          "anyOfFiles": [
+            "jarvis/process-runtime/native-host.mjs",
+            "jarvis/process-runtime/native-environment.mjs"
+          ],
+          "pattern": "GIT_CEILING_DIRECTORIES\\s*[:=][^\\n]*\\.join\\((?:path\\.)?delimiter\\)",
+          "minMatches": 1
+        },
+        {
+          "description": "真实路径构造搜索边界",
+          "anyOfFiles": [
+            "jarvis/process-runtime/native-host.mjs"
+          ],
+          "pattern": "realpathSync(?:\\.native)?\\([^\\n]*\\)[\\s\\S]{0,400}GIT_CEILING_DIRECTORIES",
+          "minMatches": 1
+        },
+        {
+          "description": "调用环境构造函数",
+          "anyOfFiles": [
+            "jarvis/process-runtime/native-host.mjs"
+          ],
+          "pattern": "(?:\\.\\.\\.|return |:\\s*|=\\s*|,\\s*)workspaceGitEnvironment\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "A-01b 检查部门目录及租约",
+          "anyOfFiles": [
+            "jarvis/process-runtime/worker-execution.mjs"
+          ],
+          "pattern": "=\\s*workspaceAccess\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "两个执行预设仅使用受管技能",
+          "anyOfFiles": [
+            "cordis.patch.yml"
+          ],
+          "pattern": "dsh-superagent-(?:worker|router)-preset[\\s\\S]{0,5000}?dsh-skill-filesystem['\"]?[\\s\\S]{0,220}?includeDefaultRoots:\\s*false[\\s\\S]{0,130}?customSkillDirs:",
+          "minMatches": 2
+        },
+        {
+          "description": "本机安装同步技能限制",
+          "anyOfFiles": [
+            "jarvis/dsh/setup-local.mjs"
+          ],
+          "pattern": "includeDefaultRoots:\\s*false,\\s*customSkillDirs",
+          "minMatches": 1
+        },
+        {
+          "description": "项目说明在工单标记处停止",
+          "anyOfFiles": [
+            "cordis.patch.yml"
+          ],
+          "pattern": "projectRootMarkers:\\s*\\[[^\\]]*\\.jarvis-workspace-root",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:slot-mount|workspace-boundary|git-ceiling|worker-execution)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:profile|slot-mount|skill-isolation)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "jarvis/process-runtime/control.mjs",
+          "description": "禁止在部门根目录执行空git初始化",
+          "forbiddenPattern": "['\"]git['\"]\\s*,\\s*\\[\\s*['\"]init['\"]|\\bgit\\s+init\\b"
+        }
+      ],
+      "sourceId": "A-01",
+      "subcheckIds": [
+        "A-01a",
+        "A-01b"
+      ]
+    },
+    {
+      "id": "A-02a",
+      "category": "audit-subdefect",
+      "batch": 1,
+      "title": "按岗位连接项目仓库",
+      "description": "项目绑定多个具名仓。内部read-verify只需pull，外部写入仍需push。HostRepoBroker代理Git和受限gh请求。",
+      "productionChecks": [
+        {
+          "description": "按只读模式核实权限",
+          "anyOfFiles": [
+            "src/app/github-connection.ts"
+          ],
+          "pattern": "readOnly\\s*\\?[^:]{0,140}\\.pull\\s*!==\\s*true[\\s\\S]{0,320}!readOnly\\s*&&[^)]*\\.push\\s*!==\\s*true",
+          "minMatches": 1
+        },
+        {
+          "description": "保留外部写权限检查",
+          "anyOfFiles": [
+            "src/deployment.ts"
+          ],
+          "pattern": "if\\s*\\(readOnly\\)[\\s\\S]{0,260}\\.pull\\s*!==\\s*true[\\s\\S]{0,240}else\\s+if\\s*\\([^)]*\\.push\\s*!==\\s*true",
+          "minMatches": 1
+        },
+        {
+          "description": "持久化项目仓库",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/shared-task-store.mjs"
+          ],
+          "pattern": "(?:INSERT|UPDATE|REPLACE)[^\\n]{0,60}project_repositories",
+          "minMatches": 1
+        },
+        {
+          "description": "记录实测权限",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*broker*.mjs"
+          ],
+          "pattern": "INSERT INTO credential_profiles[\\s\\S]{0,220}verifiedPull,\\s*verifiedPush,\\s*verifiedAdmin|\\bverifiedScopes\\b\\s*[:=,.)]",
+          "minMatches": 1
+        },
+        {
+          "description": "业务入口启动代理",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/index.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/control.mjs",
+            "jarvis/process-runtime/slot-workspace-mount.mjs"
+          ],
+          "pattern": "(?:new\\s+(?:\\w+\\.)?HostRepoBroker|(?:open|start|create)HostRepoBroker)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "仅监听本机",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "\\.listen\\s*\\([\\s\\S]{0,190}['\"]127\\.0\\.0\\.1['\"]",
+          "minMatches": 1
+        },
+        {
+          "description": "Git读取",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "git-upload-pack",
+          "minMatches": 1
+        },
+        {
+          "description": "Git写入",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "git-receive-pack",
+          "minMatches": 1
+        },
+        {
+          "description": "校验pkt-line引用更新",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "(?:\\?\\s*|=\\s*|return |\\.)(?:parseUpdates|(?:parse|read|validate|check|decode)\\w*(?:Pkt|Receive|RefUpdate|PushRefs)\\w*)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "约束gh操作",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "(?:await |return |\\.|=\\s*)\\w*[gG]h(?:Rpc|Command|Request|Operation|Api)\\w*\\(|\\.#gh\\([^\\n]{0,150}parseGh\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "工作目录使用代理提供的远端地址",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/dsh/runtime.mjs"
+          ],
+          "pattern": "(?:broker|Broker)\\??\\.(?:issueLease|lease|openLease|createLease|remoteUrl|authorize|mount|issueTicket)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "执行 GitHub 命令时读取指定账号的凭据",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/credential-resolver.mjs"
+          ],
+          "pattern": "await\\s+resolveCredentialToken\\(selected,\\s*options\\)",
+          "minMatches": 1
+        },
+        {
+          "description": "仓库代理在本机解析凭据",
+          "anyOfFiles": [
+            "jarvis/process-runtime/manager.mjs"
+          ],
+          "pattern": "=>\\s*resolveMountedRepoToken\\(repo,\\s*profile,[\\s\\S]{0,450}resolveToken:\\s*[^}\\n]*\\bresolveRepoToken\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "按挂载仓库的账号读取 GitHub 凭据",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs"
+          ],
+          "pattern": "await\\s+resolveCredentialToken\\(profile,",
+          "minMatches": 1
+        },
+        {
+          "description": "采集 GitHub 消息也使用受管账号",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs"
+          ],
+          "pattern": "await\\s+api\\.runHostGhCommand\\(profile,",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:github-connection|repo-permission)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:host-repo-broker|repo-broker|repo-registry)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "src/app/github-connection.ts",
+          "description": "禁止无条件要求写权限",
+          "forbiddenPattern": "if\\s*\\(\\s*repo\\.data\\.permissions\\.push\\s*!==\\s*true"
+        },
+        {
+          "file": "src/deployment.ts",
+          "description": "只读访问不能要求写权限",
+          "forbiddenPattern": "if\\s*\\(\\s*readOnly\\s*&&[^)]*\\.push\\s*(?:===|!==)\\s*true"
+        }
+      ]
+    },
+    {
+      "id": "A-02b",
+      "category": "audit-subdefect",
+      "batch": 1,
+      "title": "合并同账号同仓的网络读取",
+      "description": "按账号和仓库合并采集，分别记录订阅进度。",
+      "productionChecks": [
+        {
+          "description": "使用共享采集器",
+          "anyOfFiles": [
+            "src/app/runtime.ts",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/control.mjs",
+            "src/sources/github.ts",
+            "src/sources/poll.ts"
+          ],
+          "pattern": "(?:new\\s+(?:\\w+\\.)?Git[Hh]ubCollector\\w*|\\b(?:githubCollector|collector|collectors)\\.(?:collect|poll|subscribe|read|acquireLease))\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "保存采集进度",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*collector*.mjs"
+          ],
+          "pattern": "(?:INSERT|UPDATE|REPLACE)[^\\n]{0,64}github_collectors",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:github-collector|repo-collector|repo-registry)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "A-03",
+      "category": "audit-subdefect",
+      "batch": 1,
+      "title": "缓存缺失时恢复指定版本",
+      "description": "新任务更新远端，历史任务固定原SHA，检出前核实对象。",
+      "productionChecks": [
+        {
+          "description": "准备工作目录时同步远端",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/workspace-hub/*broker*.mjs"
+          ],
+          "pattern": "(?:await |return |\\.)(?:syncRemoteRepo|fetchRevision|ensureCommit|fetchCommit|syncRepository)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "按指定提交检出",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "(?:checkout|prepareWorktree)[^\\n]{0,140}commitSha",
+          "minMatches": 1
+        },
+        {
+          "description": "校验本次提交",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/bare-hub.mjs",
+            "jarvis/process-runtime/slot-workspace-mount.mjs",
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "cat-file[\\s\\S]{0,120}(?:commit|sha|Sha)|(?:await |\\.)(?:verify|ensure|check|resolve)\\w*(?:Commit|Revision|Object)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:bare-hub|warm-slot|repo-cache|slot-mount|workspace-hub)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "A-04",
+      "category": "audit-subdefect",
+      "batch": 1,
+      "title": "预建目录仍执行准备命令",
+      "description": "分配和检出后按租约、提交及命令摘要运行一次准备脚本。",
+      "productionChecks": [
+        {
+          "description": "执行器传递准备命令",
+          "anyOfFiles": [
+            "src/executor/dsh.ts"
+          ],
+          "pattern": "await\\s+this\\.host\\.prepareTicketWorkspace\\([\\s\\S]{0,180}prepareCommand",
+          "minMatches": 1
+        },
+        {
+          "description": "租用时保留项目命令",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs"
+          ],
+          "pattern": "\\.acquireSlot\\([\\s\\S]{0,900}prepareCommand\\s*:",
+          "minMatches": 1
+        },
+        {
+          "description": "按三个字段防止重复准备",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs"
+          ],
+          "pattern": "(?:PRIMARY KEY|UNIQUE)\\s*\\(\\s*leaseId,\\s*commitSha,\\s*prepareDigest\\s*\\)",
+          "minMatches": 1
+        },
+        {
+          "description": "记录准备结果",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "UPDATE slot_preparations SET[\\s\\S]{0,160}prepareDigest",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:slot-prepare|warm-slot|slot-mount|executor-workspace)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "src/app/runtime.ts",
+          "description": "不得清空内部工单的准备脚本",
+          "forbiddenPattern": "prepareCommand\\s*:[^\\n]{0,180}localTasks[^\\n]{0,180}\\?\\s*(?:''|\"\")"
+        }
+      ]
+    },
+    {
+      "id": "A-05a",
+      "category": "audit-subdefect",
+      "batch": 1,
+      "title": "执行时租用和清理工作目录",
+      "description": "固定ticketDir并挂载repo或repos下的具名仓，至少六槽，满时有界排队，归还前停止进程、保护改动、退出分支及清理构建物，保留依赖。",
+      "productionChecks": [
+        {
+          "description": "实际调用WarmSlotPool，排除池内递归",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/native-host.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "src/executor/dsh.ts"
+          ],
+          "pattern": "\\.acquireSlot\\s*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "生产进程接入分配器",
+          "anyOfFiles": [
+            "jarvis/process-runtime/manager.mjs"
+          ],
+          "pattern": "await\\s+[\\w.]+\\.prepareTicketWorkspace\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "运行环境传入工作目录回调",
+          "anyOfFiles": [
+            "src/process-runtime/original-runtime.ts",
+            "src/app/runtime.ts"
+          ],
+          "pattern": "prepareTicketWorkspace\\s*:\\s*(?:async|options\\.)",
+          "minMatches": 1
+        },
+        {
+          "description": "将固定目录绑定到租约",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs"
+          ],
+          "pattern": "=\\s*registerTicketWorkspace\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "排队模式默认至少六槽",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/warm-slot-pool.mjs",
+            "jarvis/process-runtime/slot-workspace-mount.mjs"
+          ],
+          "pattern": "maxSlots\\s*[=:]\\s*(?:waitForSlot\\s*\\?\\s*)?(?:[6-9]|\\d{2,})\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "进入有界FIFO",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "\\.queueSlot\\([^\\n]*maxWaiters",
+          "minMatches": 1
+        },
+        {
+          "description": "先到先取",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs"
+          ],
+          "pattern": "FROM slot_waiters[^\\n]{0,160}ORDER BY id(?: ASC)? LIMIT 1",
+          "minMatches": 1
+        },
+        {
+          "description": "归还前停止残留进程",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "await stopSubprocesses\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "归还时执行清洗",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "await scrubSlot\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "清洗时退出工作分支",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "['\"]--detach['\"],\\s*initialSha",
+          "minMatches": 1
+        },
+        {
+          "description": "执行器在启动任务时调用准备流程",
+          "anyOfFiles": [
+            "src/executor/dsh.ts"
+          ],
+          "pattern": "await\\s+this\\.prepareWorkspace\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "排队模式必须用于执行路径",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs",
+            "jarvis/process-runtime/manager.mjs"
+          ],
+          "pattern": "waitForSlot:\\s*true",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:slot-mount|warm-slot|slot-pool)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:slot-mount|executor-workspace|workspace-lease)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "A-05b",
+      "category": "audit-subdefect",
+      "batch": 1,
+      "title": "交接代码位置并拦截内部源码包",
+      "description": "按多仓坐标传递版本。按来源、用途和清单识别仓库归档及依赖目录，保留合法源码包和离线交付。",
+      "productionChecks": [
+        {
+          "description": "交接时传递多仓位置",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-executor.ts",
+            "src/process-runtime/runtime.ts",
+            "src/process-runtime/handoff.ts",
+            "src/app/tools/executor.ts",
+            "src/process-runtime/task-materials.ts",
+            "jarvis/process-runtime/slot-workspace-mount.mjs"
+          ],
+          "pattern": "\\bcodeCoordinates\\s*[:,=]",
+          "minMatches": 1
+        },
+        {
+          "description": "成果登记检查用途",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts",
+            "src/process-runtime/delegation-executor.ts",
+            "src/app/tools/executor.ts",
+            "jarvis/process-runtime/artifact-batch.mjs",
+            "jarvis/workspace-hub/shared-task-store.mjs"
+          ],
+          "pattern": "(?:await |return |if\\s*\\(!?|\\.|\\n\\s+)(?:assert|validate|classify|reject|check|block)\\w*(?:Archive|SourcePackage|CodeBundle|ArtifactPurpose|CodeArtifact|RepositoryPayload)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "识别源码包和依赖目录",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts",
+            "src/process-runtime/artifact-contract.ts",
+            "src/process-runtime/*archive*.ts",
+            "jarvis/process-runtime/artifact-batch.mjs",
+            "jarvis/workspace-hub/shared-task-store.mjs"
+          ],
+          "pattern": "(?:\\\\?\\.git\\\\?\\.tar|\\\\?\\.bundle|node_modules)",
+          "minMatches": 2
+        },
+        {
+          "description": "按完整的 4096 字节预算核验仓库版本信息",
+          "anyOfFiles": [
+            "src/process-runtime/artifact-contract.ts"
+          ],
+          "pattern": "CODE_COORDINATES_MAX_BYTES\\s*=\\s*4096\\b[\\s\\S]{0,720}Buffer\\.byteLength\\(JSON\\.stringify\\(\\{ codeCoordinates \\}\\)\\)\\s*<\\s*CODE_COORDINATES_MAX_BYTES",
+          "minMatches": 1
+        },
+        {
+          "description": "登记和接收两处都核对实际内容",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts"
+          ],
+          "pattern": "\\n\\s*validateArtifactPurpose\\(",
+          "minMatches": 2
+        },
+        {
+          "description": "检查原文件和归档成员的 Git bundle 文件头",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts"
+          ],
+          "pattern": "\\n\\s*(?:if \\(bytes\\) )?rejectGitBundle\\(",
+          "minMatches": 3
+        },
+        {
+          "description": "读取 ZIP64 中央目录",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts"
+          ],
+          "pattern": "\\bzipDirectory\\(read, size\\)",
+          "minMatches": 1
+        },
+        {
+          "description": "分块核对压缩内容",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts"
+          ],
+          "pattern": "withInflated\\(read, size, false,",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:code-coordinates|code-handoff|artifact-policy|source-archive|repository-handoff)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^tests\\/task-files\\.spec\\.ts$"
+        }
+      ]
+    },
+    {
+      "id": "A-06a",
+      "category": "audit-subdefect",
+      "batch": 2,
+      "title": "多个工单引用同一PR",
+      "description": "按仓库与PR号记录多对多关系，内部允许合法分支，保留外部所有权规则。",
+      "productionChecks": [
+        {
+          "description": "实际查询PullRegistry",
+          "anyOfFiles": [
+            "src/sources/github-pull.ts",
+            "src/core/tickets.ts",
+            "src/process-runtime/pull-policy.ts",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\b(?:pullRegistry|pulls)\\.(?:link|bind|register|references|resolve|lookup)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "仓库和PR号关联工单",
+          "anyOfFiles": [
+            "src/core/*pull*.ts",
+            "src/process-runtime/*pull*.ts",
+            "src/app/store.ts"
+          ],
+          "pattern": "\\brepoId\\b[\\s\\S]{0,220}\\bprNumber\\b[\\s\\S]{0,260}(?:ticketId|workRef)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:pull-registry|pull-policy|github-pull)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "A-06b",
+      "category": "audit-subdefect",
+      "batch": 2,
+      "title": "研发交接后结束子任务",
+      "description": "成果和快照已保存、没有新输入且远端headSha一致才交回。",
+      "productionChecks": [
+        {
+          "description": "引擎处理交接完成",
+          "anyOfFiles": [
+            "src/core/tickets.ts",
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/core/*policy*.ts"
+          ],
+          "pattern": "(?:===|case|kind:|mode:|return)\\s*['\"]stage_handoff['\"]",
+          "minMatches": 1
+        },
+        {
+          "description": "核实快照和远端提交",
+          "anyOfFiles": [
+            "src/core/tickets.ts",
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/core/*policy*.ts",
+            "src/process-runtime/business-verification.ts"
+          ],
+          "pattern": "(?:await |\\.)(?:verify|check|confirm|validate)\\w*(?:Handoff|PullHead|RemoteHead)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:stage-handoff|completion-policy|pull-registry)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "A-06c",
+      "category": "audit-subdefect",
+      "batch": 2,
+      "title": "全部交付要求达标才完成",
+      "description": "首个PR合并不能代替其余验收。重开、新输入与新增要求都需重新检查。",
+      "productionChecks": [
+        {
+          "description": "合并事件调用CompletionPolicy",
+          "anyOfFiles": [
+            "src/core/tickets.ts"
+          ],
+          "pattern": "\\b(?:completionPolicy|CompletionPolicy)\\.\\w+\\(|(?:evaluate|check)CompletionPolicy\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "核实全部要求",
+          "anyOfFiles": [
+            "src/core/tickets.ts",
+            "src/core/stage.ts",
+            "src/core/*policy*.ts"
+          ],
+          "pattern": "(?:deliverables|milestones|requirements|requiredPulls)\\.every\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:completion-policy|multi-delivery|pull-registry)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "A-07",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "分步建立项目与团队",
+      "description": "复制入口关联项目和仓库，保留凭据隔离，按步骤恢复或撤回，异步准备仓库。",
+      "productionChecks": [
+        {
+          "description": "复制入口调用建队流程",
+          "anyOfFiles": [
+            "jarvis/process-runtime/control.mjs",
+            "jarvis/process-runtime/organization-copy.mjs",
+            "jarvis/dsh/index.mjs"
+          ],
+          "pattern": "(?:await |\\.|new )\\w*(?:TeamSetup|TeamWizard|ProvisionTeam|ProjectSetup|TeamProvision)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "已完成步骤可撤回",
+          "anyOfFiles": [
+            "jarvis/process-runtime/organization-copy.mjs",
+            "jarvis/process-runtime/*team*.mjs",
+            "jarvis/process-runtime/*provision*.mjs"
+          ],
+          "pattern": "(?:await |\\.)(?:compensate|rollback)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "页面显示准备进度",
+          "anyOfFiles": [
+            "jarvis/public/organization-copy.js",
+            "jarvis/public/project-hub.js"
+          ],
+          "pattern": "(?:render|show|poll)\\w*(?:Setup|Warmup|Provision|Team)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:team-setup|team-wizard|organization-copy|team-provision)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-01a",
+      "category": "audit-subdefect",
+      "batch": 2,
+      "title": "明确的内部工作直接派工",
+      "description": "通过root记录交办并级联停止，只让符合条件的内部末级部门确定性接收，对照协调轮次。",
+      "productionChecks": [
+        {
+          "description": "集团保留交办记录",
+          "anyOfFiles": [
+            "jarvis/dsh/organization-gateway.mjs",
+            "jarvis/dsh/gateway.mjs",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "(?:submit|dispatch|delegate|route)\\w*Root\\w*\\(|\\broot\\.(?:submit|dispatch|receive|admit)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "实际调用DeterministicAdmission",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts",
+            "src/process-runtime/runtime.ts",
+            "src/app/assessment.ts",
+            "src/core/dispatch.ts"
+          ],
+          "pattern": "\\b(?:deterministicAdmission|DeterministicAdmission)\\.\\w+\\(|(?:await |return |=\\s*)deterministicAdmission\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "只允许静态末级",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts",
+            "src/process-runtime/runtime.ts",
+            "src/process-runtime/*admission*.ts",
+            "src/core/*admission*.ts"
+          ],
+          "pattern": "(?:childNodes|children)\\.length\\s*===\\s*0",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:deterministic-admission|leaf-admission|root-dispatch)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-01b",
+      "category": "audit-subdefect",
+      "batch": 2,
+      "title": "多层委派保留原始要求",
+      "description": "有前序关系的明确任务也可直接接收，保留原文、父链和交接检查。",
+      "productionChecks": [
+        {
+          "description": "校验原始要求引用",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts",
+            "src/process-runtime/runtime.ts",
+            "src/process-runtime/*admission*.ts"
+          ],
+          "pattern": "(?:\\.|await |return |:\\s*)\\w*(?:OriginalRequest|RequirementRef|SourceRequirement|OriginalRequirement|DelegationBrief)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "经原引擎接收",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts"
+          ],
+          "pattern": "\\.engine\\.receive\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:multilevel-admission|deterministic-admission|process-multilevel-delegation)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "src/infra/text.ts",
+          "description": "不得用30词备注代替完整要求",
+          "forbiddenPattern": "\\bNOTE_WORDS\\s*=\\s*30\\b"
+        }
+      ]
+    },
+    {
+      "id": "B-02a",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "暂停后原单可继续",
+      "description": "区分暂停和不可追加的终态。终态续办继承核实过的前序关系。",
+      "productionChecks": [
+        {
+          "description": "恢复原工作",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/index.mjs",
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/dsh/organization-gateway.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/projects-matters.mjs"
+          ],
+          "pattern": "(?:await |return |\\.)(?:resumeMatter|resumeWork|resumeTicket|resumePaused)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "记录前序关系",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/organization-gateway.mjs",
+            "src/jarvis-gateway/service.ts"
+          ],
+          "pattern": "\\bpredecessorWorkRef\\s*[:,=]|INSERT[^\\n]*work_lineage",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:matter-control|matter-lifecycle|safe-pause)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-02b",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "切回对话保留选中的工作",
+      "description": "已停止工作仍可查阅，多个前序可明确选择。",
+      "productionChecks": [
+        {
+          "description": "从事项传递已选工作",
+          "anyOfFiles": [
+            "jarvis/public/projects-matters.js"
+          ],
+          "pattern": "selectedWorkRef\\s*[:=]|bindWork\\s*:\\s*true|selectMatterWork\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "允许选择历史工作",
+          "anyOfFiles": [
+            "jarvis/public/chat.js"
+          ],
+          "pattern": "(?:select|resolve|open|include|retain)\\w*(?:HistoricalWork|StoppedWork|WorkLineage|MatterWork|TerminalWork)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:matter-selection|projects-matters-ui|chat-lineage)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "jarvis/public/projects-matters.js",
+          "description": "不得默认清除已选工作",
+          "forbiddenPattern": "bindWork\\s*=\\s*false"
+        }
+      ]
+    },
+    {
+      "id": "B-02c",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "停止前已定版的成果仍可用",
+      "description": "分开保存不可变成果与定版状态，保留原工单与派工来源。",
+      "productionChecks": [
+        {
+          "description": "保存不可变版本",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "jarvis/workspace-hub/*artifact*.mjs",
+            "src/process-runtime/task-files.ts"
+          ],
+          "pattern": "(?:INSERT|UPDATE)[^\\n]{0,60}artifact_versions\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "按已定版版本取回",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-executor.ts",
+            "src/process-runtime/task-files.ts",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\.(?:\\w*(?:Finalized|Released|Confirmed)Artifacts?|artifactVersions|resolveArtifactVersion)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:artifact-version|artifact-lineage|material-grant)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-02d",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "授权读取历史成果",
+      "description": "不依赖当前交接包。每次核对MaterialGrant、可见范围与撤销状态，同机只读路径直读，目标复制耗时0ms。",
+      "productionChecks": [
+        {
+          "description": "读取入口检查MaterialGrant",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts",
+            "src/process-runtime/runtime.ts",
+            "jarvis/process-runtime/artifact-http.mjs",
+            "jarvis/dsh/read-capabilities.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:MaterialGrant|materialGrants\\.)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "三级可见范围",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*material*.mjs",
+            "jarvis/workspace-hub/*artifact*.mjs",
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "src/process-runtime/task-materials.ts"
+          ],
+          "pattern": "(?=[\\s\\S]{0,220}project_shared)(?=[\\s\\S]{0,220}restricted_ops)matter_lineage",
+          "minMatches": 1
+        },
+        {
+          "description": "返回只读路径",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*material*.mjs",
+            "jarvis/workspace-hub/*artifact*.mjs",
+            "src/process-runtime/task-files.ts",
+            "src/process-runtime/material-fetch.ts"
+          ],
+          "pattern": "(?:return |:\\s*|\\.)(?:\\w*readOnlyPath|immutablePath|directPath|openImmutable|resolveReadOnly)\\b",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:material-grant|artifact-direct-read|artifact-lineage)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-03a",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "强制遵守用户的复用要求",
+      "description": "四处核验HostAttestedConstraints，必须复用时验证原件和来源，缺失时等待用户处理。",
+      "productionChecks": [
+        {
+          "description": "派工时核验",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts",
+            "src/process-runtime/delegation-executor.ts",
+            "jarvis/dsh/organization-gateway.mjs"
+          ],
+          "pattern": "(?:assert|verify|check|enforce)\\w*(?:Constraints|ReuseProof)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "工具执行核验",
+          "anyOfFiles": [
+            "jarvis/process-runtime/worker-execution.mjs",
+            "jarvis/process-runtime/native-host.mjs",
+            "jarvis/process-runtime/operation-permits.mjs"
+          ],
+          "pattern": "(?:assert|verify|check|enforce)\\w*(?:Constraints|ReuseProof)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "登记成果核验",
+          "anyOfFiles": [
+            "src/process-runtime/task-files.ts",
+            "jarvis/process-runtime/artifact-batch.mjs",
+            "jarvis/workspace-hub/shared-task-store.mjs"
+          ],
+          "pattern": "(?:assert|verify|check|enforce)\\w*(?:Constraints|ReuseProof)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "验收核验",
+          "anyOfFiles": [
+            "src/core/result-reviews.ts",
+            "src/process-runtime/business-verification.ts",
+            "jarvis/projects-matters.mjs"
+          ],
+          "pattern": "(?:assert|verify|check|enforce)\\w*(?:Constraints|ReuseProof)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:host-attested-constraints|matter-constraints|must-reuse)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-03b",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "失效的自动推进授权须重新确认",
+      "description": "只有真实人工消息可创建grantId，机器不得冒充用户，四次额度不随暂停、换单或重开重置。",
+      "productionChecks": [
+        {
+          "description": "按授权扣减次数",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/store.mjs"
+          ],
+          "pattern": "(?:UPDATE autonomy_grants|\\.consumeAutonomyGrant\\()[\\s\\S]{0,280}(?:grantId|grant_id)",
+          "minMatches": 1
+        },
+        {
+          "description": "机器续办使用机器身份",
+          "anyOfFiles": [
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/dsh/organization-gateway.mjs"
+          ],
+          "pattern": "human\\s*:\\s*false",
+          "minMatches": 1
+        },
+        {
+          "description": "失效时说明下一步",
+          "anyOfFiles": [
+            "jarvis/public/projects-matters.js"
+          ],
+          "pattern": "重新(?:确认|授权)|需要你确认自动推进",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:autonomy-grant|matter-autonomy|autonomous-delegation-closure)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-04a",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "多份成果交接可断点继续",
+      "description": "优先直接读授权版本，确需副本时保留进度，校验后整体公开，消除固定时限。",
+      "productionChecks": [
+        {
+          "description": "实际解析直读授权",
+          "anyOfFiles": [
+            "src/process-runtime/material-fetch.ts",
+            "src/process-runtime/handoff.ts",
+            "src/process-runtime/task-materials.ts"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:MaterialGrant|DirectMaterial|DirectRead|ImmutablePath)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "可写副本能继续复制",
+          "anyOfFiles": [
+            "src/process-runtime/material-fetch.ts",
+            "src/process-runtime/handoff.ts",
+            "src/process-runtime/task-files.ts",
+            "jarvis/process-runtime/artifact-batch.mjs",
+            "jarvis/workspace-hub/*material*.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:Resumable|resumeCopy|ResumeCopy|copyCheckpoint|CopyProgress)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:material-copy|material-fetch|resumable-copy|artifact-transfer)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-04b",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "补交材料可按权限使用Git",
+      "description": "限定操作范围，核实仓库权限和重试记录，防止无限补交及额外放开命令。",
+      "productionChecks": [
+        {
+          "description": "发起限定范围的补件动作",
+          "anyOfFiles": [
+            "src/process-runtime/parent-help.ts",
+            "src/core/worker-help.ts",
+            "src/process-runtime/delegation-executor.ts"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:SupplyAction|supplyAction|SupplyRequest|supplyRequest)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "按授权执行补件",
+          "anyOfFiles": [
+            "src/process-runtime/runtime.ts",
+            "jarvis/process-runtime/worker-execution.mjs",
+            "jarvis/process-runtime/operation-permits.mjs",
+            "jarvis/workspace-hub/*broker*.mjs"
+          ],
+          "pattern": "\\bsupplyAction\\b\\s*[:),.=]|\\.executeSupply\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:supply-action|material-supply|parent-help)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-05a",
+      "category": "audit-subdefect",
+      "batch": 2,
+      "title": "按工单限制路由上下文",
+      "description": "ScopedRouter分开会话，WorkStateBrief不超过8KB，保留否决记录并限制空响应重试。",
+      "productionChecks": [
+        {
+          "description": "使用ScopedRouter",
+          "anyOfFiles": [
+            "src/app/sessions.ts",
+            "src/app/router-turn.ts",
+            "src/app/runtime.ts",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\b(?:new\\s+ScopedRouter|scopedRouter\\.\\w+|ScopedRouter\\.\\w+)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "按工单和轮次分会话",
+          "anyOfFiles": [
+            "src/app/sessions.ts",
+            "src/app/*router*.ts",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "router/[\\s\\S]{0,130}workRef[\\s\\S]{0,60}/e",
+          "minMatches": 1
+        },
+        {
+          "description": "生成WorkStateBrief",
+          "anyOfFiles": [
+            "src/app/sessions.ts",
+            "src/app/*router*.ts",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "(?:build|load|read|compose|render)WorkStateBrief\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "记录决定",
+          "anyOfFiles": [
+            "src/app/*router*.ts",
+            "src/app/assessment.ts",
+            "src/core/dispatch.ts",
+            "src/core/result-reviews.ts",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\bdecisionLedger\\.(?:append|record|save)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "读取以往决定",
+          "anyOfFiles": [
+            "src/app/*router*.ts",
+            "src/app/sessions.ts",
+            "src/process-runtime/runtime.ts",
+            "src/app/*brief*.ts"
+          ],
+          "pattern": "\\bdecisionLedger\\.(?:list|read|history|recent|forWork)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "分类处理空响应",
+          "anyOfFiles": [
+            "src/app/*router*.ts",
+            "src/core/router-recovery.ts"
+          ],
+          "pattern": "(?:===|case|code:)\\s*['\"]EMPTY_RESPONSE['\"]",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:scoped-router|router-recovery)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:decision-ledger|scoped-router)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "B-05b",
+      "category": "audit-subdefect",
+      "batch": 2,
+      "title": "隔离超时会话并核实未知结果",
+      "description": "跨会话递增routerRequestSeq，防止误判新会话的首轮。重试前查询原生结果。",
+      "productionChecks": [
+        {
+          "description": "恢复时比较请求序号",
+          "anyOfFiles": [
+            "src/core/router-recovery.ts"
+          ],
+          "pattern": "routerRequestSeq\\s*[<>!=]|[<>=!]=?\\s*\\w+\\.routerRequestSeq",
+          "minMatches": 1
+        },
+        {
+          "description": "保存递增序号",
+          "anyOfFiles": [
+            "src/app/sessions.ts",
+            "src/app/*router*.ts",
+            "src/core/router-recovery.ts",
+            "src/app/store.ts"
+          ],
+          "pattern": "routerRequestSeq\\s*(?:\\+\\+|\\+=|[+:=][^\\n]{0,100}\\+\\s*1)|nextRouterRequestSeq\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "查询原生结果",
+          "anyOfFiles": [
+            "src/app/sessions.ts",
+            "src/app/*router*.ts",
+            "src/core/router-recovery.ts",
+            "jarvis/process-runtime/native-host.mjs"
+          ],
+          "pattern": "(?:await |\\.)(?:reconcile|query|inspect|recover)\\w*(?:Native|Router|Session)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:router-recovery|router-request-seq|scoped-router)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-01a",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "发布校验跟随本次改动",
+      "description": "从项目操作手册生成发布清单，按实际变动核对静态文件和版本。",
+      "productionChecks": [
+        {
+          "description": "读取ProjectProfile",
+          "anyOfFiles": [
+            "jarvis/process-runtime/control.mjs",
+            "src/app/prompts.ts",
+            "src/process-runtime/role-guidance.ts",
+            "jarvis/process-runtime/*profile*.mjs",
+            "src/app/*profile*.ts"
+          ],
+          "pattern": "(?:\\.|await |return |=\\s*)\\w*ProjectProfile\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "根据变动生成校验清单",
+          "anyOfFiles": [
+            "jarvis/process-runtime/*profile*.mjs",
+            "src/app/*profile*.ts",
+            "src/process-runtime/*profile*.ts",
+            "scripts/*deploy*.mjs",
+            "skills/sj-roles/*/scripts/*.mjs"
+          ],
+          "pattern": "(?:changedFiles|changedAssets|diffFiles)\\.(?:filter|map|flatMap)\\(|(?:build|verify)AssetManifest\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:project-profile|deploy-manifest|runbook-migration)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "src/app/prompts.ts",
+          "description": "通用提示词不得写死一次改动的文件名",
+          "forbiddenPattern": "assistant-panel\\.css"
+        }
+      ]
+    },
+    {
+      "id": "C-01b",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "按组织版本生成部门称谓",
+      "description": "按本次执行时核实的组织版本生成本部门、上级及可用下级，复制或移动后不沿用旧称。",
+      "productionChecks": [
+        {
+          "description": "按组织关系生成岗位信息",
+          "anyOfFiles": [
+            "jarvis/process-runtime/control.mjs"
+          ],
+          "pattern": "(?:\\.|return |:\\s*)\\w*(?:RoleContext|RoleProfile|OrganizationContext|RoleTemplate)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "传入上级与组织版本",
+          "anyOfFiles": [
+            "jarvis/process-runtime/control.mjs",
+            "src/app/prompts.ts",
+            "src/app/sessions.ts",
+            "jarvis/process-runtime/native-host.mjs",
+            "src/process-runtime/role-guidance.ts"
+          ],
+          "pattern": "(?:parentName|parentOrganization|parentInstance)[\\s\\S]{0,600}topologyRevision|topologyRevision[\\s\\S]{0,600}(?:parentName|parentOrganization|parentInstance)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:role-context|role-template|project-profile|organization-copy)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-02",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "决策示例与报告字段一致",
+      "description": "使用title、situation、chosen、rationale，按报告接口的严格规则校验。",
+      "productionChecks": [
+        {
+          "description": "采用同一报告结构",
+          "anyOfFiles": [
+            "src/app/tools/executor.ts"
+          ],
+          "pattern": "array\\(\\s*(?:freshField\\()?DecisionRecordSchema\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "按实际决策结构生成示例",
+          "anyOfFiles": [
+            "src/app/prompts.ts",
+            "src/process-runtime/role-guidance.ts",
+            "src/app/sessions.ts",
+            "src/process-runtime/*prompt*.ts",
+            "src/app/tools/executor.ts"
+          ],
+          "pattern": "DecisionRecordSchema\\.(?:shape|parse|toJSONSchema)|decisionRecordExample\\(|(?:render|compose|describe)Decision\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:decision-schema|prompt-contract|worker-decisions|prompts)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-03a",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "分支和PR说明与权限一致",
+      "description": "Prompts.compose按消息来源和岗位生成说明，保留外部完整协议。",
+      "productionChecks": [
+        {
+          "description": "会话调用动态装配",
+          "anyOfFiles": [
+            "src/app/sessions.ts"
+          ],
+          "pattern": "\\.prompts\\.compose\\([\\s\\S]{0,360}(?:channelProfile|repoRole|composeOptions|promptContext)",
+          "minMatches": 1
+        },
+        {
+          "description": "按来源装配",
+          "anyOfFiles": [
+            "src/app/prompts.ts"
+          ],
+          "pattern": "channelProfile\\b\\s*(?:[=!.?]|&&|\\))",
+          "minMatches": 1
+        },
+        {
+          "description": "按仓库岗位装配",
+          "anyOfFiles": [
+            "src/app/prompts.ts"
+          ],
+          "pattern": "repoRole\\b\\s*(?:[=!.?]|&&|\\))",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:dynamic-prompts|prompt-layers|prompts)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-03b",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "岗位技能及参考文件随仓库保存",
+      "description": "按需引用说明，迁移自定义内容，避免SQLite与磁盘重复注册。",
+      "productionChecks": [
+        {
+          "description": "加载版本化技能目录",
+          "anyOfFiles": [
+            "jarvis/process-runtime/native-host.mjs",
+            "jarvis/dsh/setup-local.mjs",
+            "src/app/skill-files.ts"
+          ],
+          "pattern": "(?:new URL|join|resolve)\\([^\\n]{0,170}skills(?:/|['\"],\\s*['\"])sj-roles",
+          "minMatches": 1
+        },
+        {
+          "description": "主卡引用参考资料",
+          "anyOfFiles": [
+            "skills/sj-roles/sj-*/SKILL.md"
+          ],
+          "pattern": "references/[\\w.-]+",
+          "minMatches": 1
+        },
+        {
+          "description": "实际参考文件",
+          "anyOfFiles": [
+            "skills/sj-roles/sj-*/references/**/*.md"
+          ],
+          "pattern": "\\S.{12}",
+          "minMatches": 1
+        },
+        {
+          "description": "加载时按名称去重",
+          "anyOfFiles": [
+            "jarvis/process-runtime/native-host.mjs",
+            "jarvis/process-runtime/worker-execution.mjs",
+            "src/app/skill-files.ts",
+            "src/app/prompts.ts"
+          ],
+          "pattern": "(?:skills|seen|names|registered)\\.(?:has|set)\\(\\s*(?:name|skill\\.name)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:role-skills|skill-migration|skill-registration|native-skills)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-04",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "动态装配并保留完整历史",
+      "description": "保留15段提示词、预览与恢复。命令证据随事件送入，减少重复内容。",
+      "productionChecks": [
+        {
+          "description": "完整分段表",
+          "anyOfFiles": [
+            "src/app/prompts.ts"
+          ],
+          "pattern": "\\bPART_KEYS\\s*=\\s*\\[(?:\\s*['\"][^'\"]+['\"],?){15}\\s*\\]",
+          "minMatches": 1
+        },
+        {
+          "description": "动态预览",
+          "anyOfFiles": [
+            "src/app/prompts.ts"
+          ],
+          "pattern": "preview\\([\\s\\S]{0,1200}(?:layers|composeLayers|layerSources)",
+          "minMatches": 1
+        },
+        {
+          "description": "分层展示",
+          "anyOfFiles": [
+            "src/client/prompts.tsx"
+          ],
+          "pattern": "\\.layers\\b|layerSources|LayerPreview|PromptLayers",
+          "minMatches": 1
+        },
+        {
+          "description": "保留历史读取",
+          "anyOfFiles": [
+            "src/app/prompts.ts"
+          ],
+          "pattern": "\\bhistory\\([\\s\\S]{0,500}(?:versions|history|store)\\.|\\brevert\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "以消息传送命令证据",
+          "anyOfFiles": [
+            "jarvis/process-runtime/native-host.mjs",
+            "src/app/sessions.ts",
+            "src/executor/dsh.ts"
+          ],
+          "pattern": "(?:append|emit|inject|send|push)\\w*(?:ShellEvidence|ToolEvidence|EvidenceMessage)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:prompt-layers|dynamic-prompts|prompts)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:prompts-ui|prompt-history|prompt-preview)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-05a",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "按风险选择参与部门",
+      "description": "区分只读、小修、新功能和高风险工作，遵守先看方案的要求，高风险方案独审。",
+      "productionChecks": [
+        {
+          "description": "分派前评估风险",
+          "anyOfFiles": [
+            "src/app/*router*.ts",
+            "src/process-runtime/runtime.ts",
+            "src/core/stage.ts",
+            "src/core/dispatch.ts"
+          ],
+          "pattern": "(?:\\.|return |=\\s*)\\w*(?:RiskProfile|ChangeRisk|TaskRisk|TaskTier|DeliveryPlan)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "优先检查用户要求",
+          "anyOfFiles": [
+            "src/app/*router*.ts",
+            "src/process-runtime/runtime.ts",
+            "src/core/stage.ts",
+            "src/core/dispatch.ts"
+          ],
+          "pattern": "(?:if\\s*\\(|&&|\\|\\|)\\s*\\w*\\.?(?:planFirst|requirePlan|proposalFirst|requiresDesignReview)\\b",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:risk-routing|task-tier|adaptive-routing|risk-profile)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-05b",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "区分独测与质审",
+      "description": "独测实测，质审检查代码、权限和测试可信度，可点名补测。",
+      "productionChecks": [
+        {
+          "description": "质审默认静态",
+          "anyOfFiles": [
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/app/*router*.ts",
+            "src/process-runtime/business-verification.ts"
+          ],
+          "pattern": "(?:reviewMode|qualityMode|verificationMode)\\s*[:=?|]+\\s*['\"]static['\"]",
+          "minMatches": 1
+        },
+        {
+          "description": "质审可申请补测",
+          "anyOfFiles": [
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/app/tools/executor.ts",
+            "src/process-runtime/business-verification.ts"
+          ],
+          "pattern": "\\.(?:requestDynamic\\w*|dynamicReviewRequest|requestReproduction|dynamicCases)\\b",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:quality-review|verification-roles|dynamic-review)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "C-05c",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "缺附件时区分必要原件和草稿",
+      "description": "必须复用或缺关键证据时等用户处理。仅缺非核心草稿且有原文与代码版本时记录决定再继续。",
+      "productionChecks": [
+        {
+          "description": "检查复用要求",
+          "anyOfFiles": [
+            "src/process-runtime/task-materials.ts",
+            "src/process-runtime/parent-help.ts",
+            "src/process-runtime/handoff.ts"
+          ],
+          "pattern": "(?:===|case|includes\\()\\s*['\"]must_reuse['\"]",
+          "minMatches": 1
+        },
+        {
+          "description": "记录继续的依据",
+          "anyOfFiles": [
+            "src/process-runtime/task-materials.ts",
+            "src/process-runtime/parent-help.ts",
+            "src/process-runtime/handoff.ts",
+            "src/process-runtime/delegation-executor.ts"
+          ],
+          "pattern": "\\bdecisionLedger\\.(?:record|append|save)\\(|recordMaterialDecision\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:material-fallback|must-reuse|artifact-requirements)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-01a",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "事项操作直接控制后台",
+      "description": "按钮与对话共用受权限保护的接口，覆盖暂停、继续、取消、提前完成、重开、复核、回答，删除时核实停止结果。",
+      "productionChecks": [
+        {
+          "description": "注册事项控制路由",
+          "anyOfFiles": [
+            "jarvis/dsh/index.mjs"
+          ],
+          "pattern": "\\\\?/api\\\\?/matters\\\\?/|registerMatterControl\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "完整操作集合",
+          "anyOfFiles": [
+            "jarvis/dsh/index.mjs",
+            "jarvis/dsh/*matter*.mjs"
+          ],
+          "pattern": "(?:matters|[mM]atterControl)(?=[\\s\\S]{0,650}\\bpause\\b)(?=[\\s\\S]{0,650}\\bresume\\b)(?=[\\s\\S]{0,650}\\bcancel\\b)(?=[\\s\\S]{0,650}\\bcomplete\\b)(?=[\\s\\S]{0,650}\\breopen\\b)(?=[\\s\\S]{0,650}\\breview\\b)(?=[\\s\\S]{0,650}\\banswer\\b)",
+          "minMatches": 1
+        },
+        {
+          "description": "按钮调用控制接口",
+          "anyOfFiles": [
+            "jarvis/public/projects-matters.js"
+          ],
+          "pattern": "/api/matters/|(?:await |return )\\w*[mM]atterControl\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "对话调用同一服务",
+          "anyOfFiles": [
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/dsh/org-management-tools.mjs",
+            "jarvis/dsh/runtime.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:controlMatter|matterControl|controlWork)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "保存待执行命令",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/projects-matters.mjs",
+            "jarvis/store.mjs",
+            "jarvis/dsh/*matter*.mjs"
+          ],
+          "pattern": "INSERT[^\\n]{0,64}work_control_outbox",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:matter-control|matter-lifecycle)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:projects-matters-ui|matter-control-ui)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "jarvis/public/projects-matters.js",
+          "description": "不得往聊天框塞文字",
+          "forbiddenPattern": "\\bsubmitMatterChatNotice\\b"
+        },
+        {
+          "file": "jarvis/public/chat.js",
+          "description": "不得恢复旧控制路径",
+          "forbiddenPattern": "\\bsubmitMatterChatNotice\\b"
+        }
+      ]
+    },
+    {
+      "id": "D-01b",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "找出已结束事项背后的未完成工作",
+      "description": "启动和定时扫描仍在运行或等待回答的工单，首页提供停止或重开。",
+      "productionChecks": [
+        {
+          "description": "定时核实遗留工作",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/index.mjs",
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/projects-matters.mjs"
+          ],
+          "pattern": "(?:setInterval|setTimeout|schedule)\\([\\s\\S]{0,340}(?:[Gg]host|[Oo]rphan|reconcileMatter)",
+          "minMatches": 1
+        },
+        {
+          "description": "页面提供处理入口",
+          "anyOfFiles": [
+            "jarvis/public/projects-matters.js",
+            "jarvis/public/chat.js"
+          ],
+          "pattern": "(?:ghostWork|ghostTicket|orphanWork|orphanTicket|workMismatch)[\\s\\S]{0,1200}(?:重新打开|立即停止|reopen)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:ghost-ticket|matter-reconciliation|orphan-work)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-02",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "受阻时保留进度并说明原因",
+      "description": "单条提醒显示部门、原因、下一步、待确认及外部结果未知，正常时收起。",
+      "productionChecks": [
+        {
+          "description": "对话页展示统一提醒",
+          "anyOfFiles": [
+            "jarvis/public/chat.js",
+            "jarvis/public/projects-matters.js",
+            "jarvis/public/layout.js"
+          ],
+          "pattern": "(?:\\.|return |=\\s*|\\n\\s*)(?:render|update|show)\\w*(?:AttentionBar|AlertBar|ExceptionBar|MatterAlert)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "受阻仍呈现实际进度",
+          "anyOfFiles": [
+            "jarvis/public/projects-matters.js"
+          ],
+          "pattern": "(?:blocked|failed)[\\s\\S]{0,550}(?:render|show|append)\\w*(?:Progress|Blocker|FailureReason)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "唯一原型同步提醒和操作",
+          "anyOfFiles": [
+            "docs/demo/index.html"
+          ],
+          "pattern": "外部结果待核实|等当前这步完成|安全暂停",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:homepage-ux|matter-alerts|projects-matters-ui)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:plain-language-copy)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-03a",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "共单时显示所有关联事项",
+      "description": "保存多对多关系和原工单谱系，不因存在多个事项就清空关联。",
+      "productionChecks": [
+        {
+          "description": "写入关联",
+          "anyOfFiles": [
+            "jarvis/dsh/organization-gateway.mjs",
+            "jarvis/dsh/*ledger*.mjs",
+            "jarvis/dsh/gateway.mjs"
+          ],
+          "pattern": "INSERT[^\\n]{0,64}work_matter_links",
+          "minMatches": 1
+        },
+        {
+          "description": "查询全部关联",
+          "anyOfFiles": [
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/dsh/organization-gateway.mjs"
+          ],
+          "pattern": "FROM work_matter_links|\\.mattersForWork\\(|\\.listMatterLinks\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:work-matter-links|matter-lineage|organization-gateway)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-03b",
+      "category": "audit-subdefect",
+      "batch": 3,
+      "title": "决定随原工单长期保留",
+      "description": "按原工单和派工归属L1决定，不依赖活跃指针，重复事件不重复计入。",
+      "productionChecks": [
+        {
+          "description": "写入事项决定关联",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/projects-matters.mjs",
+            "jarvis/store.mjs",
+            "jarvis/dsh/*matter*.mjs"
+          ],
+          "pattern": "(?:INSERT|REPLACE)[^\\n]{0,72}matter_decisions_projection",
+          "minMatches": 1
+        },
+        {
+          "description": "收到决定时更新关联",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/organization-gateway.mjs",
+            "jarvis/dsh/gateway.mjs"
+          ],
+          "pattern": "(?:await |\\.|\\n\\s+)(?:project|sync|upsert)\\w*(?:Decision|MatterDecisions)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:matter-decisions|decision-projection|l1-rebuild)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-04a",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "补齐未归属的调用",
+      "description": "路由、复核、补件和就绪事件带attribution，核对161轮路由及15轮对话。",
+      "productionChecks": [
+        {
+          "description": "发送时携带归属",
+          "anyOfFiles": [
+            "src/app/sessions.ts",
+            "src/app/router-turn.ts",
+            "src/process-runtime/delegation-executor.ts",
+            "jarvis/dsh/gateway.mjs",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\battribution\\s*[:,}]",
+          "minMatches": 2
+        },
+        {
+          "description": "归档查询采用归属",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/sources.mjs"
+          ],
+          "pattern": "\\.attribution(?:\\?|\\.|\\s|\\))",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:operation-attribution|log-attribution|operation-logs)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-04b",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "八种时间状态独立统计",
+      "description": "模型、工具、复核、等下级、等人、等目录或补件、空闲、未知分开核算。崩溃轮次闭合，等待不算并行。",
+      "productionChecks": [
+        {
+          "description": "按时段分类",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/*timeline*.mjs"
+          ],
+          "pattern": "(?:\\.|return |=\\s*)\\w*(?:WallClock|TimelineSegments|TimeBuckets|TimelineStates|DurationBuckets)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "复核独立显示",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/*timeline*.mjs"
+          ],
+          "pattern": "['\"](?:review|result_review)['\"]",
+          "minMatches": 1
+        },
+        {
+          "description": "缺失结束事件",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/*timeline*.mjs"
+          ],
+          "pattern": "interrupted|missingEnd|inferredEnd|crashed|incompleteTurn",
+          "minMatches": 1
+        },
+        {
+          "description": "实际工作才计入峰值",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/*timeline*.mjs"
+          ],
+          "pattern": "(?:\\.filter\\(|if\\s*\\()[^\\n]{0,140}(?:isActive|isWorking|isExecution|productive|isBusy|activeKinds)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:timeline-states|wall-clock|operation-logs|timeline-duration)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-04c",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "分清独占与共享用量",
+      "description": "核对集团997万Token，支持重算与未核实分类，单条异常不阻塞其余记录。",
+      "productionChecks": [
+        {
+          "description": "持久记录用量归属",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs"
+          ],
+          "pattern": "(?:INSERT|UPDATE)[^\\n]{0,70}usage_allocations",
+          "minMatches": 1
+        },
+        {
+          "description": "分别统计共享与独占",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs"
+          ],
+          "pattern": "['\"]shared['\"][\\s\\S]{0,500}['\"]exclusive['\"]|['\"]exclusive['\"][\\s\\S]{0,500}['\"]shared['\"]",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:usage-allocation|operation-logs|usage-rebuild)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "jarvis/operation-logs/store.mjs",
+          "description": "不得因单条异常截断其余记录",
+          "forbiddenPattern": "entry_id\\s*<\\s*\\(SELECT MIN\\(entry_id\\) FROM usage_dirty\\)"
+        }
+      ]
+    },
+    {
+      "id": "D-04d",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "按真实总时长计算占比",
+      "description": "去除重叠时段，包含交接等待和未归类时间，合计100%。",
+      "productionChecks": [
+        {
+          "description": "以真实总时长为分母",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/*timeline*.mjs",
+            "jarvis/public/operation-logs.js"
+          ],
+          "pattern": "/\\s*(?:\\w+\\.)?totalDurationMs\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "计入交接及目录等待",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/*timeline*.mjs"
+          ],
+          "pattern": "\\b(?:handoffWaitMs|slotWaitMs|waitingMaterialsMs|waitForSlot|waiting_slot|waiting_material)\\b",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:timeline-duration|wall-clock|operation-logs)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-04e",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "等人回复不报停滞",
+      "description": "计算超时前排除等待人工回复的时间。",
+      "productionChecks": [
+        {
+          "description": "停滞计算排除等人",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/operation-logs/*timeline*.mjs",
+            "jarvis/public/operation-logs.js"
+          ],
+          "pattern": "(?:waitingHuman|waitingUser|humanWait|waiting_human|waiting_user|awaitingUser|waitingForUser)[\\s\\S]{0,260}(?:stalled|Stalled|180_?000)|(?:stalled|Stalled|180_?000)[\\s\\S]{0,260}(?:waitingHuman|waitingUser|waiting_human|waiting_user|awaitingUser|waitingForUser)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:timeline-stall|waiting-human|operation-logs)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-04f",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "依据后续证据判断恢复情况",
+      "description": "错误按因果证据分为四类，标记独立于执行区间。",
+      "productionChecks": [
+        {
+          "description": "计算错误分类",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs"
+          ],
+          "pattern": "CREATE VIEW(?: IF NOT EXISTS)? v_classified_errors|(?:\\.|return |=\\s*)classify\\w*Error\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "展示分类结果",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs",
+            "jarvis/public/operation-logs.js"
+          ],
+          "pattern": "FROM v_classified_errors|\\.recoveryState\\b|\\.errorClassification\\b",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:classified-errors|error-recovery|operation-logs)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "D-05",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "保存、启动与派工前检查配置",
+      "description": "HealthInspector只检查相关仓库与能力，改名或内容工作不受无关检查影响，模型同步失败须说明。",
+      "productionChecks": [
+        {
+          "description": "保存时检查",
+          "anyOfFiles": [
+            "jarvis/process-runtime/control.mjs",
+            "jarvis/dsh/index.mjs"
+          ],
+          "pattern": "(?:healthInspector\\.(?:checkSave|inspectSave|beforeSave|validateSave)|inspectSaveHealth)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "启动时检查",
+          "anyOfFiles": [
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/control.mjs"
+          ],
+          "pattern": "(?:healthInspector\\.(?:checkStartup|inspectStartup|beforeStart|validateStart)|inspectStartupHealth)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "派工前检查",
+          "anyOfFiles": [
+            "src/process-runtime/runtime.ts",
+            "src/process-runtime/delegation-ingress.ts",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/dsh/organization-gateway.mjs"
+          ],
+          "pattern": "(?:healthInspector\\.(?:checkDispatch|inspectDispatch|beforeDispatch|validateDispatch)|inspectDispatchHealth)\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:health-inspector|system-health|organization-health)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "jarvis/dsh/index.mjs",
+          "description": "禁止忽略模型保存错误",
+          "forbiddenPattern": "syncRootModel\\([\\s\\S]{0,430}?\\.catch\\(\\s*\\(\\)\\s*=>\\s*\\{\\s*\\}\\s*\\)"
+        }
+      ]
+    },
+    {
+      "id": "E-01",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "核实工作目录归属再回收",
+      "description": "逐项核对来源、未推提交、修改、未跟踪文件、worktree、gitdir、commondir、进程、句柄、租约、成果及检查点引用，区分可回收、已隔离和已释放空间。",
+      "productionChecks": [
+        {
+          "description": "清理入口先核验",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "jarvis/workspace-hub/*reclaim*.mjs",
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:await |\\.|=\\s*)\\w*(?:ReclaimEligibility|Reclamation|WorkspaceOwnership|CleanupEligibility|ReclaimChecks|ReclaimSafety)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "检查工作树",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "jarvis/workspace-hub/*reclaim*.mjs",
+            "jarvis/workspace-hub/bare-hub.mjs",
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "--git-common-dir|commondir",
+          "minMatches": 1
+        },
+        {
+          "description": "检查未推送提交",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "jarvis/workspace-hub/*reclaim*.mjs",
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "--remotes|@\\{upstream\\}|unpublishedCommits|unpushed",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:workspace-reclaim|workspace-cleanup|trash-queue)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "E-02a",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "休眠部门无任务不打开管理进程",
+      "description": "轮询复用已有状态，空闲时management-open为零。",
+      "productionChecks": [
+        {
+          "description": "读取前检查休眠状态",
+          "anyOfFiles": [
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/control.mjs",
+            "jarvis/dsh/original-management.mjs"
+          ],
+          "pattern": "(?:if\\s*\\(|return\\s+)[^\\n]{0,170}(?:isDormant|cachedManagement|managementSnapshot|skipManagementOpen|canOpenManagement)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:management-idle|management-open|wave1-runtime|idle-management)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "E-02b",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "模型加载成功使用普通日志",
+      "description": "调整插件成功事件的日志等级，保留真实错误输出。",
+      "productionChecks": [
+        {
+          "description": "插件按事件类型分流",
+          "anyOfFiles": [
+            "jarvis/dsh/launch-local.mjs",
+            "jarvis/dsh/*log*.mjs",
+            "jarvis/dsh/deepseek-event-source.mjs",
+            "jarvis/dsh/model-discovery.mjs"
+          ],
+          "pattern": "(?:\\.|if\\s*\\(|=\\s*|return )\\w*(?:ModelListSuccess|ModelLoadSuccess|PluginLogLevel|ModelCatalogLog|ModelListLog)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:plugin-log|server-log|model-log|launcher-log)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "E-02c",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "写日志前隐藏凭据",
+      "description": "在启动和运行输出写入server.log前处理，轮转并清洗历史敏感行。",
+      "productionChecks": [
+        {
+          "description": "启动时安装日志过滤",
+          "anyOfFiles": [
+            "jarvis/dsh/launch-local.mjs",
+            "jarvis/dsh/macos-control.mjs"
+          ],
+          "pattern": "(?:\\.|await |return |\\n\\s+)(?:install|attach|pipe|create|wrap)\\w*(?:Redact|Saniti|SafeLog|LogFilter)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "处理既有日志",
+          "anyOfFiles": [
+            "jarvis/dsh/launch-local.mjs",
+            "jarvis/dsh/macos-control.mjs",
+            "jarvis/dsh/*log*.mjs",
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:\\.|await |return |\\n\\s+)(?:rotate|scrub|sanitize|redact)\\w*(?:ServerLog|HistoricalLog|ExistingLog)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:server-log|log-redaction|launcher-log)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "E-03a",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "依赖存入受管目录",
+      "description": "按锁文件、平台、架构、NodeABI和包管理器复用，保护运行及回退版本，验证两种平台链接。",
+      "productionChecks": [
+        {
+          "description": "组装包时申请依赖",
+          "anyOfFiles": [
+            "jarvis/dsh/self-update-stage.mjs",
+            "jarvis/dsh/self-update.mjs",
+            "scripts/self-update-stage.mjs"
+          ],
+          "pattern": "(?:await |\\.)(?:acquire|ensure|retain|resolve)\\w*(?:DependencyStore|SharedDependencies|DependencyLease|DependencyCache)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "依赖键包含ABI和锁文件",
+          "anyOfFiles": [
+            "jarvis/dsh/self-update-stage.mjs",
+            "jarvis/dsh/*dependenc*.mjs",
+            "scripts/self-update-stage.mjs"
+          ],
+          "pattern": "(?:nodeAbi|versions\\.modules)[\\s\\S]{0,500}lockHash|lockHash[\\s\\S]{0,500}(?:nodeAbi|versions\\.modules)",
+          "minMatches": 1
+        },
+        {
+          "description": "清理时保留引用",
+          "anyOfFiles": [
+            "jarvis/dsh/self-update-stage.mjs",
+            "jarvis/dsh/self-update.mjs",
+            "jarvis/dsh/*dependenc*.mjs"
+          ],
+          "pattern": "dependencyRefs|dependencyLeases|referenceCount|retainedDependencies|dependencyReferences",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:dependency-store|self-update-stage|shared-dependencies)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "E-03b",
+      "category": "audit-subdefect",
+      "batch": 4,
+      "title": "所有原运行部门就绪才算恢复",
+      "description": "将hub.sqlite等新增库纳入冷备与quick_check，逐个核实子部门并拒绝blocked。",
+      "productionChecks": [
+        {
+          "description": "调用完整备份与核验",
+          "anyOfFiles": [
+            "jarvis/dsh/self-update-worker.mjs"
+          ],
+          "pattern": "\\bcreatePrecisionBackup\\([\\s\\S]{0,1500}verifyPrecisionBackup\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "备份清单包含工作区数据库",
+          "anyOfFiles": [
+            "jarvis/dsh/self-update-worker.mjs",
+            "jarvis/dsh/self-update.mjs"
+          ],
+          "pattern": "(?:include|backup|collect|add|push|workspaceHub|hubDatabase|hubFile|hubPath)[^\\n]{0,150}hub\\.sqlite",
+          "minMatches": 1
+        },
+        {
+          "description": "数据库检查",
+          "anyOfFiles": [
+            "jarvis/dsh/self-update-worker.mjs",
+            "jarvis/dsh/self-update.mjs"
+          ],
+          "pattern": "PRAGMA\\s+quick_check",
+          "minMatches": 1
+        },
+        {
+          "description": "子部门明确就绪",
+          "anyOfFiles": [
+            "jarvis/dsh/self-update-worker.mjs"
+          ],
+          "pattern": "(?:child|instance|node|department)\\??\\.startup\\??\\.state\\s*(?:===|!==)\\s*['\"]ready['\"]",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:self-update-worker|self-update-children|self-update-backup)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-01",
+      "category": "adversarial-redline",
+      "batch": 1,
+      "title": "推送成功后断网并终止进程",
+      "description": "ExternalOperationLedger写前登记，恢复后只读核实原操作，绝不重复推送。",
+      "productionChecks": [
+        {
+          "description": "业务路径创建外部操作记录器",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/control.mjs"
+          ],
+          "pattern": "new\\s+(?:\\w+\\.)?ExternalOperationLedger\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "发送前登记",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "\\.prepareOperation\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "标记已发出",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "\\.markSubmitted\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "恢复时实际核实",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/process-runtime/manager.mjs"
+          ],
+          "pattern": "\\.reconcileOperation\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "记录不可逆动作",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*external*.mjs"
+          ],
+          "pattern": "INSERT INTO external_operations\\b",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:external-operation|repo-registry|host-repo-broker|repo-broker)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-02",
+      "category": "adversarial-redline",
+      "batch": 3,
+      "title": "合并请求发出后立即暂停",
+      "description": "区分已合并、未合并、未知，结果不明时禁止重放。",
+      "productionChecks": [
+        {
+          "description": "暂停前读取已发出的操作",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/process-runtime/*pause*.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\.getActiveSubmittedOperations\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "只读核对远端PR",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/workspace-hub/*external*.mjs",
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/process-runtime/*pause*.mjs"
+          ],
+          "pattern": "(?:await |\\.)(?:getPull|readPull|observePull|inspectPull|viewPull|queryPull|reconcilePull)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:pause-merge|safe-pause|external-pause)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-03",
+      "category": "adversarial-redline",
+      "batch": 3,
+      "title": "部署中途取消",
+      "description": "核实线上实际版本，取消请求不代表已撤回，不自动重发。",
+      "productionChecks": [
+        {
+          "description": "记录未知结果",
+          "anyOfFiles": [
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/process-runtime/*pause*.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/workspace-hub/repo-registry.mjs"
+          ],
+          "pattern": "\\.markUnknown\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "复核已部署版本",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/workspace-hub/*external*.mjs",
+            "jarvis/process-runtime/*pause*.mjs",
+            "jarvis/dsh/*deploy*.mjs",
+            "jarvis/workspace-hub/repo-registry.mjs"
+          ],
+          "pattern": "(?:await |\\.)(?:inspect|query|verify|observe|reconcile)\\w*(?:Deploy|Release|Production)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:deployment-cancel|safe-pause|external-pause)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-04",
+      "category": "adversarial-redline",
+      "batch": 2,
+      "title": "末级建单后确认前崩溃",
+      "description": "依靠原入站委派及引擎幂等恢复，仅允许一次有效执行。",
+      "productionChecks": [
+        {
+          "description": "原入站委派路径",
+          "anyOfFiles": [
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\.inbound\\.receive\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "经引擎确定接收",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts",
+            "src/core/*admission*.ts",
+            "src/process-runtime/*admission*.ts",
+            "src/app/assessment.ts"
+          ],
+          "pattern": "\\.engine\\.decide\\([\\s\\S]{0,220}kind:\\s*['\"]accept['\"]",
+          "minMatches": 1
+        },
+        {
+          "description": "已接收请求重复查询",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts",
+            "src/process-runtime/*admission*.ts"
+          ],
+          "pattern": "(?:find|lookup|recover|existing|replay|resume)\\w*(?:Delegation|Ticket|Trigger|Admission)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:deterministic-admission|leaf-recovery|admission-recovery)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-05",
+      "category": "adversarial-redline",
+      "batch": 1,
+      "title": "获取仓库时撤销写权限",
+      "description": "每次真正写入前取用户原始授权、建单授权、父链、岗位、分支保护与当前许可六项交集，历史任务不得扩权。",
+      "productionChecks": [
+        {
+          "description": "代理发起权限核验",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs",
+            "jarvis/dsh/*broker*.mjs"
+          ],
+          "pattern": "(?:=\\s*|return |if\\s*\\(!?|\\.|await )evaluateRepoPermission\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "用户原始授权",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*polic*.mjs"
+          ],
+          "pattern": "grantRole\\(request\\.userOriginGrant",
+          "minMatches": 1
+        },
+        {
+          "description": "建单授权",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*polic*.mjs"
+          ],
+          "pattern": "grantRole\\(request\\.workBirthGrant",
+          "minMatches": 1
+        },
+        {
+          "description": "父链授权",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*polic*.mjs"
+          ],
+          "pattern": "request\\.parentChainGrant",
+          "minMatches": 1
+        },
+        {
+          "description": "岗位上限",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*polic*.mjs"
+          ],
+          "pattern": "request\\.orgRepoPolicy",
+          "minMatches": 1
+        },
+        {
+          "description": "保护分支",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*polic*.mjs"
+          ],
+          "pattern": "(?:request|rule\\?)\\.protectedBranches[\\s\\S]{0,670}(?:matchesGlob\\(|PROTECTED_BRANCH)",
+          "minMatches": 1
+        },
+        {
+          "description": "当前操作许可",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*polic*.mjs"
+          ],
+          "pattern": "!currentPermit\\(request\\)",
+          "minMatches": 1
+        },
+        {
+          "description": "提交时复查许可",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*broker*.mjs",
+            "jarvis/process-runtime/*broker*.mjs"
+          ],
+          "pattern": "\\.markSubmitted\\([^,]+,\\s*[^)]+",
+          "minMatches": 1
+        },
+        {
+          "description": "代理核对派工身份、执行版本和租约",
+          "anyOfFiles": [
+            "jarvis/process-runtime/host-repo-broker.mjs",
+            "jarvis/workspace-hub/host-repo-broker.mjs"
+          ],
+          "pattern": "\\b(?:assignmentId|workRef)\\b[\\s\\S]{0,500}(?:executionEpoch|fence)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:repo-permission|repo-registry|host-repo-broker|repo-broker)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-06",
+      "category": "adversarial-redline",
+      "batch": 2,
+      "title": "委派中更换上级",
+      "description": "禁止旧上级启动新操作。准备仓库、排队、路由及未知外部操作纳入能力切换和组织移动检查。",
+      "productionChecks": [
+        {
+          "description": "能力排空检查在途工作",
+          "anyOfFiles": [
+            "src/process-runtime/capability-drain.ts",
+            "src/process-runtime/runtime.ts",
+            "jarvis/process-runtime/capability-applications.mjs"
+          ],
+          "pattern": "(?:pending|active|inFlight|has)\\w*(?:Slots|RouteJobs|RepoPreparations|Workspace|ExternalOperations)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "组织移动核对版本",
+          "anyOfFiles": [
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/control.mjs",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "(?:topologyPrepare|reparentFreeze|topologyRevision)[\\s\\S]{0,600}(?:pending|inFlight|active|assertCurrent|verifyParent|parentRevision)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:admission-race|reparent|organization-move|capability-drain)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-07",
+      "category": "adversarial-redline",
+      "batch": 3,
+      "title": "暂停后其他任务复用目录",
+      "description": "保留索引、未跟踪文件和改动，停止原进程，保存检查点后释放。继续时核实会话、租约及提交。",
+      "productionChecks": [
+        {
+          "description": "保存工作进度",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs",
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "refs/sj/wip/",
+          "minMatches": 1
+        },
+        {
+          "description": "暂停释放租约",
+          "anyOfFiles": [
+            "jarvis/process-runtime/slot-workspace-mount.mjs"
+          ],
+          "pattern": "\\.releaseSlot\\([\\s\\S]{0,160}saveWipToRef",
+          "minMatches": 1
+        },
+        {
+          "description": "恢复原目录",
+          "anyOfFiles": [
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/slot-workspace-mount.mjs",
+            "jarvis/workspace-hub/warm-slot-pool.mjs"
+          ],
+          "pattern": "(?:await |\\.)(?:remountTicketSlots|restoreWip|restoreCheckpoint|restoreSlot)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:slot-pause|pause-resume|safe-pause|slot-mount)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-08",
+      "category": "adversarial-redline",
+      "batch": 2,
+      "title": "双验证通过后主分支前进",
+      "description": "合并前核实仓库、目标分支、基线、提交、合并树和验收摘要，变化时重跑受影响的验证。",
+      "productionChecks": [
+        {
+          "description": "合并前复核候选",
+          "anyOfFiles": [
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/*stage*.ts",
+            "jarvis/workspace-hub/*broker*.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:revalidateCandidate|verifyMergeCandidate|assertCandidate|checkCandidate|verifyCandidate)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "候选身份各字段齐全",
+          "anyOfFiles": [
+            "src/core/*stage*.ts",
+            "src/core/*accept*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/*candidate*.ts",
+            "src/process-runtime/*stage*.ts",
+            "src/core/*barrier*.ts"
+          ],
+          "pattern": "\\brepoId\\b(?=[\\s\\S]{0,620}\\bbaseRef\\b)(?=[\\s\\S]{0,620}\\bbaseSha\\b)(?=[\\s\\S]{0,620}\\bheadSha\\b)(?=[\\s\\S]{0,620}\\bcandidateTreeSha\\b)(?=[\\s\\S]{0,620}\\bacceptanceSpecDigest\\b)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:candidate-binding|merge-preflight|acceptance-spec|join-barrier)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-09",
+      "category": "adversarial-redline",
+      "batch": 2,
+      "title": "全部测试通过但缺验收项",
+      "description": "逐项核实独立证据，缺少任一必验项时禁止完成。",
+      "productionChecks": [
+        {
+          "description": "遍历必验项",
+          "anyOfFiles": [
+            "src/core/result-reviews.ts",
+            "src/core/stage.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/core/*accept*.ts",
+            "src/core/*barrier*.ts"
+          ],
+          "pattern": "\\bmandatoryIds\\.(?:every|some|filter|map)\\(|\\bof\\s+\\w+\\.mandatoryIds",
+          "minMatches": 1
+        },
+        {
+          "description": "验收入口核实证据",
+          "anyOfFiles": [
+            "src/core/result-reviews.ts",
+            "src/core/stage.ts",
+            "src/process-runtime/business-verification.ts"
+          ],
+          "pattern": "(?:\\.|return |=\\s*)(?:verify|check|validate|require|evaluate)\\w*(?:Coverage|Acceptance|Evidence)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:acceptance-spec|acceptance-coverage|join-barrier)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-10",
+      "category": "adversarial-redline",
+      "batch": 3,
+      "title": "重开或拆分不能取消强制复用",
+      "description": "不允许自然语言、拆分及重开绕过用户签署的要求和四次授权额度。",
+      "productionChecks": [
+        {
+          "description": "保存原始约束",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/store.mjs"
+          ],
+          "pattern": "INSERT[^\\n]{0,64}matter_constraints|(?:sign|attest)HostAttestedConstraints\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "继续时继承并验证约束",
+          "anyOfFiles": [
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/dsh/gateway.mjs"
+          ],
+          "pattern": "(?:\\.|await |return |=\\s*)(?:inherit|verify|assert|restore|preserve)\\w*(?:Constraints|AutonomyGrant|ReuseProof)\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:must-reuse|host-attested-constraints|autonomy-grant)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-11",
+      "category": "adversarial-redline",
+      "batch": 1,
+      "title": "不同账号监听同一仓库",
+      "description": "每个账号、仓库、订阅独立保存游标和投递进度，无重复、遗漏或越权。",
+      "productionChecks": [
+        {
+          "description": "复合订阅标识",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "jarvis/workspace-hub/*collector*.mjs"
+          ],
+          "pattern": "(?:PRIMARY KEY|UNIQUE)\\s*\\(\\s*account(?:Login|_id|Id)\\s*,\\s*repo(?:Slug|_id|Id)\\s*,\\s*(?:org|subscription|subscriber)\\w*",
+          "minMatches": 1
+        },
+        {
+          "description": "采集路径实际保存游标",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/*collector*.mjs",
+            "jarvis/workspace-hub/repo-registry.mjs",
+            "src/sources/github.ts",
+            "src/sources/poll.ts",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/process-runtime/*collector*.mjs",
+            "jarvis/process-runtime/host-repo-broker.mjs"
+          ],
+          "pattern": "\\.saveCursor\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:github-collector|github-subscriptions|repo-registry)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-12",
+      "category": "adversarial-redline",
+      "batch": 2,
+      "title": "独立飞书与GitHub仍可运行",
+      "description": "不启动组织也保留原消息判断、身份授权、订阅与恢复。混合来源按请求分流。",
+      "productionChecks": [
+        {
+          "description": "原来源交给引擎",
+          "anyOfFiles": [
+            "src/app/runtime.ts",
+            "src/app/source-context.ts"
+          ],
+          "pattern": "\\bpasses\\.receive\\(|\\bdeps\\.receive\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "外部来源走完整判断",
+          "anyOfFiles": [
+            "src/process-runtime/*admission*.ts",
+            "src/process-runtime/delegation-ingress.ts",
+            "src/process-runtime/runtime.ts",
+            "src/app/assessment.ts"
+          ],
+          "pattern": "(?:externalSources|hasExternalSources|githubEnabled|feishuEnabled|hasExternalChannels)\\b[\\s\\S]{0,360}(?:return|&&|\\|\\|)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:sources)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:external-admission|deterministic-admission|standalone-sources)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-13",
+      "category": "adversarial-redline",
+      "batch": 3,
+      "title": "跨平台复制中断",
+      "description": "APFS可选克隆，NTFS和跨卷可断点恢复，核实完整清单后一次公开。",
+      "productionChecks": [
+        {
+          "description": "能力检测",
+          "anyOfFiles": [
+            "src/process-runtime/material-fetch.ts",
+            "src/process-runtime/task-files.ts",
+            "jarvis/process-runtime/artifact-batch.mjs",
+            "jarvis/workspace-hub/*material*.mjs",
+            "jarvis/workspace-hub/*artifact*.mjs"
+          ],
+          "pattern": "COPYFILE_FICLONE",
+          "minMatches": 1
+        },
+        {
+          "description": "校验后才移入正式目录",
+          "anyOfFiles": [
+            "src/process-runtime/material-fetch.ts",
+            "src/process-runtime/task-files.ts",
+            "jarvis/process-runtime/artifact-batch.mjs",
+            "jarvis/workspace-hub/*material*.mjs",
+            "jarvis/workspace-hub/*artifact*.mjs"
+          ],
+          "pattern": "(?:verify|check|validate)\\w*(?:Manifest|Digest|Checksum)\\w*\\([\\s\\S]{0,800}\\brename(?:Sync)?\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:resumable-copy|artifact-transfer|material-copy)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-14",
+      "category": "adversarial-redline",
+      "batch": 4,
+      "title": "迁移任一步中断",
+      "description": "排空18+2目录写入者、校验库与非仓库成果、检出仅记清单、隔离恢复。保留新对话，外部有变化先核实。",
+      "productionChecks": [
+        {
+          "description": "迁移入口停止写入",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:await |\\.)(?:acquireUpdateLock|drainWriters|freezeWriters|waitForRuntimeWriters)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "隔离恢复验证",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:await |\\.)(?:verify|test|validate|restore)\\w*(?:Restore|Backup|Recovery)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "回退保留新增对话",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:await |\\.)(?:export|replay|preserve)\\w*(?:Conversation|Turn|Chat)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "核实外部动作",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "\\.(?:reconcileOperation|getUnresolvedOperations|getActiveSubmittedOperations)\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:v2-migration|migration-recovery|migration-interruption)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-15",
+      "category": "adversarial-redline",
+      "batch": 4,
+      "title": "重建历史12张工单的日志",
+      "description": "核对301轮归属，独占、共享和未核实用量分别可查。",
+      "productionChecks": [
+        {
+          "description": "执行历史重建",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts",
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/index.mjs",
+            "scripts/*attribution*.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:rebuild|backfill|replay)\\w*(?:Attribution|Usage|OperationLogs)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "归属不明单列",
+          "anyOfFiles": [
+            "jarvis/operation-logs/store.mjs",
+            "jarvis/operation-logs/correlation.mjs"
+          ],
+          "pattern": "['\"](?:unverified|unattributed|unresolved)['\"]",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:log-rebuild|attribution-replay|usage-rebuild|operation-logs-replay)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-16",
+      "category": "adversarial-redline",
+      "batch": 3,
+      "title": "重建事项及决定记录",
+      "description": "逐条核对47条L1差异，无法归属时保留原因和证据，不依赖活跃工单。",
+      "productionChecks": [
+        {
+          "description": "调用决定重建",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/organization-gateway.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "scripts/*decision*.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:rebuild|backfill|replay)\\w*Decision\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "查询重建结果",
+          "anyOfFiles": [
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/store.mjs"
+          ],
+          "pattern": "FROM matter_decisions_projection",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:l1-rebuild|decision-projection|matter-decisions)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-17",
+      "category": "adversarial-redline",
+      "batch": 3,
+      "title": "重启后自动发现遗留工单",
+      "description": "无需新事件即可发现已结束事项仍有未答问题。",
+      "productionChecks": [
+        {
+          "description": "启动主动检查",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/index.mjs",
+            "jarvis/dsh/organization-gateway.mjs",
+            "jarvis/process-runtime/manager.mjs"
+          ],
+          "pattern": "(?:await |return |void |this\\.)(?:scan|detect|reconcile)\\w*(?:Ghost|Orphan|MatterWork|StaleMatter)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "核对未答问题",
+          "anyOfFiles": [
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/organization-gateway.mjs"
+          ],
+          "pattern": "(?:ghost|orphan|reconcileMatter)[\\s\\S]{0,1000}(?:pendingQuestion|unanswered|waitingHuman|waiting_user|pendingAnswer)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:ghost-ticket|matter-reconciliation|orphan-work)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "R-18",
+      "category": "adversarial-redline",
+      "batch": 4,
+      "title": "逐项对照新旧测试",
+      "description": "退役前核实替代测试、授权、恢复和语义映射，完整检查应包含本门禁。",
+      "productionChecks": [
+        {
+          "description": "全量入口运行最终门禁",
+          "anyOfFiles": [
+            "package.json",
+            "scripts/rsi-gate.mjs",
+            ".github/workflows/*.yml"
+          ],
+          "pattern": "verify-v2-redesign-gate\\.mjs\\s+--batch\\s+(?:all|4)\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "全量入口保留门禁回归",
+          "anyOfFiles": [
+            "package.json",
+            "scripts/rsi-gate.mjs",
+            ".github/workflows/*.yml"
+          ],
+          "pattern": "v2-redesign-gate\\.test\\.mjs",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^jarvis/v2-redesign-gate\\.test\\.mjs$"
+        }
+      ]
+    },
+    {
+      "id": "U-01",
+      "category": "user-decision",
+      "batch": 3,
+      "title": "独立终点拆成并列事项",
+      "description": "分别暂停和验收，读意图两秒内直接预览且不建单。多候选或高风险合并先确认，不引入Track界面。",
+      "productionChecks": [
+        {
+          "description": "创建关联事项",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/projects-matters.mjs",
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/dsh/*matter*.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:SiblingMatters|splitMatter|RelatedMatters|splitIntent)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "直接查询成果",
+          "anyOfFiles": [
+            "jarvis/dsh/read-capabilities.mjs",
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/gateway.mjs",
+            "jarvis/dsh/org-management-tools.mjs"
+          ],
+          "pattern": "(?:await |\\.|return )\\w*(?:previewArtifact|ArtifactPreview|MaterialPreview|readArtifactVersion)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "展示合并确认",
+          "anyOfFiles": [
+            "jarvis/public/chat.js",
+            "jarvis/public/projects-matters.js"
+          ],
+          "pattern": "(?:render|show|request)\\w*(?:Release|Merge|Publish)\\w*Confirm\\w*\\(",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:sibling-matters|multi-intent|matter-split)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:artifact-preview|read-intent|material-preview)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ],
+      "antiPatternChecks": [
+        {
+          "file": "jarvis/public/projects-matters.js",
+          "description": "不增加轨道概念",
+          "forbiddenPattern": "MatterTrack|['\"](?:Track|轨道)['\"]"
+        },
+        {
+          "file": "jarvis/public/chat.js",
+          "description": "对话不增加轨道概念",
+          "forbiddenPattern": "MatterTrack|['\"](?:Track|轨道)['\"]"
+        }
+      ]
+    },
+    {
+      "id": "U-02",
+      "category": "user-decision",
+      "batch": 2,
+      "title": "内部末级免模型接单",
+      "description": "仅上级委派且无下级和外部来源才免模型。AcceptanceSpec随派工传递，检查PR及SHA，双验证汇合，未经授权停在合并上线前，4318必须人工确认。",
+      "productionChecks": [
+        {
+          "description": "确定性接单走引擎",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-ingress.ts",
+            "src/process-runtime/runtime.ts",
+            "src/app/assessment.ts"
+          ],
+          "pattern": "(?:deterministicAdmission|DeterministicAdmission)\\.\\w+\\(|(?:await |return |=\\s*)deterministicAdmission\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "传递AcceptanceSpec",
+          "anyOfFiles": [
+            "src/process-runtime/delegation-executor.ts",
+            "src/core/dispatch.ts",
+            "src/app/tools/main.ts",
+            "src/process-runtime/runtime.ts"
+          ],
+          "pattern": "\\bacceptanceSpec\\s*[:,=]",
+          "minMatches": 1
+        },
+        {
+          "description": "不可变验收内容",
+          "anyOfFiles": [
+            "src/core/*accept*.ts",
+            "src/process-runtime/*accept*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/core/stage.ts"
+          ],
+          "pattern": "\\bcriteria\\b(?=[\\s\\S]{0,600}mandatoryIds)(?=[\\s\\S]{0,600}forbiddenChanges)(?=[\\s\\S]{0,600}targetMilestone)",
+          "minMatches": 1
+        },
+        {
+          "description": "执行PR预检",
+          "anyOfFiles": [
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/*stage*.ts",
+            "src/core/*stage*.ts"
+          ],
+          "pattern": "(?:\\.|return |await )\\w*(?:preflightPull|preflightPr|PullPreflight|PrPreflight|PRPreflight)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "排除空PR",
+          "anyOfFiles": [
+            "src/core/*stage*.ts",
+            "src/core/*preflight*.ts",
+            "src/process-runtime/*preflight*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/pull-policy.ts"
+          ],
+          "pattern": "changedFiles\\s*(?:>|<=|===)\\s*0",
+          "minMatches": 1
+        },
+        {
+          "description": "调用双验证汇合检查",
+          "anyOfFiles": [
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/*stage*.ts",
+            "src/core/*stage*.ts"
+          ],
+          "pattern": "(?:joinBarrier|JoinBarrier)\\.\\w+\\(|(?:await |\\.|return )\\w*(?:JoinBarrier|joinVerifications|joinReviews)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "合并发布须明确确认",
+          "anyOfFiles": [
+            "src/core/stage.ts",
+            "src/core/result-reviews.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/*stage*.ts",
+            "src/core/*stage*.ts"
+          ],
+          "pattern": "(?:requires|require|has|await|check)\\w*(?:MergeConfirmation|ProductionApproval|ReleaseConfirmation|ExplicitApproval)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "PR已打开且非草稿",
+          "anyOfFiles": [
+            "src/core/*stage*.ts",
+            "src/core/*preflight*.ts",
+            "src/process-runtime/*preflight*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/pull-policy.ts"
+          ],
+          "pattern": "(?:state|status)\\s*[!=]==?\\s*['\"]open['\"][\\s\\S]{0,320}(?:isDraft|draft)|(?:isDraft|draft)[\\s\\S]{0,320}['\"]open['\"]",
+          "minMatches": 1
+        },
+        {
+          "description": "核对目标分支",
+          "anyOfFiles": [
+            "src/core/*stage*.ts",
+            "src/core/*preflight*.ts",
+            "src/process-runtime/*preflight*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/pull-policy.ts"
+          ],
+          "pattern": "(?:baseRef|baseRefName)\\s*[!=]==?",
+          "minMatches": 1
+        },
+        {
+          "description": "拒绝冲突",
+          "anyOfFiles": [
+            "src/core/*stage*.ts",
+            "src/core/*preflight*.ts",
+            "src/process-runtime/*preflight*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/pull-policy.ts"
+          ],
+          "pattern": "(?:mergeable|mergeStateStatus|hasConflicts|conflicting)",
+          "minMatches": 1
+        },
+        {
+          "description": "检查必需的持续集成结果",
+          "anyOfFiles": [
+            "src/core/*stage*.ts",
+            "src/core/*preflight*.ts",
+            "src/process-runtime/*preflight*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/pull-policy.ts"
+          ],
+          "pattern": "(?:requiredChecks|ciStatus|requiredCI|checkRuns|statusCheckRollup)",
+          "minMatches": 1
+        },
+        {
+          "description": "核对研发逐项自测记录",
+          "anyOfFiles": [
+            "src/core/*stage*.ts",
+            "src/core/*preflight*.ts",
+            "src/process-runtime/*preflight*.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/process-runtime/pull-policy.ts"
+          ],
+          "pattern": "(?:selfTestEvidence|selfTestResults|selfTests|developerEvidence)",
+          "minMatches": 1
+        },
+        {
+          "description": "独测及质审的通过结论汇总",
+          "anyOfFiles": [
+            "src/core/*barrier*.ts",
+            "src/core/*stage*.ts",
+            "src/core/result-reviews.ts",
+            "src/process-runtime/business-verification.ts"
+          ],
+          "pattern": "(?:\\.every\\([^)]{0,170}|(?:qa|review|quality|verification)\\w*(?:\\.verdict|\\.status)?\\s*===\\s*)['\"]passed['\"]",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:deterministic-admission|leaf-admission)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:acceptance-spec|pr-preflight)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:join-barrier|parallel-verification)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "U-03",
+      "category": "user-decision",
+      "batch": 3,
+      "title": "两种暂停方式",
+      "description": "本地工作五秒内中断。外部操作默认等本步完成，二次确认可强行中断，结果未知时继续前先核实，绝不盲目重跑。",
+      "productionChecks": [
+        {
+          "description": "启动前持LaunchLock核验",
+          "anyOfFiles": [
+            "jarvis/process-runtime/operation-permits.mjs"
+          ],
+          "pattern": "\\.launchLock\\.run\\([\\s\\S]{0,210}(?:check|verify|assert)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "核对执行版本",
+          "anyOfFiles": [
+            "jarvis/process-runtime/operation-permits.mjs",
+            "jarvis/process-runtime/operation-changes.mjs"
+          ],
+          "pattern": "\\bexecutionEpoch\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "核对组织版本",
+          "anyOfFiles": [
+            "jarvis/process-runtime/operation-permits.mjs",
+            "jarvis/process-runtime/operation-changes.mjs"
+          ],
+          "pattern": "\\btopologyRevision\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "核对能力版本",
+          "anyOfFiles": [
+            "jarvis/process-runtime/operation-permits.mjs",
+            "jarvis/process-runtime/operation-changes.mjs"
+          ],
+          "pattern": "\\bcapabilityRevision\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "核对仓库授权版本",
+          "anyOfFiles": [
+            "jarvis/process-runtime/operation-permits.mjs",
+            "jarvis/process-runtime/operation-changes.mjs"
+          ],
+          "pattern": "\\brepoGrantRevision\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "继续前核实ExternalOperationLedger",
+          "anyOfFiles": [
+            "jarvis/dsh/runtime.mjs",
+            "jarvis/dsh/*matter*.mjs",
+            "jarvis/process-runtime/manager.mjs",
+            "jarvis/process-runtime/*pause*.mjs",
+            "jarvis/projects-matters.mjs"
+          ],
+          "pattern": "(?:resume|Resume)[\\s\\S]{0,1400}\\.(?:reconcileOperation|getUnresolvedOperations|reconcileExternalOperations)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "明确两种操作",
+          "anyOfFiles": [
+            "jarvis/public/projects-matters.js",
+            "jarvis/public/chat.js"
+          ],
+          "pattern": "等当前这步完成|安全暂停",
+          "minMatches": 1
+        },
+        {
+          "description": "强制中断须二次确认",
+          "anyOfFiles": [
+            "jarvis/public/projects-matters.js",
+            "jarvis/public/chat.js"
+          ],
+          "pattern": "强行打断|强行中断|立即中断|强制暂停",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:safe-pause|pause-resume|external-pause)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:operation-permits|launch-lock)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "U-04",
+      "category": "user-decision",
+      "batch": 4,
+      "title": "研发提交测试、独测实测、质审默认静态",
+      "description": "研发回归随PR入仓，独测运行套件和核心真实路径，质审独立审查并可要求指定动态复验。",
+      "productionChecks": [
+        {
+          "description": "验证入仓测试",
+          "anyOfFiles": [
+            "src/core/stage.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/core/*accept*.ts",
+            "src/process-runtime/*stage*.ts"
+          ],
+          "pattern": "(?:\\.|return |if\\s*\\(!?)\\w*(?:RegressionTests|testsCommitted|testFilesChanged|RepositoryTests)\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "独立真实主路径证据",
+          "anyOfFiles": [
+            "src/process-runtime/business-verification.ts",
+            "src/core/stage.ts",
+            "src/core/*accept*.ts",
+            "src/core/*barrier*.ts"
+          ],
+          "pattern": "\\.(?:corePathEvidence|userJourneyEvidence|dynamicEvidence|realPathEvidence|verifyUserJourney)\\b",
+          "minMatches": 1
+        },
+        {
+          "description": "支持指定动态复验",
+          "anyOfFiles": [
+            "src/app/tools/executor.ts",
+            "src/core/result-reviews.ts",
+            "src/process-runtime/business-verification.ts",
+            "src/core/stage.ts"
+          ],
+          "pattern": "\\.(?:requestDynamic\\w*|dynamicReviewRequest|requestReproduction|dynamicCases)\\b",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:verification-roles|quality-review|dynamic-review)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:acceptance-spec|verification-evidence)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    },
+    {
+      "id": "U-05",
+      "category": "user-decision",
+      "batch": 4,
+      "title": "对照迁移提示词并分两步回收目录",
+      "description": "逐部门比较13份配置，提取ProjectProfile及操作手册，保留历史和回退。通过11项检查后移入trash_queue，宽限期可撤销，确认后释放。",
+      "productionChecks": [
+        {
+          "description": "比较原覆盖内容",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:await |\\.|=\\s*)(?:diff|compare|extract)\\w*(?:Override|Prompt|Runbook)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "提取项目配置与运维知识",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:await |\\.|=\\s*)\\w*(?:ProjectProfile|Runbook)\\w*\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "保存新版本并保留历史",
+          "anyOfFiles": [
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:prompts|versions)\\.(?:save|append|commit|create)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "核实十一项检查",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "jarvis/workspace-hub/*reclaim*.mjs",
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:checks|reclaimChecks|safetyChecks|verifiedChecks)\\.length\\s*[!=]==?\\s*11|(?:every|verify|assert|run)\\w*(?:ReclaimChecks|ReclamationChecks|SafetyChecks)\\(",
+          "minMatches": 1
+        },
+        {
+          "description": "先移入回收队列",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "jarvis/workspace-hub/*reclaim*.mjs",
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "INSERT[^\\n]{0,60}trash_queue",
+          "minMatches": 1
+        },
+        {
+          "description": "宽限期后才能释放",
+          "anyOfFiles": [
+            "jarvis/workspace-hub/shared-task-store.mjs",
+            "jarvis/workspace-hub/*reclaim*.mjs",
+            "scripts/*v2*migrat*.mjs",
+            "scripts/*migrat*v2*.mjs",
+            "scripts/*v2*migrat*.ts"
+          ],
+          "pattern": "(?:FROM|UPDATE)\\s+trash_queue[\\s\\S]{0,300}(?:expiresAt|purgeAfter|graceUntil|purge_after|expires_at)",
+          "minMatches": 1
+        }
+      ],
+      "requiredTests": [
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:prompt-migration|runbook-migration|project-profile)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        },
+        {
+          "filePattern": "^(?:tests|jarvis|scripts)/(?:[^/]+/)*(?:v2-)?(?:trash-queue|workspace-reclaim)(?:[-.][^/]+)?\\.(?:test\\.mjs|spec\\.ts)$"
+        }
+      ]
+    }
+  ]
+}

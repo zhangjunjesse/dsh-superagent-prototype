@@ -7,6 +7,18 @@ const description = z.string().trim().min(1).max(1000)
 // For derived outputs, distinguish a concrete preparation from a source lookup.
 // These facts identify the work and carry no authority to run it.
 const digest = z.string().regex(/^[a-f0-9]{64}$/)
+/** A child can name one candidate file. The parent must independently establish the
+ * same coordinates. No arguments, working directory, identities or grants enter here. */
+export const SupplyReadSchema = z.strictObject({
+  operation: z.enum(['git_read', 'workspace_read']),
+  repoId: z.string().min(1).max(200).refine(value => value === value.trim() && !/[\\/:*?"<>|\x00-\x1f\x7f]|[.]$/.test(value)),
+  headSha: z.string().regex(/^(?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  path: z.string().min(1).max(1000).refine(value => value.isWellFormed() && !value.startsWith('-')
+    && !/[\\:*?"<>|\x00-\x1f\x7f]/.test(value)
+    && value.split('/').every(part => part && !/[. ]$/.test(part)
+      && !/^(?:\.git|\.sj-workspace-lease\.json|(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?)$/i.test(part))),
+})
+export type SupplyRead = z.infer<typeof SupplyReadSchema>
 const preparation = z.strictObject({
   source: description, action: description, inputDigest: digest,
   dependencyLockDigest: digest.nullable(), conditionsDigest: digest,
@@ -14,6 +26,7 @@ const preparation = z.strictObject({
   independent: z.literal(true).optional().describe('Set when an independent production run is required.'),
 })
 const fields = {
+  supply: SupplyReadSchema.optional().describe('Ask the parent to inspect one exact file at an authorized Git revision. This is only a proposal.'),
   preparation: preparation.optional().describe('For derived outputs include source, action and exact inputs, lock and build conditions, without credentials.'),
   missing: description, purpose: description.optional(), version: description.optional(),
   checks: z.array(description).optional(), searched: z.array(description).optional(), continuing: description.optional(),
@@ -114,6 +127,7 @@ export function recordWorkerHelp(ticket: Ticket, report: WorkerHelpReport): void
     const { id, wait: _wait, ...data } = WorkerHelpSchema.parse(report.request)
     const match = (request: WorkerHelpRequest) => request.version === data.version && request.purpose === data.purpose
       && (request.missing === data.missing || !!data.preparation?.outputId)
+      && JSON.stringify(request.supply) === JSON.stringify(data.supply)
       && JSON.stringify(request.preparation) === JSON.stringify(data.preparation)
     const previous = state.requests.find(item => item.assignmentId === assignment.id && item.status !== 'resolved'
       && !item.forwarded && !state.forwarded?.includes(item.id)
@@ -124,6 +138,8 @@ export function recordWorkerHelp(ticket: Ticket, report: WorkerHelpReport): void
       state.requests.push({ ...data, id: key('worker-help', ticket.id, assignment.id, String(sequence)), assignmentId: assignment.id,
         revision: 1, sequence, status: 'open' })
     } else {
+      if (Object.hasOwn(data, 'supply') && JSON.stringify(data.supply) !== JSON.stringify(previous.supply))
+        throw new Error('要核对其他文件或版本，请重新提出补件请求。')
       const changed = data.preparation && JSON.stringify(data.preparation) !== JSON.stringify(previous.preparation)
         || data.version && data.version !== previous.version || data.purpose && data.purpose !== previous.purpose
       const checks = [...new Set([...(previous.checks ?? []), ...(data.checks ?? [])])]

@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, latestAssignment, threadKey, reasonText, type Assignment, type EngineForSettings, type EngineOptions, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
@@ -19,7 +20,7 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, executionRoot, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId, type ExecutorHost } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor, type InitialTarget, type InspectedTools } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -41,6 +42,7 @@ import { Setup, type SetupHost } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions, type SessionsHost } from './sessions.ts'
+import { ScopedRouter, type RouterWork } from './scoped-router.ts'
 import { Settings } from './settings.ts'
 import { GithubConnection } from './github-connection.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -55,6 +57,8 @@ import { MachineSettings } from './machine-settings.ts'
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 export interface RuntimeOptions {
+  routerWork?(trigger: Trigger, ticket?: Ticket): Pick<RouterWork, 'workRef' | 'task'> | undefined
+  routerOwnerActive?(): boolean
   checkWorkerOperation?: SessionsHost['checkWorkerOperation']
   materialFetch?: Pick<import('../process-runtime/material-fetch.ts').MaterialFetch, 'tools' | 'read' | 'authorizePath'>
   delegationView?: ResourceHost['delegationView']
@@ -72,10 +76,14 @@ export interface RuntimeOptions {
   expectedMasterId?: string
   /** New local/task ingress must not run a repository prepare command without repository authority. */
   localTasks?: boolean
+  prepareTicketWorkspace?: ExecutorHost['prepareTicketWorkspace']
+  releaseTicketWorkspace?: ExecutorHost['releaseTicketWorkspace']
   /** Execution ownership remains fixed when the original local Executor recovers persisted tickets. */
   localTicket?(ticket: Ticket): boolean
   workerTools?(ticket: Ticket): readonly string[]
   workerSkills?(ticket: Ticket): readonly string[]
+  /** Re-evaluated at each real assembly. An installation cannot inherit an unrelated task's grant. */
+  promptContext?: SessionsHost['promptContext']
   parentRepository?: ExecutorToolsHost['parentRepository']
   githubDraft?: ExecutorToolsHost['githubDraft']
   modelVerificationTools?: ExecutorToolsHost['modelVerificationTools']
@@ -189,9 +197,29 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { materialFetch: options.materialFetch, delegationView: options.delegationView, store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx, native: options.native?.sessions,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+      let routerTools: MainToolsHost | undefined
+      const scopedRouter = options.native && options.routerWork && !options.managementOnly
+        ? new ScopedRouter(store, options.workerDecisionOwner?.instanceId ?? 'standalone') : undefined
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+        scoped: scopedRouter && { router: scopedRouter, store, work: options.routerWork!, active: options.routerOwnerActive,
+          candidate: id => this.engine.candidate(id), delivered: id => this.engine.candidateDelivered(id) },
         prepareReviewCard: options.routing?.prepareReviewCard,
         native: options.native?.sessions, masterDirectory: options.masterDirectory ?? machine.stateDir, workerTools: options.workerTools, workerSkills: options.workerSkills,
+        promptContext: input => {
+          const trigger = input.trigger ?? (input.ticket && sourceTrigger({ store }, input.ticket))
+          if (options.promptContext) return options.promptContext({ ...input, trigger })
+          const github = setup.configured() && !!setup.deployment.github
+          const source = trigger?.source ?? (github ? 'github' : feishu() ? 'feishu' : undefined)
+          const channelProfile = source === 'delegation' ? 'internal_delegation'
+            : source === 'github' || source === 'feishu' ? source : 'standalone'
+          // Original single-repository installations have no project broker. Keep their source
+          // protocols, but never convert a linked repository or a read-only tool set into write access.
+          const tools = input.ticket && options.workerTools?.(input.ticket)
+          const writable = !tools || tools.some(tool => tool === 'write' || tool === 'edit')
+          const repoRole = github && (source === 'github' || source === 'feishu')
+            ? writable ? 'branch-write' : 'read-verify' : 'none'
+          return { channelProfile, repoRole }
+        },
         nativeEnvironment: () => setup.workerEnvironment, skillDirectory: () => executionRoot(store.settings(), machine.stateDir),
         localTicket: options.localTicket, executionHeld: options.executionHeld, beforeWorkerFile: options.beforeWorkerFile, materialFetch: options.materialFetch,
         checkWorkerOperation: options.checkWorkerOperation,
@@ -206,7 +234,8 @@ export class Runtime extends Service implements SourceHost {
         },
         sourceContext: (sessionId, triggerId) => {
           const trigger = store.triggers.get(triggerId)
-          if (!trigger || sessionId !== masterId) throw new Error('Source context is not owned by this assessment Session')
+          if (!trigger || sessionId !== masterId && sessions.routerTrigger(sessionId)?.id !== triggerId)
+            throw new Error('Source context is not owned by this assessment Session')
           const deployed = setup.deployment
           return { trigger, settings: store.settings(), deployment: { stateDir: deployed.stateDir, repository: deployed.repository,
             github: deployed.github, feishu: deployed.feishu }, environment: setup.commandEnvironment }
@@ -214,7 +243,7 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         routerCanReply: () => routerCanReply(store),
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(routerTools ?? this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         resolveModel: options.native?.sessions.resolveModel.bind(options.native.sessions),
@@ -223,7 +252,10 @@ export class Runtime extends Service implements SourceHost {
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         native: options.native?.executor, delegationView: options.delegationView, workerEnvironment: () => setup.workerEnvironment,
         localTicket: options.localTicket, prepareHandoff: options.prepareHandoff,
-        prepareCommand: (ticket, configured) => options.localTasks && sourceTrigger({ store }, ticket)?.source !== 'github' ? '' : configured,
+        prepareTicketWorkspace: options.prepareTicketWorkspace, releaseTicketWorkspace: options.releaseTicketWorkspace,
+        // The project owner receives the complete command above. The original directory bootstrap
+        // belongs to GitHub; unrelated standalone local tasks must never clone its repository.
+        allowDirectoryCommand: ticket => !options.localTasks || sourceTrigger({ store }, ticket)?.source === 'github',
         workspaceContext: options.localTasks ? ticket => ({ kind: sourceTrigger({ store }, ticket)?.source === 'github' ? 'github' : 'local',
           directory: ticket.execution?.directory ?? '', ...(sourceTrigger({ store }, ticket)?.source === 'github' ? { repository: setup.deployment.repository } : {}) }) : undefined,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused() || options.executionHeld?.() === true, environment, sourceLink: link,
@@ -238,6 +270,7 @@ export class Runtime extends Service implements SourceHost {
       const prepareTarget = routing?.prepare && (async (id: string, target?: InitialTarget) => {
         const checked = primary(id)
         const inspected = await routing.prepare!(checked, target)
+        sessions.checkRouterCommand()
         if (primary(id) !== checked) throw new Error('Candidate ownership changed during target preparation')
         return inspected
       })
@@ -268,7 +301,9 @@ export class Runtime extends Service implements SourceHost {
         }
         return decision
       }))
-      this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
+      const decide: Engine['decide'] = (...args) => sessions.applyRouterCommand(() => this.engine.decide(...args))
+      this.assessor = new MasterAssessor({ engine: { decide, candidate: id => this.engine.candidate(id),
+        candidateDelivered: id => this.engine.candidateDelivered(id) }, commands, get deployment() { return setup.deployment }, effects,
         image: options.native ? (sessionId, trigger, message, imageKey, signal) => options.native!.sessions.readSourceImage(sessionId,
           { trigger, message, imageKey, stateDir: machine.stateDir }, signal) : undefined,
         settings: () => store.settings(), paused: () => this.paused() || options.executionHeld?.() === true, threadContext: trigger => sources.threadContext(trigger),
@@ -325,6 +360,7 @@ export class Runtime extends Service implements SourceHost {
             for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
           }
         } })
+      if (scopedRouter) engine.router.requests = scopedRouter
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); sessions.resumeRouter(); evals.set(evalsHealth(store)) }
@@ -350,6 +386,17 @@ export class Runtime extends Service implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+      if (scopedRouter) {
+        // Keep the existing command handlers. The Engine mutation and the scoped decision share a Store transaction.
+        const commands: MainToolsHost['engine'] = {
+          decide, attach: (...args) => sessions.applyRouterCommand(() => engine.attach(...args)),
+          resolveResultReview: (...args) => sessions.applyRouterCommand(() => engine.resolveResultReview(...args)),
+          reply: engine.reply.bind(engine), note: engine.note.bind(engine), requestStatus: engine.requestStatus.bind(engine),
+          stopTicket: engine.stopTicket.bind(engine), retryTicket: engine.retryTicket.bind(engine),
+          reevaluate: engine.reevaluate.bind(engine), unsubscribe: engine.unsubscribe.bind(engine), dismiss: engine.dismiss.bind(engine),
+        }
+        routerTools = Object.assign(Object.create(this.toolHost), { engine: commands })
+      }
       if (options.initialize) {
         options.initialize(this)
         // A synchronous failure in the enclosing owner can stop us before this turn.
@@ -391,7 +438,12 @@ export class Runtime extends Service implements SourceHost {
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
   idle(): Promise<void> { return this.passes.idle() }
-  pump(): Promise<void> { return this.passes.pump() }
+  async pump(): Promise<void> {
+    await this.passes.pump()
+    // Let ready in-process candidate cards reach the agent before returning the pass.
+    // Never wait for a slow source lookup or a Worker prepare command.
+    if (!this.options.native && this.effects.pending('assessment')) await setImmediate()
+  }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   management(request: ManagementRequest) { return managementApi(this.httpHost())(request) }
   private closing(): boolean {
@@ -413,7 +465,7 @@ export class Runtime extends Service implements SourceHost {
     await this.options.startup?.({ stage: 'sessions', status: 'running' })
     this.sessions.install()
     this.executor.install()
-    await this.sessions.ensure(this.masterId, this.options.masterDirectory ?? this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    await this.sessions.ensureRouters(this.options.masterDirectory ?? this.machine.stateDir)
     await this.options.startup?.({ stage: 'sessions', status: 'complete' })
     await this.options.startup?.({ stage: 'finalizing', status: 'running' })
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
@@ -447,7 +499,7 @@ export class Runtime extends Service implements SourceHost {
       this.assessor.stop()
       if (!this.options.managementOnly) this.engine.pauseEvalsForShutdown()
       await this.githubConnection.drain()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+      const ids = [this.masterId, ...this.sessions.activeRouterSessions(), ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       if (this.options.managementOnly) {
         await Promise.allSettled([passes, this.effects.drain()])
       } else if (this.options.native) {
@@ -461,6 +513,7 @@ export class Runtime extends Service implements SourceHost {
       }
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       if (!this.options.managementOnly) await this.executor.shutdown()
+      await this.sessions.drainRouter()
       this.executor.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()

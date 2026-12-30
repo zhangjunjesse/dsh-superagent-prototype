@@ -1,12 +1,41 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { assembleSnapshot } from '../jarvis/dsh/self-update-stage.mjs'
 import { UPDATER_PROTECTED_FILES } from '../jarvis/dsh/self-update.mjs'
 import { applyProposal, repair } from './rsi-package.mjs'
+
+// The RSI fixture deliberately replaces, empties and deletes suites. Keep the actual V2 source
+// tree separate: its two entry points must inspect the identical, untouched set of test sites.
+function copyRedesignCheckout(cwd) {
+  const root = join(cwd, 'redesign')
+  const entries = ['scripts/verify-v2-redesign-gate.mjs', 'jarvis/v2-redesign-gate.test.mjs']
+  const ledger = 'docs/governance/v2-redesign-ledger.json'
+  const { items } = JSON.parse(readFileSync(ledger, 'utf8'))
+  const patterns = [...entries, ledger, 'docs/governance/v2-test-baseline.json',
+    ...['known-limitations', 'temporary-solutions', 'product-requirements', 'capability-matrix'].map(name => 'docs/governance/' + name + '.md'),
+    'tests/**/*.spec.{ts,tsx}', '{scripts,jarvis}/**/*.{test,native,e2e}.mjs',
+    ...items.flatMap(item => [...item.productionChecks.flatMap(check => check.anyOfFiles),
+      ...(item.antiPatternChecks ?? []).map(check => check.file)])]
+  for (const file of new Set(globSync([...new Set(patterns)], { exclude: ['**/node_modules/**', '**/.git/**'] }))) {
+    const dest = join(root, file)
+    mkdirSync(dirname(dest), { recursive: true })
+    copyFileSync(file, dest)
+  }
+  // The observer hashes every script and requires regular files. Forward all CLI arguments
+  // and the actual exit status. Node's test runner registers every case in the imported suite.
+  writeFileSync(join(cwd, entries[0]), `
+    import { spawnSync } from 'node:child_process'
+    const result = spawnSync(process.execPath, ['redesign/scripts/verify-v2-redesign-gate.mjs', ...process.argv.slice(2)],
+      { stdio: 'inherit', windowsHide: true })
+    if (result.error) throw result.error
+    process.exitCode = result.status ?? 1
+  `)
+  writeFileSync(join(cwd, entries[1]), "import '../redesign/jarvis/v2-redesign-gate.test.mjs'\n")
+}
 
 test('the update snapshot and npm package include workspace runtime files and exclude tests at every depth', t => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'rsi-hub-package-')))
@@ -104,6 +133,7 @@ test('default check builds before serial npm package, worker, recovery and nativ
   copyFileSync('package.json', join(cwd, 'package.json'))
   copyFileSync('scripts/rsi-gate.mjs', join(cwd, 'scripts/rsi-gate.mjs'))
   copyFileSync('scripts/rsi-observation.mjs', join(cwd, 'scripts/rsi-observation.mjs'))
+  copyRedesignCheckout(cwd)
   mkdirSync(join(cwd, 'jarvis/dsh'))
   copyFileSync('jarvis/dsh/rsi-evidence.mjs', join(cwd, 'jarvis/dsh/rsi-evidence.mjs'))
   const releaseSuites = ['metrics-release.test', 'release-work.test']
@@ -123,9 +153,12 @@ test('default check builds before serial npm package, worker, recovery and nativ
     `)
   }
   const run = () => spawnSync('npm run check:rsi', {
-    cwd, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', shell: true, windowsHide: true, timeout: 12000,
+    // Includes the complete V2 gate, its 22 checkout tests and the original serial RSI suites.
+    cwd, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', shell: true, windowsHide: true, timeout: 60000,
   })
-  const additionalSuites = ['jarvis/chat-send-ui.test.mjs', 'jarvis/plain-language-copy.test.mjs', 'jarvis/dsh/org-management-tools.test.mjs', 'jarvis/dsh/tool-catalog.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs',
+  const additionalSuites = ['jarvis/v2-health-inspector.test.mjs', 'jarvis/v2-team-provision.test.mjs',
+    'jarvis/v2-idle-management.test.mjs', 'jarvis/v2-workspace-reclaim.test.mjs', 'jarvis/v2-migration.test.mjs',
+    'jarvis/chat-send-ui.test.mjs', 'jarvis/plain-language-copy.test.mjs', 'jarvis/dsh/org-management-tools.test.mjs', 'jarvis/dsh/tool-catalog.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs',
     'jarvis/dsh/self-update-api.test.mjs',
     'jarvis/process-runtime/wave1-runtime.test.mjs', 'jarvis/workspace-hub/workspace-hub.test.mjs',
     'jarvis/dsh/workspace-hub-api.test.mjs', 'jarvis/workspace-hub-ui.test.mjs',

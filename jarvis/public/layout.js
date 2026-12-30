@@ -116,7 +116,56 @@
     }
   });
 
+  // Only one alert takes space above the conversation. Keep the selected
+  // item and keyboard focus when the same list arrives again.
+  let attentionKey = null;
+  function renderMatterAttentionBar(items) {
+    const thread = byId('thread');
+    if (!thread) return;
+    let bar = byId('matter-attention-bar');
+    if (!items.length) {
+      bar?.remove();
+      attentionKey = null;
+      return;
+    }
+    if (!bar) {
+      bar = document.createElement('section');
+      bar.className = 'chat-confirm';
+      bar.id = 'matter-attention-bar';
+      bar.setAttribute('aria-label', '需要你处理的事项');
+      thread.before(bar);
+    }
+    const index = Math.max(0, items.findIndex(item => item.key === attentionKey));
+    const current = items[index];
+    attentionKey = current.key;
+    const focusKey = bar.contains(document.activeElement) && document.activeElement.dataset.alertAction;
+    const summary = document.createElement('span');
+    summary.setAttribute('role', 'status');
+    summary.textContent = current.message;
+    bar.replaceChildren(summary);
+    function addButton(label, onClick, disabled = false) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'action secondary';
+      button.dataset.alertAction = label;
+      button.textContent = label;
+      button.disabled = disabled;
+      button.addEventListener('click', onClick);
+      bar.append(button);
+    }
+    for (const action of current.actions) addButton(action.label, action.run, action.disabled);
+    if (items.length > 1) {
+      addButton('下一项', () => {
+        attentionKey = items[(index + 1) % items.length].key;
+        renderMatterAttentionBar(items);
+      });
+      bar.lastChild.textContent += ` ${index + 1}/${items.length}`;
+    }
+    if (focusKey) [...bar.children].find(node => node.dataset.alertAction === focusKey)?.focus({ preventScroll: true });
+  }
+
   window.jarvisLayout = Object.freeze({
+    renderMatterAttentionBar,
     setOverview,
     isOpen: () => Boolean(sidebar && !sidebar.hidden),
   });

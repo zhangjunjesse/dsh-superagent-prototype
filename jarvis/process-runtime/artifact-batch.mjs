@@ -15,6 +15,16 @@ const expires = (end, cap, reserve = 0) => {
 };
 const margin = 20;
 
+// Use the same transfer policy on both sides of IPC. Explain a repository
+// handoff refusal directly, without exposing schema paths or a JSON diagnostic.
+function validateArtifactPurpose(schema, value) {
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  const refusal = result.error.issues.find(issue => issue.params?.reason === 'repository-payload');
+  if (refusal) throw new Error(refusal.message);
+  throw result.error;
+}
+
 /** Race the caller's original admission with IPC. Cancellation sends a separate authenticated request. */
 async function cancellable(promise, signal) {
   signal.throwIfAborted();
@@ -33,7 +43,7 @@ export async function openArtifactLease(peer, grant, budget) {
   const offer = { ...grant, version: 1, requestId, remaining: budget.remaining() - margin };
   let receipt;
   try {
-    receipt = await peer.call('artifact.batch.open', open.parse(offer), expires(deadline, 15000));
+    receipt = await peer.call('artifact.batch.open', validateArtifactPurpose(open, offer), expires(deadline, 15000));
   } catch (error) {
     if (!grant.first.pull && error.code === 'PROCESS_RPC_FAILED' && error.message === 'Unsupported IPC operation') return;
     throw error;
@@ -71,7 +81,7 @@ export async function openArtifactLease(peer, grant, budget) {
     return {
       async read(transfer) {
         const timeout = Math.min(30000, budget.remaining()), end = performance.now() + timeout;
-        const payload = envelope.parse({ ...identity, remaining: timeout - margin, transfer });
+        const payload = validateArtifactPurpose(envelope, { ...identity, remaining: timeout - margin, transfer });
         const chunk = await cancellable(peer.call('artifact.transfer', payload, expires(end, timeout)), budget.signal);
         budget.remaining(); expires(end, timeout);
         return chunk;
@@ -126,7 +136,7 @@ export class ArtifactBatches {
     };
   }
   async permit(source, generation, raw) {
-    const request = PullGrantRequestSchema.parse(raw);
+    const request = validateArtifactPurpose(PullGrantRequestSchema, raw);
     const entry = this.#capture(source, generation, { artifact: request.parent });
     const receiver = source.config.instanceId;
     const eligible = () => {
@@ -189,7 +199,7 @@ export class ArtifactBatches {
     if (entry.deadline) expires(entry.deadline, 600000);
   }
   open(source, generation, raw) {
-    const grant = open.parse(raw), entry = this.#capture(source, generation, grant.first);
+    const grant = validateArtifactPurpose(open, raw), entry = this.#capture(source, generation, grant.first);
     if (entry.target.operation && entry.target.operationKind === 'lifecycle')
       throw new Error('Artifact batch cannot start during a lifecycle transition');
     if (source.artifactBatch !== 1 || grant.remaining <= 30000) throw new Error('Artifact batch unavailable or insufficient handoff budget');
@@ -281,7 +291,7 @@ export class ArtifactBatches {
   }
   async read(source, generation, raw) {
     if (raw && Object.hasOwn(raw, 'transfer')) {
-      const input = envelope.parse(raw), lease = this.find(source, generation, input), request = input.transfer;
+      const input = validateArtifactPurpose(envelope, raw), lease = this.find(source, generation, input), request = input.transfer;
       this.current(lease);
       if (!lease.ready || lease.reading || lease.first.ticketId !== request.ticketId || lease.first.assignmentId !== request.assignmentId
         || lease.first.pull?.scope !== request.pull?.scope || lease.first.pull?.id !== request.pull?.id || lease.first.pull?.revision !== request.pull?.revision
@@ -292,7 +302,7 @@ export class ArtifactBatches {
       catch (error) { this.revoke(lease); throw error; }
       finally { lease.reading = false; }
     }
-    const input = ArtifactWireTransferSchema.parse(raw), target = this.manager.instance(input.artifact.instanceId);
+    const input = validateArtifactPurpose(ArtifactWireTransferSchema, raw), target = this.manager.instance(input.artifact.instanceId);
     if (input.pull) throw new Error('On-demand material requests require the authenticated batch protocol');
     const end = performance.now() + 30000;
     if (target.operation && target.phase !== 'running') {

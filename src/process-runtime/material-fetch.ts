@@ -1,7 +1,7 @@
 /** Worker-initiated reads of registered, ordinary deliverables. Source files remain owned by the producer. */
 import { roleGuidance } from './role-guidance.ts'
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, realpathSync } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import { tool, type Tool } from '../app/tools/tool.ts'
@@ -9,15 +9,15 @@ import { liveTicket, runningAssignment, type Assignment, type Ticket } from '../
 import { family } from '../kv.ts'
 import { artifactIdentity, ArtifactReferenceSchema, PullGrantEnvelopeSchema, type ArtifactDeadline, type ArtifactReference, type ArtifactTransfer,
   type HandoffFile, type PullGrantRequest, type PullStamp } from './artifact-contract.ts'
-import { manifestDigest, receiveHandoff } from './handoff.ts'
-import type { ProcessHost } from './runtime.ts'
+import { manifestDigest, receiveHandoff, resolveDirectMaterial, type MaterialGrantAccess, type MaterialHost } from './handoff.ts'
 import type { PullStorage, TaskFiles } from './task-files.ts'
+export type { MaterialGrantAccess } from './handoff.ts'
 
 interface Owner {
   receiver: string
   store(): Store
   files(): TaskFiles
-  host: ProcessHost
+  host: MaterialHost
   permits(ticket: Ticket, assignment: Assignment): boolean
   authorized(ticket: Ticket, assignment: Assignment): readonly ArtifactReference[]
   isPull(ticket: Ticket): boolean
@@ -34,6 +34,7 @@ interface Request extends PullStorage {
   manifest: string
   purpose: string
   artifacts: ArtifactReference[]
+  direct?: { grantId: string; inherited: boolean }[]
   status: 'activating' | 'active' | 'interrupted' | 'ready' | 'invalid'
   files?: HandoffFile[]
   pathsByRef?: Record<string, string>
@@ -56,19 +57,55 @@ function snapshot(path: string) {
 const materialPaths = family<MaterialPath>('process-runtime:material-path:')
 const activations = family<PullGrantRequest & { positions?: Record<string, number> }>('process-runtime:material-activation:')
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-const pathKey = (ticket: string, assignment: string, path: string) => materialPaths(hash([ticket, assignment, path]))
+// A shared snapshot can appear in several overlapping requests. Keep each receipt independently readable.
+const pathKey = (ticket: string, assignment: string, path: string, receipt?: string) =>
+  materialPaths(hash(receipt ? [ticket, assignment, path, receipt] : [ticket, assignment, path]))
+const directKey = (request: Request, ref: string) => request.direct && request.stamp.id + '.' + ref
 function fileGrant(request: Request, file: HandoffFile, path: string, state: MaterialPath['snapshot']) {
   return hash([request.ticketId, request.assignmentId, request.stamp, request.storage, request.manifest,
     request.parent, artifactIdentity(file), file.path, path, state])
 }
 const digest = z.string().regex(/^[a-f0-9]{64}$/)
 const schema = z.object({ refs: z.array(digest).min(1), purpose: z.string().trim().min(1).max(2000) }).strict()
-const publicId = (receiver: string, ticketId: string, manifest: string) => hash([receiver, ticketId, manifest])
+const publicId = (receiver: string, ticketId: string, manifest: string, direct?: Request['direct']) =>
+  hash(direct ? [receiver, ticketId, manifest, direct.map(row => [row.grantId, row.inherited])] : [receiver, ticketId, manifest])
 const obsolete = () => new Error('This material permission is no longer valid for the current Worker')
 const unavailable = () => new Error('Material not found or not authorized for this Worker')
 const reference = (item: ArtifactReference) => ArtifactReferenceSchema.parse({
   instanceId: item.instanceId, ticketId: item.ticketId, assignmentId: item.assignmentId, version: item.version,
 })
+
+/** A text resource reads directly from the verified snapshot. Never buffer a whole large file for a single page. */
+function directText(file: HandoffFile, entry: MaterialPath, offset: number, limit: number, check: () => void) {
+  check()
+  const fd = openSync(entry.path, 'r')
+  try {
+    const sameFile = () => {
+      const stat = fstatSync(fd, { bigint: true })
+      return stat.isFile() && stat.nlink === 1n && String(stat.dev) === entry.snapshot.dev && String(stat.ino) === entry.snapshot.ino
+        && hash(snapshot(entry.path)) === hash(entry.snapshot)
+    }
+    if (!sameFile()) throw unavailable()
+    const sha = createHash('sha256'), buffer = Buffer.allocUnsafe(262144)
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    let position = 0, count = 0, text = ''
+    for (;;) {
+      const size = readSync(fd, buffer, 0, buffer.length, position)
+      position += size
+      if (position > file.version.size) throw unavailable()
+      const bytes = buffer.subarray(0, size)
+      sha.update(bytes)
+      const block = decoder.decode(bytes, { stream: size !== 0 })
+      if (count + block.length > offset && text.length < limit)
+        text += block.slice(Math.max(0, offset - count), offset + limit - count)
+      count += block.length
+      if (!size) break
+    }
+    if (position !== file.version.size || sha.digest('hex') !== file.version.sha256 || !sameFile()) throw unavailable()
+    check()
+    return { offset, total_chars: count, next_offset: offset + limit < count ? offset + limit : null, text }
+  } finally { closeSync(fd) }
+}
 
 /** The receiver owns request state. The direct parent independently activates and revalidates the fixed grant. */
 export class MaterialFetch {
@@ -76,7 +113,12 @@ export class MaterialFetch {
   private readonly proofs = new Map<string, Set<AbortSignal>>()
   private readonly fileProofs = new Map<string, { signals: Set<AbortSignal>; check(input: ArtifactTransfer): ArtifactReference }>()
   private readonly generation = randomUUID()
-  constructor(private readonly owner: Owner) {}
+  private readonly access?: MaterialGrantAccess
+  constructor(private readonly owner: Owner) {
+    this.access = owner.host.materialGrants
+    if (this.access !== undefined && (typeof this.access?.authorizeMaterialGrant !== 'function'
+      || typeof this.access?.listFinalizedArtifacts !== 'function')) throw obsolete()
+  }
   isPull(ticket: Ticket) { return this.owner.isPull(ticket) }
 
   /** Runs exclusively in the authenticated parent. A catalog lookup never creates a permission. */
@@ -138,6 +180,7 @@ export class MaterialFetch {
   }
   private current(ticketId: string, assignmentId: string, signal?: AbortSignal) {
     signal?.throwIfAborted()
+    if (this.access !== this.owner.host.materialGrants) throw obsolete()
     const ticket = this.owner.store().tickets.get(ticketId)
     const assignment = ticket && runningAssignment(ticket)
     if (!ticket || !assignment || assignment.id !== assignmentId || !liveTicket(ticket)
@@ -158,11 +201,42 @@ export class MaterialFetch {
   private catalog(ticketId: string, assignmentId: string, signal?: AbortSignal) {
     const { ticket, assignment, parent } = this.current(ticketId, assignmentId, signal)
     const refs = new Map<string, ArtifactReference>()
-    for (const raw of this.owner.authorized(ticket, assignment)) {
+    const offered = this.access
+      ? this.access.listFinalizedArtifacts({ receiver: this.owner.receiver, ticketId, assignmentId })
+      : this.owner.authorized(ticket, assignment)
+    for (const raw of offered) {
       const artifact = reference(raw)
       refs.set(hash([this.owner.receiver, ticketId, assignmentId, artifactIdentity(artifact)]), artifact)
     }
     return { refs, parent, scope: this.scope(ticket) }
+  }
+  private authorizeMaterialGrant(ticketId: string, assignmentId: string, artifact: ArtifactReference, grantId?: string) {
+    if (!this.access) throw obsolete()
+    return resolveDirectMaterial(this.access, { receiver: this.owner.receiver, ticketId, assignmentId }, artifact, { grantId })
+  }
+  private inherited(ticket: Ticket, assignment: Assignment, item: ArtifactReference) {
+    if (!this.owner.pullParent(ticket)) return false
+    return this.owner.requiresParent?.(ticket, item) ?? (!(item.instanceId === this.owner.receiver && item.ticketId === ticket.id)
+      && this.owner.authorized(ticket, assignment).some(row => artifactIdentity(row) === artifactIdentity(item)))
+  }
+  private resolveGrants(ticketId: string, assignmentId: string, artifacts: ArtifactReference[], signal?: AbortSignal) {
+    if (!this.access) return
+    const { ticket, assignment } = this.current(ticketId, assignmentId, signal)
+    return artifacts.map(artifact => {
+      const { grantId, readOnlyPath } = this.authorizeMaterialGrant(ticketId, assignmentId, artifact)
+      return { binding: { grantId, inherited: this.inherited(ticket, assignment, artifact) }, file: { ...artifact, path: readOnlyPath } }
+    })
+  }
+  private resolvePath(request: Request, file: HandoffFile, index: number) {
+    const { ticketId, assignmentId, direct } = request
+    if (!direct && !this.access) return this.owner.files().pullPath(ticketId, request, file)
+    const binding = direct?.[index]
+    if (!binding) throw obsolete()
+    const { ticket, assignment } = this.current(ticketId, assignmentId)
+    const grant = this.authorizeMaterialGrant(ticketId, assignmentId, file, binding.grantId)
+    if (binding.inherited !== this.inherited(ticket, assignment, file)
+      || file.path !== grant.readOnlyPath) throw obsolete()
+    return grant.readOnlyPath
   }
   private verify(request: Request, signal?: AbortSignal) {
     const { ticketId, assignmentId, stamp, manifest, artifacts } = request
@@ -170,7 +244,8 @@ export class MaterialFetch {
     const allowed = new Set([...refs.values()].map(artifactIdentity))
     const latest = this.owner.store().get(pulls(stamp.id))
     if (stamp.scope !== scope || hash(parent ?? null) !== hash(request.parent ?? null) || !artifacts.every(item => allowed.has(artifactIdentity(item)))
-      || manifestDigest(artifacts) !== manifest || stamp.id !== publicId(this.owner.receiver, ticketId, manifest)
+      || !!this.access !== !!request.direct || manifestDigest(artifacts) !== manifest
+      || stamp.id !== publicId(this.owner.receiver, ticketId, manifest, request.direct)
       || latest?.stamp.revision !== stamp.revision || latest.storage !== request.storage || latest.manifest !== manifest
       || (request.status === 'ready' && latest.status !== 'ready')) throw obsolete()
     return refs
@@ -178,7 +253,7 @@ export class MaterialFetch {
   /** Source grants are live only during this receiver invocation. Persisted interrupted rows grant no access. */
   grants(input: ArtifactTransfer) {
     const stamp = input.pull
-    if (!stamp) throw obsolete()
+    if (!stamp || this.access) throw obsolete()
     const single = this.fileProofs.get(stamp.revision)
     if (single) {
       if (![...single.signals].some(signal => !signal.aborted)) throw obsolete()
@@ -195,15 +270,17 @@ export class MaterialFetch {
     this.verify(request)
     return request.artifacts
   }
-  private async parentPermission(operation: PullGrantRequest['operation'], request: Pick<Request, 'ticketId' | 'assignmentId' | 'artifacts' | 'parent'>,
+  private async parentPermission(operation: PullGrantRequest['operation'], request: Pick<Request, 'ticketId' | 'assignmentId' | 'artifacts' | 'parent' | 'direct'>,
     pull?: PullStamp, single?: ArtifactReference) {
     const { ticketId, assignmentId, parent } = request
     if (!parent) return
     // A result registered by this department or one of its own authorized suppliers did not come from its parent.
     const ticket = this.owner.store().tickets.get(ticketId)
     if (!ticket || !liveTicket(ticket)) throw obsolete()
-    const artifacts = (single ? [single] : request.artifacts).filter(item => this.owner.requiresParent?.(ticket, item)
-      ?? !(item.instanceId === this.owner.receiver && item.ticketId === ticketId))
+    const artifacts = request.direct
+      ? request.artifacts.filter((item, i) => request.direct![i]?.inherited && (!single || artifactIdentity(item) === artifactIdentity(single)))
+      : (single ? [single] : request.artifacts).filter(item => this.owner.requiresParent?.(ticket, item)
+        ?? !(item.instanceId === this.owner.receiver && item.ticketId === ticketId))
     if (!artifacts.length) return
     const result = await this.owner.host.authorizePull?.({ operation, parent, ticketId, assignmentId, artifacts: operation === 'confirm' && !single ? [] : artifacts, ...(pull && { pull }) })
     if (result?.authorized !== true) throw obsolete()
@@ -226,7 +303,9 @@ export class MaterialFetch {
     const names = new Map([...refs.entries()].map(([name, artifact]) => [artifactIdentity(artifact), name]))
     return { ...result, verified: true, files: request.files!.map(item => {
       const ref = names.get(artifactIdentity(item))!
-      return { ref, version: item.version, path: this.owner.files().pullPath(ticketId, request, item),
+      const location = request.direct ? { path: item.path, readOnlyPath: item.path, copyMs: 0 as const }
+        : { path: this.owner.files().pullPath(ticketId, request, item) }
+      return { ref, version: item.version, ...location,
         read: 'ticket/' + ticketId + '/material/' + stamp.revision + '.' + stamp.id + '.' + ref }
     }) }
   }
@@ -245,6 +324,9 @@ export class MaterialFetch {
   }
   /** Only receipt and recovery checks require a proof of the full batch. */
   private async verifySource(request: Request, signal?: AbortSignal) {
+    // A finalized version has its own authority. ensureFiles checks that authority even after the producer stops.
+    if (this.access !== this.owner.host.materialGrants || !!this.access !== !!request.direct) throw obsolete()
+    if (request.direct) return
     const { ticketId, assignmentId, stamp } = request
     const budget = this.proofBudget(() => this.verify(request, signal), signal), token = budget.signal
     const pending = this.proofs.get(stamp.revision) ?? new Set<AbortSignal>()
@@ -282,14 +364,15 @@ export class MaterialFetch {
     if (!files || manifestDigest(files) !== request.manifest) throw unavailable()
     try {
       for (const [index, file] of files.entries()) {
-        const path = this.owner.files().pullPath(ticketId, request, file)
+        const path = this.resolvePath(request, file, index)
         if (request.status !== 'ready') continue
-        const entry = this.owner.store().get(pathKey(ticketId, assignmentId, path))
+        const ref = hash([this.owner.receiver, ticketId, assignmentId, artifactIdentity(file)])
+        const entry = this.owner.store().get(pathKey(ticketId, assignmentId, path, directKey(request, ref)))
         if (!entry || entry.id !== stamp.id || entry.revision !== stamp.revision || entry.index !== index || entry.path !== path
           || entry.grantKey !== fileGrant(request, file, path, entry.snapshot) || hash(snapshot(path)) !== hash(entry.snapshot))
           throw unavailable()
       }
-      this.owner.files().assertMaterialized(ticketId, files, check, request)
+      if (!request.direct) this.owner.files().assertMaterialized(ticketId, files, check, request)
     } catch (error) {
       check()
       const store = this.owner.store()
@@ -312,8 +395,11 @@ export class MaterialFetch {
       const { refs, parent } = this.catalog(ticketId, assignmentId, signal)
       const size = Math.min(limit ?? 20, 50)
       const page = [...refs].slice(offset, offset + size)
-      await this.parentPermission('catalog', { ticketId, assignmentId, parent, artifacts: page.map(([, item]) => item) })
+      const artifacts = page.map(([, item]) => item)
+      const direct = this.resolveGrants(ticketId, assignmentId, artifacts, signal)?.map(row => row.binding)
+      await this.parentPermission('catalog', { ticketId, assignmentId, parent, artifacts, direct })
       const current = this.catalog(ticketId, assignmentId, signal)
+      if (direct && hash(direct) !== hash(this.resolveGrants(ticketId, assignmentId, artifacts, signal)?.map(row => row.binding))) throw obsolete()
       if (hash(current.parent ?? null) !== hash(parent ?? null) || page.some(([ref]) => !current.refs.has(ref))) throw obsolete()
       return { items: page.map(([ref, item]) => ({ ref, producer: item.instanceId, version: item.version })),
         next_offset: offset + size < refs.size ? offset + size : null }
@@ -333,14 +419,15 @@ export class MaterialFetch {
     if (key?.length !== 3 || key[0] !== request.stamp.revision) throw unavailable()
     const ref = digest.parse(key[2]), path = request.pathsByRef?.[ref]
     if (!path) throw unavailable()
-    const { file, entry } = await this.authorizeFile(ticketId, assignmentId, path, signal)
+    const { file, entry, validate } = await this.authorizeFile(ticketId, assignmentId, path, signal, directKey(request, ref))
     if (entry.id !== id || hash([this.owner.receiver, ticketId, assignmentId, artifactIdentity(file)]) !== ref) throw unavailable()
-    const page = this.owner.files().pullText(ticketId, request, file, offset, limit ?? 4000, () => this.current(ticketId, assignmentId, signal))
+    const page = request.direct ? directText(file, entry, offset, limit ?? 4000, validate)
+      : this.owner.files().pullText(ticketId, request, file, offset, limit ?? 4000, () => this.current(ticketId, assignmentId, signal))
     return { resource: 'ticket/' + ticketId + '/material/' + part, ...page }
   }
   /** A path grant binds one physical file to one ready, generation-specific pull. */
-  private async authorizeFile(ticketId: string, assignmentId: string, path: string, signal?: AbortSignal) {
-    const store = this.owner.store(), key = pathKey(ticketId, assignmentId, path), entry = store.get(key)
+  private async authorizeFile(ticketId: string, assignmentId: string, path: string, signal?: AbortSignal, receipt?: string) {
+    const store = this.owner.store(), key = pathKey(ticketId, assignmentId, path, receipt), entry = store.get(key)
     if (!entry || entry.path !== path || entry.revision !== this.revision(ticketId, assignmentId, entry.id)) throw unavailable()
     const { id, revision, grantKey, index } = entry
     const check = () => {
@@ -348,7 +435,7 @@ export class MaterialFetch {
       const request = store.get(pulls(id)), file = request?.files?.[index], artifact = request?.artifacts[index]
       if (!request || request.status !== 'ready' || request.ticketId !== ticketId || request.assignmentId !== assignmentId
         || request.stamp.id !== id || request.stamp.revision !== revision || request.stamp.scope !== this.scope(ticket)
-        || hash(parent ?? null) !== hash(request.parent ?? null) || id !== publicId(this.owner.receiver, ticketId, request.manifest)
+        || hash(parent ?? null) !== hash(request.parent ?? null) || id !== publicId(this.owner.receiver, ticketId, request.manifest, request.direct)
         || !file || !artifact || artifactIdentity(file) !== artifactIdentity(artifact)
         || store.get(key)?.grantKey !== grantKey || grantKey !== fileGrant(request, file, path, entry.snapshot)) throw obsolete()
       return { request, file, artifact, ticket, assignment }
@@ -357,16 +444,16 @@ export class MaterialFetch {
       signal?.throwIfAborted()
       const { request, file, artifact, ticket, assignment } = check()
       const identity = artifactIdentity(artifact)
-      if (!this.owner.authorized(ticket, assignment).some(item => artifactIdentity(item) === identity)) throw obsolete()
-      if (this.owner.files().pullPath(ticketId, request, file) !== path || hash(snapshot(path)) !== hash(entry.snapshot))
+      if (!request.direct && !this.owner.authorized(ticket, assignment).some(item => artifactIdentity(item) === identity)) throw obsolete()
+      if (this.resolvePath(request, file, index) !== path || hash(snapshot(path)) !== hash(entry.snapshot))
         throw new Error('An existing material file is missing, replaced or corrupted')
       return { request, file, artifact }
     }
     const { request, file, artifact } = validate()
     await this.parentPermission('confirm', request, request.stamp, artifact)
-    await this.proveFile(request, artifact, grantKey, () => check().artifact, signal)
+    if (!request.direct) await this.proveFile(request, artifact, grantKey, () => check().artifact, signal)
     validate()
-    return { file, entry }
+    return { file, entry, validate }
   }
   /** A separate revision isolates a one-file EOF lease from concurrent reads and full receipt checks. */
   private async proveFile(request: Request, artifact: ArtifactReference, grantKey: string,
@@ -414,7 +501,9 @@ export class MaterialFetch {
       return artifact
     }).sort((a, b) => artifactIdentity(a) < artifactIdentity(b) ? -1 : 1)
     const manifest = manifestDigest(artifacts), store = this.owner.store()
-    const id = publicId(this.owner.receiver, ticketId, manifest), key = pulls(id)
+    const grants = this.resolveGrants(ticketId, assignmentId, artifacts, signal)
+    const direct = grants?.map(row => row.binding)
+    const id = publicId(this.owner.receiver, ticketId, manifest, direct), key = pulls(id)
     const stamp = { id, scope, revision: this.revision(ticketId, assignmentId, id) }
     const old = store.get(key)
     if (old && (old.ticketId !== ticketId || old.manifest !== manifest || manifestDigest(old.artifacts) !== manifest
@@ -427,14 +516,15 @@ export class MaterialFetch {
     }
     const request: Request = { ticketId, assignmentId, stamp, parent, manifest, artifacts, purpose: old?.purpose ?? input.purpose,
       started: old?.started ?? Date.now(), attempts: (old?.attempts ?? 0) + 1, transferred: old?.transferred ?? 0,
-      storage: old?.storage ?? randomUUID(), status: 'activating', files: old?.files }
+      storage: old?.storage ?? randomUUID(), status: 'activating', files: grants?.map(row => row.file) ?? old?.files, direct }
     store.set(key, request)
     this.inflight.set(id, { revision: stamp.revision, signal })
     try {
       let complete: (() => void) | undefined
       if (request.files) {
-        await this.check(request, old?.stamp.revision === stamp.revision ? 'confirm' : 'activate', signal)
-        await this.verifySource(request, signal)
+        // A first activation may have been interrupted before the parent persisted it.
+        await this.check(request, !direct && old?.stamp.revision === stamp.revision ? 'confirm' : 'activate', signal)
+        if (!direct) await this.verifySource(request, signal)
         complete = () => this.ensureFiles(request, signal)
       } else {
         const check = () => { this.current(ticketId, assignmentId, signal) }
@@ -450,7 +540,7 @@ export class MaterialFetch {
           } })
       }
       // Bracket the existing full checksum pass so a replacement cannot inherit verified metadata.
-      const states = request.files.map(file => snapshot(this.owner.files().pullPath(ticketId, request, file)))
+      const states = request.files.map(file => snapshot(direct ? file.path : this.owner.files().pullPath(ticketId, request, file)))
       complete!()
       // No model, download, historical link or native file tool sees a partial manifest. One durable index publishes all names.
       return store.atomic(() => {
@@ -465,8 +555,9 @@ export class MaterialFetch {
           if (state.size !== String(file.version.size) || hash(snapshot(path)) !== hash(state))
             throw new Error('Material changed while publishing the verified files')
           request.pathsByRef[ref] = path
-          store.set(pathKey(ticketId, assignmentId, path), { id, revision: stamp.revision, index, path,
-            grantKey: fileGrant(request, file, path, state), snapshot: state })
+          const entry = { id, revision: stamp.revision, index, path, grantKey: fileGrant(request, file, path, state), snapshot: state }
+          store.set(pathKey(ticketId, assignmentId, path), entry)
+          if (direct) store.set(pathKey(ticketId, assignmentId, path, directKey(request, ref)), entry)
         }
         store.set(key, request)
         return result
@@ -488,13 +579,14 @@ export class MaterialFetch {
         || request.stamp.revision !== this.revision(ticket.id, assignmentId, request.stamp.id)
         || !request.artifacts.some(item => candidates.has(artifactIdentity(item)))) continue
       await this.check(request, 'confirm', signal)
-      await this.verifySource(request, signal)
+      if (!request.direct) await this.verifySource(request, signal)
       this.ensureFiles(request, signal)
       return () => {
         const saved = store.get(key)
         if (saved?.status !== 'ready' || saved.verified !== request.verified || saved.manifest !== request.manifest
             || saved.storage !== request.storage) throw obsolete()
         this.verify(request, signal)
+        if (request.direct) this.ensureFiles(request, signal)
       }
     }
     throw new Error('请先领取并核实本次答复登记的补件，再确认缺口已解决。')

@@ -4,6 +4,125 @@ import { DELEGATION_TOOLS, liveTicket, threadKey } from './model.ts'
 import type { CommandReceipt, ConsumptionOutcome, ConsumptionReceipt, DelegationAuthority, Mandate, Thread, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { GateResult, Policy } from './ports.ts'
 import type { EngineOptions } from './part.ts'
+import { AcceptanceSpecSchema, VerificationReferenceSchema, type AcceptanceSpec, type AcceptanceSpecInput } from './acceptance-spec.ts'
+import { CompletionPolicySchema, type CompletionPolicy } from './completion-policy.ts'
+import { buildProjectProfile, type ProjectProfileInput } from '../app/project-profile.ts'
+import type { VerificationTarget } from './stage.ts'
+import { UserContextSchema, type UserContext } from '../jarvis-gateway/contracts.ts'
+import { GithubDraftBranchSchema } from '../github-draft-refs.ts'
+import { z } from 'zod'
+
+declare module './model.ts' {
+  interface DispatchConstraint {
+    acceptanceSpec?: AcceptanceSpec
+    completionPolicy?: CompletionPolicy
+    joinBarrier?: readonly VerificationTarget[]
+    projectProfile?: ProjectProfileInput
+  }
+  interface Ticket {
+    acceptanceSpec?: AcceptanceSpec
+    projectProfile?: ProjectProfileInput
+    /** Only a non-code matter can be settled by its original business review. */
+    matterAcceptanceDigest?: string
+  }
+  interface Assignment { acceptanceSpec?: AcceptanceSpec }
+}
+
+const actor = VerificationReferenceSchema
+export const VerificationTargetsSchema = z.array(z.strictObject({
+  repoId: actor, prNumber: z.number().int().positive(), baseRef: GithubDraftBranchSchema,
+  authorInstanceId: actor, qaInstanceId: actor, reviewInstanceId: actor, isSelfRepo: z.boolean(),
+}).refine(t => new Set([t.authorInstanceId, t.qaInstanceId, t.reviewInstanceId]).size === 3)).min(1)
+  .refine(rows => new Set(rows.map(t => JSON.stringify([t.repoId, t.prNumber]))).size === rows.length)
+
+/** Only the authenticated dispatch supplies repository targets and obligations.
+ * These fields are deliberately absent from the routing tool's schema. */
+export function dispatchRequirements(dispatch?: Trigger['dispatch']) {
+  if (!dispatch) return {}
+  const { completionPolicy, joinBarrier, projectProfile } = dispatch
+  if (completionPolicy === undefined && joinBarrier === undefined && projectProfile === undefined) return {}
+  if (dispatch.operation !== 'new') throw new UserError('invalidDispatch')
+  try {
+    return {
+      ...(completionPolicy !== undefined && { completionPolicy: CompletionPolicySchema.parse(completionPolicy) }),
+      ...(joinBarrier !== undefined && { joinBarrier: VerificationTargetsSchema.parse(joinBarrier) }),
+      ...(projectProfile !== undefined && { projectProfile: buildProjectProfile(projectProfile) }),
+    }
+  } catch { throw new UserError('invalidDispatch') }
+}
+
+const milestones = new Map<string, AcceptanceSpec['targetMilestone']>([
+  ['方案设计', 'demo_only'], ['交互 Demo', 'demo_only'], ['提交待审 PR', 'pr_ready'], ['合并 main', 'merged'], ['更新生产', 'deployed_prod'],
+  ['已合并', 'merged'], ['已上线生产', 'deployed_prod'],
+  ['demo_only', 'demo_only'], ['pr_ready', 'pr_ready'], ['merged', 'merged'], ['deployed_prod', 'deployed_prod'],
+])
+
+export function milestoneFor(value: string) {
+  return milestones.get(value.trim())
+}
+
+/** Keep the strongest proof obligation in a mixed batch. This does not grant
+ * authority to release any PR. Each candidate needs its own approval. */
+export function requestedMilestone(context?: UserContext) {
+  const matters = context?.requirementsBatch ?? (context?.requirements ? [context.requirements] : [])
+  const requested = new Set([context?.targetMilestone ?? '', ...matters.map(item => item.targetMilestone)].map(milestoneFor))
+  return (['deployed_prod', 'merged', 'pr_ready', 'demo_only'] as const).find(target => requested.has(target))
+}
+
+/** Keep the original acceptance text, every explicitly required check, and
+ * project verification instructions. Never infer release authority from prose. */
+export function deriveAcceptance(ticket: Ticket, source?: Trigger): AcceptanceSpec | undefined {
+  const context = source?.source === 'jarvis' && source.meta.userContext
+    ? UserContextSchema.parse(source.meta.userContext) : undefined
+  const matters = context?.requirementsBatch ?? (context?.requirements ? [context.requirements] : [])
+  const criteria: Array<{ id: string; description: string }> = []
+  for (const item of matters) {
+    if (item.acceptanceCriteria.trim()) criteria.push({ id: item.matterId, description: item.acceptanceCriteria })
+    item.requiredChecks.forEach((description, index) => criteria.push({ id: item.matterId + '/check/' + index, description }))
+  }
+  const profile = ticket.projectProfile
+  if (profile?.testCommand) criteria.push({ id: 'project/test', description: profile.testCommand })
+  if (profile?.verificationMethod) criteria.push({ id: 'project/verify', description: profile.verificationMethod })
+  const milestone = requestedMilestone(context)
+  const code = milestone !== undefined && milestone !== 'demo_only'
+    || ticket.joinBarrier?.length || ticket.completionPolicy?.mode === 'stage_handoff'
+    || ticket.completionPolicy?.deliverables.some(item => item.kind === 'verification')
+    || ticket.execution?.taskBranchBindings?.length || profile?.testCommand || profile?.verificationMethod
+    || profile?.assetManifest?.length || ticket.pullGrants?.length
+  if (!criteria.length && !code) return
+  const hasInstructions = criteria.length > 0
+  if (!hasInstructions) criteria.push({ id: 'request', description: source?.text.trim() || ticket.mandate.scope || ticket.title })
+  const targetMilestone = milestone ?? (code ? 'pr_ready' : 'demo_only')
+  // A proposal may add details. Each owner-specified instruction still has to
+  // appear as a mandatory check, even if the router chose different IDs.
+  const proposal = ticket.acceptanceSpec
+  if (proposal && !source?.dispatch?.acceptanceSpec) {
+    if (milestone && proposal.targetMilestone !== milestone) throw new UserError('commandConflict')
+    const mandatory = proposal.criteria.filter(item => proposal.mandatoryIds.includes(item.id))
+    if (hasInstructions) for (const item of criteria) {
+      const index = mandatory.findIndex(check => check.description === item.description)
+      if (index < 0) throw new UserError('commandConflict')
+      mandatory.splice(index, 1)
+    }
+  }
+  const spec = AcceptanceSpecSchema.parse({ criteria, mandatoryIds: criteria.map(item => item.id), forbiddenChanges: [], targetMilestone })
+  if (!code && targetMilestone === 'demo_only' && matters.length) ticket.matterAcceptanceDigest = spec.acceptanceSpecDigest
+  else delete ticket.matterAcceptanceDigest
+  return spec
+}
+
+/** A router may describe the criteria, but cannot override the authenticated source's original requirements. */
+export function dispatchAcceptance(acceptanceSpec?: AcceptanceSpecInput, original?: AcceptanceSpec): { acceptanceSpec?: AcceptanceSpec } {
+  if (original === undefined && acceptanceSpec === undefined) return {}
+  const source = original === undefined ? undefined : AcceptanceSpecSchema.safeParse(original)
+  if (source && (!source.success || source.data.acceptanceSpecDigest !== original?.acceptanceSpecDigest))
+    throw new UserError('invalidDispatch')
+  if (acceptanceSpec === undefined) return { acceptanceSpec: source?.data }
+  const proposal = AcceptanceSpecSchema.safeParse(acceptanceSpec)
+  if (!proposal.success) throw new UserError('invalidDispatch')
+  if (source && source.data.acceptanceSpecDigest !== proposal.data.acceptanceSpecDigest) throw new UserError('commandConflict')
+  return { acceptanceSpec: source?.data ?? proposal.data }
+}
 
 export interface DispatchFailure { outcome: 'denied' | 'conflict' | 'ignored'; reason: string }
 const canonical = (value: unknown): string => JSON.stringify(value, (_key, item: unknown) =>
@@ -40,6 +159,15 @@ export class Dispatches {
 
   private validate(trigger: Trigger): void {
     const c = trigger.dispatch!
+    dispatchRequirements(c)
+    if (c.acceptanceSpec !== undefined) {
+      if (c.operation !== 'new') throw new UserError('invalidDispatch')
+      dispatchAcceptance(undefined, c.acceptanceSpec)
+      if (trigger.source === 'jarvis' && trigger.meta.userContext) {
+        const target = requestedMilestone(UserContextSchema.parse(trigger.meta.userContext))
+        if (target && target !== c.acceptanceSpec.targetMilestone) throw new UserError('commandConflict')
+      }
+    }
     const target = c.operation !== 'new'
     if (!present(c.commandId) || !present(c.payloadHash) || !['new', 'append', 'answer', 'stop'].includes(c.operation)
       || !Array.isArray(c.expectedInitialRecipients) || c.expectedInitialRecipients.length

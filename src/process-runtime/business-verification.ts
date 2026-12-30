@@ -1,11 +1,25 @@
 /** Only a trusted observer of the original jobs may supply business observations.
  * Worker summaries, arbitrary attachments and shell exit codes are never input. */
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
-import { latestAssignment, liveTicket, reportReference, type Assignment, type Ticket } from '../core/index.ts'
+import { buildAssetManifest, buildProjectProfile, verifyAssetManifest, type ProjectProfileInput } from '../app/project-profile.ts'
+import { latestAssignment, liveTicket, reportReference, type Assignment, type ResultReview, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { BusinessPlanSchema, BusinessStepSchema, fingerprint, UserContextSchema, type GatewayVerification, type MatterRequirements } from '../jarvis-gateway/contracts.ts'
+import { requiresMaterialProof, verifyHostAttestedConstraints, type TaskArtifactHost } from './task-files.ts'
+import type { ArtifactReference } from './artifact-contract.ts'
+import type { TaskMaterialBundle } from './task-materials.ts'
 import { isPullTicket } from './pull-policy.ts'
+import { AcceptanceSpecSchema, revalidateCandidate, type AcceptanceSpec, type CandidateBinding, type CurrentRemoteState } from '../core/acceptance-spec.ts'
+import { completionContext, hasPendingWork, recordCompletionEvidence, reportOnly, stageContext, type CompletionFacts, type CompletionPolicy } from '../core/completion-policy.ts'
+import { matchesReviewReport } from '../core/result-reviews.ts'
+import { milestoneFor, requestedMilestone } from '../core/dispatch.ts'
+import { requestDynamicVerification, type ReleaseApproval } from '../core/join-barrier.ts'
+import { businessReviewOnly, candidateProfile, checkObservedPull, diffIdentity, evaluateStage, historicalPullDiff, incompleteDiff, requireStageAcceptance,
+  revalidateStageCandidate, verifiedGateReceipt,
+  type CandidateObservation, type StageObservation, type VerificationTarget, type VerifiedGateReceipt } from '../core/stage.ts'
+import { bindPreflightObserver } from './pr-preflight.ts'
 
 const text = BusinessStepSchema.shape.id
 const producer = z.strictObject({ instanceId: text, ticketId: text, assignmentId: text })
@@ -14,7 +28,101 @@ export interface BusinessQuery {
   workRef: string; ticketId: string; decisionId: string; assignmentId: string; reviewId: string; evidenceRef: string
   requirements: MatterRequirements; producers: BusinessProducer[]
 }
-export type BusinessObserver = (query: BusinessQuery) => Promise<unknown>
+export interface StageQuery {
+  phase?: 'preflight' | 'verification'
+  codeCoordinates?: TaskMaterialBundle['codeCoordinates']
+  projectProfile?: ProjectProfileInput
+  ticketId: string; decisionId: string; assignmentId: string; reviewId: string; evidenceRef: string
+  context: string; revision: number; producers: BusinessProducer[]
+  acceptanceSpec?: AcceptanceSpec; completionPolicy?: CompletionPolicy; targets?: readonly VerificationTarget[]
+}
+export interface StageResponse {
+  queryDigest: string
+  observation: StageObservation
+  sources: BusinessProducer[]
+  completion?: CompletionFacts
+}
+/** The same trusted job reader may supply PR and publication facts. This channel is never a model tool. */
+export interface BusinessObserver extends VerificationHost {
+  (query: BusinessQuery): Promise<unknown>
+  observeStage?(query: StageQuery): Promise<StageResponse>
+}
+
+/** In-process observers expose observeStage. Across IPC the same owner receives
+ * phase-tagged queries on the existing private businessEvidence channel. */
+export async function readStageObservation(observer: BusinessObserver, query: StageQuery): Promise<StageResponse> {
+  const input = structuredClone(query)
+  const response = structuredClone(observer.observeStage ? await observer.observeStage(input)
+    : await Reflect.apply(observer, undefined, [input]))
+  if (!response || typeof response !== 'object' || !('queryDigest' in response) || response.queryDigest !== fingerprint(query)
+    || !('observation' in response) || !response.observation || typeof response.observation !== 'object'
+    || !('sources' in response) || !z.array(producer).safeParse(response.sources).success)
+    throw new Error('本次工作还缺少可核实的验证记录，或验收要求已经变化。')
+  return response as StageResponse
+}
+
+type AssetVerificationMode = 'refresh' | 'merge' | 'deploy_preflight' | 'complete'
+const missingAssets = '请先提供构建和发布后的静态文件清单。'
+
+/** Keep the old file count and digest across empty observations, including
+ * legacy lists that expanded renames. Only a checked refresh can upgrade them. */
+function retainPriorDiffs(ticket: Ticket, review: ResultReview) {
+  for (const prior of review.verification?.observation.candidates ?? []) {
+    if (prior.changedFilePaths === undefined && prior.pull.changedFilePaths === undefined) continue
+    const id = diffIdentity(prior)
+    const history = review.candidateDiffs ??= {}
+    const saved = history[id]
+    if (saved === null || typeof saved === 'object' && 'renames' in saved) continue
+    try {
+      history[id] = historicalPullDiff(ticket, prior)
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== incompleteDiff) throw error
+      history[id] = null
+    }
+  }
+}
+
+function verifyCandidateAssets(ticket: Ticket, candidate: CandidateObservation, { binding, changedFilePaths, production }: ReturnType<typeof checkObservedPull>,
+  mode: AssetVerificationMode = 'refresh'): void {
+  const fixed = candidateProfile(ticket, candidate.target), observed = candidate.projectProfile
+  if (fixed && observed && (fixed.projectId !== observed.projectId || fixed.environment && fixed.environment !== observed.environment
+    || fixed.changedFiles && observed.changedFiles && !isDeepStrictEqual(new Set(fixed.changedFiles), new Set(observed.changedFiles))))
+    throw new Error('项目、发布环境或改动清单与原任务不一致。')
+  const pairs = [fixed?.assetSnapshots, observed?.assetSnapshots, candidate.assetManifest].filter(pair => pair !== undefined)
+  const productionGoal = ticket.acceptanceSpec?.targetMilestone === 'deployed_prod'
+  const postDeploy = candidate.released?.action === 'deploy'
+    || (mode === 'complete' && productionGoal && ticket.completionPolicy?.mode !== 'stage_handoff')
+  const declared = [...fixed?.assetManifest ?? [], ...observed?.assetManifest ?? []]
+  try {
+    // Project files extend the asset checks, never the independently counted PR entries.
+    const changedFiles = [...new Set([...changedFilePaths, ...fixed?.changedFiles ?? [], ...observed?.changedFiles ?? []])]
+    const required = new Set([...declared, ...buildAssetManifest(changedFiles)])
+    if (!required.size && !pairs.length) return
+    // Only the current candidate can attest what is live. Profile snapshots
+    // still have to agree with the build, but cannot replace that observation.
+    if (postDeploy && (!candidate.assetManifest?.build || !candidate.assetManifest.deployed)) throw new Error(missingAssets)
+    if (!pairs.length) {
+      if (mode === 'deploy_preflight') throw new Error(missingAssets)
+      return
+    }
+    const first = pairs[0]!.build
+    const profile = buildProjectProfile({ ...fixed, ...observed,
+      projectId: fixed?.projectId ?? observed?.projectId ?? first.projectId,
+      environment: production ? 'production' : fixed?.environment ?? observed?.environment ?? first.environment,
+      repoId: binding.repoId, baseSha: binding.baseSha, headSha: binding.headSha, changedFiles })
+    for (const pair of pairs) {
+      verifyAssetManifest(profile, pair.build, pair.build)
+      if (pair.deployed !== undefined) verifyAssetManifest(profile, pair.build, pair.deployed)
+      if (pair.build !== first) verifyAssetManifest(profile, first, pair.build)
+      const sources = new Set(pair.build.files.map(file => file.source))
+      for (const path of required) if (!sources.has(path)) throw new Error(missingAssets)
+    }
+  } catch (cause) {
+    const message = !postDeploy && !pairs.length && mode === 'deploy_preflight'
+      ? '请先提供本次构建的静态文件清单。' : missingAssets
+    throw new Error(message, { cause })
+  }
+}
 
 // The trusted adapter reads original events from completed jobs. It cannot
 // submit the plan here or choose which criterion represents production.
@@ -49,7 +157,7 @@ export function assessBusiness(query: BusinessQuery, raw: unknown): Assessment {
   const positions = new Map(ids.map((id, index) => [id, index]))
   if (plan.requirementsRevision !== requirementsRevision || plan.version && plan.version !== version
     || positions.size !== ids.length || !requiredChecks.every(id => positions.has(id))
-    || targetMilestone === '更新生产' && !plan.productionTarget
+    || milestoneFor(targetMilestone) === 'deployed_prod' && !plan.productionTarget
     || plan.productionTarget && !plan.productionCheckId
     || plan.productionCheckId && !positions.has(plan.productionCheckId)) return incomplete
 
@@ -101,11 +209,46 @@ export function assessBusiness(query: BusinessQuery, raw: unknown): Assessment {
     : checks.some(c => c.outcome !== 'passed') ? 'incomplete' : 'passed' }
 }
 
+export interface VerificationHost extends TaskArtifactHost {
+  /** Resolve the complete registered bundle, never paths supplied in a review or report. */
+  verificationOutputs?(binding: BusinessProducer): ArtifactReference[]
+}
+
+/** Verify each actual producer independently, including a local report without a business plan. */
+export function verifyProducerConstraints(host: VerificationHost, ticket: Ticket, assignment: Assignment,
+  producers: () => BusinessProducer[]) {
+  if (!host.constraintsRequired && !host.verifyHostAttestedConstraints && !host.mustNotTouch
+    && !host.materialGrants?.verifyHostAttestedConstraints) return
+  const owner = { instanceId: host.instanceId ?? '', ticketId: ticket.id, assignmentId: assignment.id }
+  const bindings = producers()
+  // A parent that requires the original cannot accept an unconstrained child as a substitute.
+  const required = requiresMaterialProof(host, owner)
+  for (const binding of bindings.length ? bindings : [owner]) {
+    const outputs = host.verificationOutputs?.(binding)
+    if (outputs && !outputs.every(output => same(binding, output))) throw new Error('成果与本次交办的工作不符，请核对原件。')
+    verifyHostAttestedConstraints(host, { ...binding, stage: 'verification', outputs, constraintsRequired: required })
+  }
+}
+
 /** The original review owns the conclusion. Recovery and both gateway delivery paths read that same record. */
 export class BusinessVerification {
   constructor(private readonly store: Store, private readonly observer: BusinessObserver | undefined,
-    private readonly producers: (ticket: Ticket) => BusinessProducer[]) {}
+    private readonly producers: (ticket: Ticket) => BusinessProducer[],
+    private readonly materials: VerificationHost | undefined = observer) {
+    bindPreflightObserver(store, observer)
+  }
   scope(ticket: Ticket) {
+    const original = this.matterScope(ticket)
+    if (original) return original
+    // reviewLocal uses this same predicate before a ready report can bypass its owner.
+    const host = this.materials, assignment = latestAssignment(ticket)
+    const required = host && assignment && requiresMaterialProof(host, {
+      instanceId: host.instanceId ?? '', ticketId: ticket.id, assignmentId: assignment.id,
+    })
+    if (ticket.acceptanceSpec || ticket.joinBarrier || ticket.completionPolicy && !reportOnly(ticket.completionPolicy) || required || host?.mustNotTouch)
+      return { workRef: undefined, items: [] as MatterRequirements[] }
+  }
+  private matterScope(ticket: Ticket) {
     if (!isPullTicket(this.store, ticket)) return
     const origin = this.store.triggers.get(ticket.origin.triggerId)
     if (origin?.source !== 'jarvis') return
@@ -140,7 +283,7 @@ export class BusinessVerification {
     if (scopes.size && typeof workRef === 'string') return { workRef, items: [...scopes.values()] }
   }
   private queries(ticket: Ticket, assignment: Assignment) {
-    const scope = this.scope(ticket)
+    const scope = this.matterScope(ticket)
     if (!scope) return
     const review = assignment.resultReviews?.at(-1)
     if (!review) throw new Error('必须按原验收标准复核本次报告')
@@ -157,7 +300,163 @@ export class BusinessVerification {
   private recordKey(query: BusinessQuery, batch: boolean) {
     return results(batch ? fingerprint([query.reviewId, query.requirements.matterId]) : query.reviewId)
   }
+  private stageQuery(ticket: Ticket, assignment: Assignment): StageQuery | undefined {
+    // Older tickets could carry a matching business digest despite a Git
+    // milestone, or even lack an acceptance snapshot altogether. Re-check
+    // the original request and any updated matter before taking a shortcut.
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    const initial = origin?.source === 'jarvis' && origin.meta.userContext
+      ? requestedMilestone(UserContextSchema.parse(origin.meta.userContext)) : undefined
+    const scope = this.matterScope(ticket)
+    const current = scope && requestedMilestone({ requirementsBatch: scope.items, targetMilestone: initial })
+    const target = current ?? initial
+    if (target && target !== 'demo_only' && target !== ticket.acceptanceSpec?.targetMilestone
+      || assignment.acceptanceSpec && !ticket.acceptanceSpec)
+      throw new Error('原事项需要核对拉取请求及对应版本，请先按原目标重新验证。')
+    if (businessReviewOnly(ticket) || !ticket.acceptanceSpec && !ticket.joinBarrier
+      && !ticket.completionPolicy?.deliverables.length && ticket.completionPolicy?.mode !== 'stage_handoff') return
+    const review = assignment.resultReviews?.at(-1)
+    if (!review) throw new Error('请先提交本次工作结果，再核对验证记录。')
+    if (review.stageContext !== stageContext(ticket)) throw new Error('工作要求已经变化，请先重新提交工作结果。')
+    let acceptanceSpec: AcceptanceSpec | undefined
+    if (ticket.acceptanceSpec) {
+      const { criteria, mandatoryIds, forbiddenChanges, targetMilestone, acceptanceSpecDigest } = AcceptanceSpecSchema.parse(ticket.acceptanceSpec)
+      if (acceptanceSpecDigest !== assignment.acceptanceSpec?.acceptanceSpecDigest) throw new Error('原验收要求已经变化。')
+      acceptanceSpec = { criteria, mandatoryIds, forbiddenChanges, targetMilestone, acceptanceSpecDigest }
+    }
+    return { phase: 'verification', projectProfile: ticket.projectProfile,
+      ticketId: ticket.id, decisionId: ticket.decisionId, assignmentId: assignment.id, reviewId: review.id,
+      evidenceRef: review.evidenceRef, context: completionContext(ticket), revision: review.verificationRevision ?? 0,
+      ...(assignment.verificationCandidates?.length && { codeCoordinates: assignment.verificationCandidates.map(
+        ({ repoId, baseSha, headSha, prNumber }) => ({ repoId, baseSha, headSha, prNumber })) }),
+      producers: this.producers(ticket), acceptanceSpec, completionPolicy: ticket.completionPolicy, targets: ticket.joinBarrier }
+  }
+
+  private async refreshStage(ticketId: string, assignmentId: string, reviewId: string, mode: AssetVerificationMode = 'refresh') {
+    const read = () => {
+      const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
+      const review = assignment?.resultReviews?.at(-1)
+      if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || review?.id !== reviewId)
+        throw new Error('原指派或报告已变更')
+      return { ticket, assignment, review, query: this.stageQuery(ticket, assignment) }
+    }
+    // Retire the previous authorization before I/O. A timeout, crash or late response cannot restore it.
+    const query = this.store.atomic(() => {
+      const { ticket, assignment, review, query } = read()
+      if (!query) return
+      if (review.decision || !matchesReviewReport(assignment, review) || assignment.report?.state !== 'waiting')
+        throw new Error('本次工作报告已经变化。')
+      query.revision++
+      review.verificationRevision = query.revision
+      delete ticket.completionEvidence
+      this.store.tickets.save(ticket)
+      return query
+    })
+    if (!query) return
+    if (!this.observer) throw new Error('本次工作还缺少可核实的验证记录。')
+    const digest = fingerprint(query)
+    const response = await readStageObservation(this.observer, query)
+    this.store.atomic(() => {
+      const { ticket, assignment, review, query: latest } = read()
+      if (!latest || review.decision || fingerprint(latest) !== digest || response.queryDigest !== digest
+        || !matchesReviewReport(assignment, review) || assignment.report?.state !== 'waiting')
+        throw new Error('验收要求、执行方或报告已经变化，请重新验证。')
+      const { observation, sources, completion } = response
+      if (!sources.every(source => query.producers.some(current => same(source, current))))
+        throw new Error('验证结果来自其他工作，请核对执行记录。')
+      // A continuation may leave several completed jobs for one department. The observer must
+      // identify the one it read, not return the entire history as proof of a verdict.
+      const from = (id: string) => sources.filter(source => source.instanceId === id).length === 1
+      if (observation.demo && !from(observation.demo.qaInstanceId)) throw new Error('缺少演示的独立测试记录。')
+      retainPriorDiffs(ticket, review)
+      const diffs = { ...review.candidateDiffs }
+      const verifiedGateReceipts: VerifiedGateReceipt[] = []
+      for (const candidate of observation.candidates ?? []) {
+        const checked = checkObservedPull(ticket, candidate, mode === 'deploy_preflight' ? 'deploy' : 'verification')
+        const { binding } = checked
+        verifyCandidateAssets(ticket, candidate, checked, mode)
+        if (candidate.qa && !from(candidate.qa.instanceId) || candidate.review && !from(candidate.review.instanceId))
+          throw new Error('找不到本次独立测试或质量审核的执行记录。')
+        diffs[diffIdentity(candidate)] = checked.proof
+        // A missing candidate in a later observation must not erase a QA obligation.
+        const { prNumber } = candidate.target
+        const request = candidate.review?.dynamicCases?.length && candidate.review.instanceId === candidate.target.reviewInstanceId
+          && revalidateCandidate(candidate.review.binding, binding) ? requestDynamicVerification(candidate.review) : undefined
+        for (const prior of ticket.assignments.flatMap(a => a.resultReviews ?? [])) {
+          for (const required of prior.dynamicRequests ?? []) {
+            if ((required.prNumber === undefined || required.prNumber === prNumber) && revalidateCandidate(required.binding, binding)
+              && request?.requestId !== required.requestId)
+              throw new Error('请保留原质量审核指定的补测要求。')
+          }
+        }
+        if (request && !review.dynamicRequests?.some(item => item.requestId === request.requestId && item.prNumber === prNumber))
+          (review.dynamicRequests ??= []).push({ ...request, prNumber })
+        if (candidate.qa && candidate.review) {
+          // Keep negative observations so the owner can explain the failure.
+          // Only a successful independent join can issue a gate receipt.
+          try {
+            const receipt = verifiedGateReceipt(ticket, candidate, digest)
+            if (receipt) verifiedGateReceipts.push(receipt)
+          } catch { /* evaluateStage reports the conflicting evidence */ }
+        }
+      }
+      if (completion) recordCompletionEvidence(ticket, query.context, completion)
+      else if (ticket.completionPolicy) delete ticket.completionEvidence
+      if (observation.candidates?.length) review.candidateDiffs = diffs
+      review.verification = { context: query.context, queryDigest: digest, revision: query.revision, observation, verifiedGateReceipts }
+      this.store.tickets.save(ticket)
+    })
+    return query.revision
+  }
+
+  private verifyCandidate(binding: CandidateBinding, candidate: CandidateObservation, current: CurrentRemoteState) {
+    if (!revalidateStageCandidate(binding, candidate, current)) throw new Error('目标分支或候选版本已变化，请重新验证。')
+  }
+
+  /** Called by the release owner immediately before its conditional operation. Re-read the branch last. */
+  async beforeRelease(ticketId: string, assignmentId: string, reviewId: string, action: ReleaseApproval['action'],
+    target: Pick<VerificationTarget, 'repoId' | 'prNumber'>, remote: () => Promise<CurrentRemoteState>): Promise<CandidateBinding> {
+    const mode = action === 'deploy' ? 'deploy_preflight' : 'merge'
+    const revision = await this.refreshStage(ticketId, assignmentId, reviewId, mode)
+    if (!revision) throw new Error('这项工作没有合并或上线授权。')
+    let invalidated = true
+    try {
+      const current = await remote()
+      return this.store.atomic(() => {
+        const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
+        const review = assignment?.resultReviews?.at(-1), record = review?.verification
+        if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || review?.id !== reviewId || review.decision
+          || !record || record.revision !== revision || !matchesReviewReport(assignment, review) || assignment.report?.state !== 'waiting'
+          || this.store.settings().paused || ticket.mandate.strength !== 'explicit'
+          || ticket.completionPolicy?.mode === 'stage_handoff' || hasPendingWork(ticket)
+          || record.queryDigest !== fingerprint(this.stageQuery(ticket, assignment)))
+          throw new Error('原任务或验证记录已变化，请先重新核对。')
+        const candidate = record.observation.candidates?.find(c => c.target.repoId === target.repoId && c.target.prNumber === target.prNumber)
+        if (!candidate) throw new Error('这个拉取请求没有验证记录。')
+        const checked = checkObservedPull(ticket, candidate, action === 'deploy' ? 'deploy' : 'verification')
+        const { binding } = checked
+        this.verifyCandidate(binding, candidate, current)
+        verifyCandidateAssets(ticket, candidate, checked, mode)
+        const result = evaluateStage(ticket, action, target)
+        // A fresh verification waiting only for consent must retain its user-visible status.
+        invalidated = result?.status === 'stale'
+        if (result?.status !== 'approved') throw new Error(result?.message ?? '这个版本尚未通过验证。')
+        return binding
+      })
+    } catch (error) {
+      if (!invalidated) throw error
+      this.store.atomic(() => {
+        const ticket = this.store.tickets.get(ticketId), review = ticket && latestAssignment(ticket)?.resultReviews?.at(-1)
+        if (ticket && review?.id === reviewId && !review.decision && review.verificationRevision === revision) {
+          review.verificationRevision++
+          this.store.tickets.save(ticket)
+        }
+      })
+      throw error
+    }
+  }
   async refresh(ticketId: string, assignmentId: string, reviewId: string) {
+    await this.refreshStage(ticketId, assignmentId, reviewId)
     const read = () => {
       const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
       if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.resultReviews?.at(-1)?.id !== reviewId)
@@ -165,6 +464,20 @@ export class BusinessVerification {
       return this.queries(ticket, assignment)
     }
     const scope = read()
+    // A manual matter remains a manual review. It never authorizes a Git
+    // action, and a failed refresh must retire even a previously valid review.
+    const markMatterReview = (passed: boolean) => {
+      const ticket = this.store.tickets.get(ticketId)
+      if (!ticket || !businessReviewOnly(ticket)) return
+      const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1)
+      if (!assignment || review?.id !== reviewId || review.decision || !matchesReviewReport(assignment, review)
+        || review.stageContext !== stageContext(ticket) || assignment.report?.state !== 'waiting' || this.stageQuery(ticket, assignment))
+        throw new Error('验收要求或报告已经变化，请重新核对。')
+      if (passed) review.matterReviewContext = completionContext(ticket)
+      else delete review.matterReviewContext
+      this.store.tickets.save(ticket)
+    }
+    this.store.atomic(() => markMatterReview(!!scope && !scope.queries.length))
     if (!scope?.queries.length) return
     const { queries, batch } = scope
     const pending = await Promise.all(queries.map(async query => {
@@ -183,6 +496,7 @@ export class BusinessVerification {
     this.store.atomic(() => {
       if (fingerprint(read()) !== fingerprint(scope)) throw new Error('验收期间执行方或原要求发生变化')
       for (const { key, value } of pending) this.store.set(key, value)
+      markMatterReview(pending.every(item => item.value.assessment.outcome === 'passed'))
     })
     if (batch && pending.some(item => item.value.assessment.outcome !== 'passed')) {
       const items = pending.map(({ value: { assessment: { matterId, requirementsRevision, outcome } } }) =>
@@ -196,6 +510,18 @@ export class BusinessVerification {
         && fingerprint(assessBusiness(query, record.observations)) === fingerprint(record.assessment)) return record
   }
   verify(ticket: Ticket, assignment: Assignment, summary = assignment.report?.summary) {
+    if (this.materials) verifyProducerConstraints(this.materials, ticket, assignment, () => this.producers(ticket))
+    const stage = this.stageQuery(ticket, assignment)
+    if (!stage && businessReviewOnly(ticket)) requireStageAcceptance(ticket)
+    if (stage) {
+      const record = assignment.resultReviews?.at(-1)?.verification
+      if (!record || record.queryDigest !== fingerprint(stage))
+        throw new Error('独立验证对应的工作已变化，请重新核对。')
+      const candidates = record.observation.candidates ?? []
+      const checks = candidates.map(candidate => ({ candidate, checked: checkObservedPull(ticket, candidate) }))
+      requireStageAcceptance(ticket)
+      for (const { candidate, checked } of checks) verifyCandidateAssets(ticket, candidate, checked, 'complete')
+    }
     const scope = this.queries(ticket, assignment)
     if (!scope?.queries.length) return
     const { queries, batch } = scope
@@ -246,10 +572,10 @@ export class BusinessVerification {
 }
 
 function matchesProduction(summary: string | undefined, assessments: Assessment[], manual: MatterRequirements[]) {
-  const expected = assessments.filter(item => item.targetMilestone === '更新生产')
+  const expected = assessments.filter(item => milestoneFor(item.targetMilestone) === 'deployed_prod')
   if (!assessments.length) return true
   const lines = summary?.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('生产实测 ')) ?? []
-  const optional = new Set(manual.filter(item => item.targetMilestone === '更新生产').map(item => item.matterId))
+  const optional = new Set(manual.filter(item => milestoneFor(item.targetMilestone) === 'deployed_prod').map(item => item.matterId))
   if (!expected.length && !optional.size) return true
   const sources = new Set(assessments.flatMap(item => item.checks.map(check => check.evidence.trim())))
   const missing = new Set(expected.map(item => item.matterId))

@@ -1,4 +1,6 @@
 import { OperationPermits } from './operation-permits.mjs';
+import { HealthInspector } from './health-inspector.mjs';
+import { cachedManagementSnapshot } from '../dsh/original-management.mjs';
 import { LaunchLock, StopFences } from './operation-changes.mjs';
 import { ensureWorkspaceBoundary } from './workspace-boundary.mjs';
 import { fork } from 'node:child_process';
@@ -14,11 +16,12 @@ import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
 import { NativeWire } from './native-wire.mjs';
 import { DelegatedGithubDrafts } from './github-draft.mjs';
 import { DshBridge, installBridgeLifecycleGuard } from './dsh-bridge.mjs';
-import { NativeHost, installNativeLifecycleGuard } from './native-host.mjs';
+import { NativeHost, canonicalWorkerSkill, installNativeLifecycleGuard, workspaceGitEnvironment } from './native-host.mjs';
 import { NativeJournal, nativeHash } from './native-journal.mjs';
 import { bridgeShellJournal } from './shell-recovery.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
+import * as runtimeApi from '../../lib/process-runtime.js';
 import { inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary, ProcessRuntime, sameDelegationParent,
   verifiedDelegationArtifacts } from '../../lib/process-runtime.js';
 import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewGrantSet, reviewRecovering, withReviewTransport } from '../../lib/index.js';
@@ -26,11 +29,432 @@ import { z } from 'zod';
 import { fingerprint } from '../../lib/jarvis-gateway.js';
 import { lockSync } from 'proper-lockfile';
 import { ArtifactBatches } from './artifact-batch.mjs';
+import { deploymentIdsAgree, readOperationDeployment, verifyLiveProductionObservation } from '../workspace-hub/host-repo-broker.mjs';
 import { COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, HistoryQuerySchema, HistoryPageSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
   GithubDraftHistorySchema, DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig, Store } from '../../lib/process-runtime.js';
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
+const canonicalSkills = skills => [...new Set((skills ?? []).map(canonicalWorkerSkill))];
+const roleNames = new Map([
+  ['qa', 'sj-qa-verifier'], ['verifier', 'sj-qa-verifier'], ['review', 'sj-quality-reviewer'],
+  ['reviewer', 'sj-quality-reviewer'], ['dev', 'sj-developer'], ['author', 'sj-developer'],
+  ['release', 'sj-release-ops'], ['releaser', 'sj-release-ops'], ['coordinator', 'sj-coordinator'],
+  ['requirements', 'sj-requirements'],
+]);
+function roleSet(config) {
+  const declared = [config.roleSkill, config.role].filter(name => typeof name === 'string')
+    .map(name => roleNames.get(name) ?? name);
+  return canonicalSkills([...(config.workerSkills ?? []), ...declared]).filter(name => name.startsWith('sj-'));
+}
+const hasRole = (config, role) => roleSet(config).includes(role);
+
+function candidateBinding({ repoId, baseRef, baseSha, headSha, candidateTreeSha, acceptanceSpecDigest }) {
+  return { repoId, baseRef, baseSha, headSha, candidateTreeSha, acceptanceSpecDigest };
+}
+
+const pullKey = ({ repoId, prNumber }) => JSON.stringify([repoId, prNumber]);
+
+// Start at the author's nearest coordinator. Never borrow a verifier from a
+// sibling project just because that department happens to be running.
+export function verificationDepartments(instances, instanceId, authorInstanceId, assigned = [], permitted = () => true) {
+  const denied = () => new Error('无法确认独立测试或质量审核的负责部门。');
+  const parents = id => instances.get(id)?.config.allowedParents ?? [];
+  const children = id => (instances.get(id)?.config.delegationTargets ?? [])
+    .filter(edge => edge.tools.includes('read') && parents(edge.instanceId).includes(id)).map(edge => edge.instanceId);
+  const ancestors = start => {
+    const result = new Set([start]);
+    for (const id of result) for (const parent of parents(id)) if (children(parent).includes(id)) result.add(parent);
+    return result;
+  };
+  const author = instances.get(authorInstanceId)?.config;
+  if (!author || roleSet(author).some(name => name !== 'sj-developer' && name !== 'sj-coordinator')) throw denied();
+  const path = ancestors(authorInstanceId), owners = ancestors(instanceId);
+  if (!path.has(instanceId) && !owners.has(authorInstanceId) && ![...path].some(id => owners.has(id))) throw denied();
+  for (const coordinator of path) {
+    if (!owners.has(coordinator) && !path.has(instanceId)) {
+      if (hasRole(instances.get(coordinator).config, 'sj-coordinator')) throw denied();
+      continue;
+    }
+    const direct = children(coordinator);
+    const pool = new Set(direct);
+    // Only descend through unambiguous non-project intermediaries.
+    for (const id of pool) if (!hasRole(instances.get(id).config, 'sj-coordinator'))
+      for (const child of children(id)) pool.add(child);
+    const select = name => {
+      let matches = [...pool].filter(id => id !== authorInstanceId &&
+        hasRole(instances.get(id).config, name) && permitted(id) === true);
+      const active = matches.filter(id => assigned.includes(id));
+      if (active.length) matches = active;
+      else if (matches.some(id => direct.includes(id))) matches = matches.filter(id => direct.includes(id));
+      if (matches.length > 1) throw denied();
+      return matches[0];
+    };
+    const qaInstanceId = select('sj-qa-verifier'), reviewInstanceId = select('sj-quality-reviewer');
+    if (qaInstanceId && reviewInstanceId && qaInstanceId !== reviewInstanceId) return { qaInstanceId, reviewInstanceId };
+    if (qaInstanceId || reviewInstanceId || hasRole(instances.get(coordinator).config, 'sj-coordinator')) throw denied();
+  }
+  throw denied();
+}
+
+const incompleteChanges = () => new Error('合并请求的改动清单不完整，请重新读取。');
+
+function checkChangedPath(path) {
+  if (typeof path !== 'string' || path.length > 1000 || !path.trim() || !path.isWellFormed() || /[\\:\x00-\x1f\x7f\u2028\u2029]/.test(path) ||
+      path.split('/').some(part => !part || part === '.' || part === '..')) throw incompleteChanges();
+}
+
+const VALID_PR_FILE_STATUSES = new Set(['added', 'modified', 'removed', 'renamed', 'copied', 'changed', 'unchanged']);
+
+// Check every explicit claim before considering a rename count or a second reader.
+function checkedFileStatus(rawStatus) {
+  if (typeof rawStatus !== 'string' || rawStatus.trim() !== rawStatus) throw incompleteChanges();
+  const status = rawStatus.toLowerCase();
+  if (!VALID_PR_FILE_STATUSES.has(status)) throw incompleteChanges();
+  return status === 'changed' ? 'modified' : status;
+}
+
+// A remote row establishes provenance. Unlike a companion list supplied
+// during review it must describe the change, even for an ordinary file.
+function remoteFile(file) {
+  if (!file || typeof file !== 'object' || Array.isArray(file) || 'oldPath' in file || 'newPath' in file)
+    throw incompleteChanges();
+  const status = checkedFileStatus(file.status);
+  if ((status === 'renamed') !== (file.previous_filename !== undefined)) throw incompleteChanges();
+  return { filename: file.filename, previous_filename: file.previous_filename, status };
+}
+
+// Keep uniqueness across pages as well as within a single response.
+export function pullChangedEntries(files, count, seen) {
+  return checkedEntries(files, count, remoteFile, seen);
+}
+
+function checkedEntries(files, count, parse = stageFile, { names = new Set(), sources = new Set() } = {}) {
+  if (!Array.isArray(files) || !Number.isSafeInteger(count) || count < 1 || files.length !== count) throw incompleteChanges();
+  const entries = [];
+  for (const file of files) {
+    const { filename, previous_filename, status } = parse(file);
+    checkChangedPath(filename);
+    if (names.has(filename)) throw incompleteChanges();
+    names.add(filename);
+    if (status === 'renamed' || previous_filename !== undefined) {
+      checkChangedPath(previous_filename);
+      if (previous_filename === filename || sources.has(previous_filename)) throw incompleteChanges();
+      sources.add(previous_filename);
+      entries.push({ filename, previous_filename, status: 'renamed' });
+    } else entries.push(status === undefined ? { filename } : { filename, status });
+  }
+  return entries;
+}
+
+function expandedPaths(entries) {
+  return new Set(entries.flatMap(({ filename, previous_filename }) =>
+    previous_filename === undefined ? [filename] : [previous_filename, filename]));
+}
+
+export function changedPathsForPull(files, count) {
+  return [...expandedPaths(pullChangedEntries(files, count))];
+}
+
+function stageFile(path) {
+  if (typeof path === 'string') return { filename: path };
+  if (!path || typeof path !== 'object' || Array.isArray(path)) throw incompleteChanges();
+  const status = 'status' in path ? checkedFileStatus(path.status) : undefined;
+  if ('oldPath' in path || 'newPath' in path) {
+    if ('filename' in path || 'previous_filename' in path || status !== undefined && status !== 'renamed')
+      throw incompleteChanges();
+    return { status: 'renamed', previous_filename: path.oldPath, filename: path.newPath };
+  }
+  if (status !== undefined && (status === 'renamed') !== (path.previous_filename !== undefined))
+    throw incompleteChanges();
+  return { filename: path.filename, previous_filename: path.previous_filename, status };
+}
+
+function isProvenEntry({ status }) {
+  // checkedEntries also assigns 'renamed' to a validated source/destination pair.
+  return VALID_PR_FILE_STATUSES.has(status);
+}
+
+function structuredChanges(entries) {
+  const names = new Set(), renames = new Map();
+  for (const { filename, previous_filename } of entries) {
+    names.add(filename);
+    if (previous_filename !== undefined) renames.set(filename, previous_filename);
+  }
+  return { all: expandedPaths(entries), names, renames };
+}
+
+function stageChanges({ changedFilePaths, pull }) {
+  const count = pull?.changedFiles, declared = pull?.renamedFiles;
+  const origins = new Map(), explicitStatuses = new Map(), deferredExpanded = [];
+  let destinations, hasFullProvenance = false, mostRenames = 0;
+  for (const paths of [changedFilePaths, pull?.changedFilePaths]) {
+    if (paths === undefined) continue;
+    if (!Array.isArray(paths) || !Number.isSafeInteger(count) || count < 1) throw incompleteChanges();
+    if (paths.length > count) {
+      // Validate the paths and their uniqueness, but never count this as
+      // evidence of which files were renamed, even if both readers agree.
+      if (paths.length > count * 2) throw incompleteChanges();
+      for (const path of paths) checkChangedPath(path);
+      const all = new Set(paths);
+      if (all.size !== paths.length) throw incompleteChanges();
+      deferredExpanded.push(all);
+      continue;
+    }
+    if (paths.length !== count) throw incompleteChanges();
+    const entries = checkedEntries(paths, count);
+    // The evidence must cover a whole list from one reader. Two partial
+    // sources cannot vouch for the missing entries in one another.
+    hasFullProvenance ||= entries.every(isProvenEntry);
+    const names = new Set();
+    let listRenameCount = 0;
+    for (const { filename, previous_filename, status } of entries) {
+      names.add(filename);
+      // A path alone makes no status claim. A rename always does, even
+      // when the observer supplied only its source and destination.
+      if (status !== undefined) {
+        if (explicitStatuses.has(filename) && explicitStatuses.get(filename) !== status) throw incompleteChanges();
+        explicitStatuses.set(filename, status);
+      }
+      if (previous_filename === undefined) continue;
+      if (origins.has(filename) && origins.get(filename) !== previous_filename) throw incompleteChanges();
+      origins.set(filename, previous_filename);
+      listRenameCount++;
+    }
+    if (names.size !== count || destinations && !isDeepStrictEqual(destinations, names)) throw incompleteChanges();
+    destinations = names;
+    mostRenames = Math.max(mostRenames, listRenameCount);
+  }
+  if (!destinations && !deferredExpanded.length) return;
+  if (origins.size !== new Set(origins.values()).size ||
+      destinations && declared !== undefined && (origins.size !== declared || mostRenames !== declared))
+    throw incompleteChanges();
+  const all = destinations ? new Set([...destinations, ...origins.values()]) : deferredExpanded[0];
+  if (deferredExpanded.some(paths => !isDeepStrictEqual(paths, all))) throw incompleteChanges();
+  if (!destinations) return { all };
+  const entries = { all, names: destinations, renames: origins };
+  // A current partial list must replay an exact proof. As history it
+  // constrains only the expanded path set, like a stored legacyDigest.
+  return declared === undefined && !hasFullProvenance ? { all, unverified: entries } : entries;
+}
+
+function compareSavedChanges(saved, entries) {
+  const previous = stageChanges(saved), current = structuredChanges(entries);
+  if (!previous || saved.pull.changedFiles !== entries.length ||
+      !isDeepStrictEqual(previous.all, current.all) ||
+      previous.names && !isDeepStrictEqual(previous, current) ||
+      saved.pull.renamedFiles && saved.pull.renamedFiles !== current.renames.size) throw incompleteChanges();
+}
+
+// A retained proof can outlive its observation. Check both the destination
+// digest and the rename pairs before using it to explain extra paths.
+function retainedChanges(saved, all, structured) {
+  if (!Array.isArray(saved.renames) || saved.renames.some(pair => !Array.isArray(pair) || pair.length !== 2))
+    throw incompleteChanges();
+  const renames = new Map(saved.renames), sources = new Set(renames.values());
+  const names = structured?.names ?? new Set([...all].filter(path => !sources.has(path) || renames.has(path)));
+  if (names.size !== saved.changedFiles || fingerprint([...names].sort()) !== saved.destinations ||
+      renames.size !== saved.renames.length || sources.size !== renames.size ||
+      [...renames].some(([name, source]) => !names.has(name) || !all.has(source) || source === name) ||
+      structured && !isDeepStrictEqual(structured.renames, renames)) throw incompleteChanges();
+  return { all, names, renames };
+}
+
+function checkEarlierChanges(ticket, candidate, changes) {
+  if (!ticket || !candidate?.pull) return;
+  const coordinates = ({ target, pull }) => {
+    if (['repoId', 'prNumber'].some(key => target?.[key] != null && pull?.[key] != null && target[key] !== pull[key]))
+      throw incompleteChanges();
+    // A verification target identifies the PR. Only the observed pull
+    // identifies the Git comparison, even if the target has extra fields.
+    return [target?.repoId ?? pull?.repoId, target?.prNumber ?? pull?.prNumber,
+      pull?.baseSha, pull?.headSha, pull?.candidateTreeSha];
+  };
+  const current = coordinates(candidate);
+  if (current.some(value => value == null)) return;
+  const id = JSON.stringify(current);
+  const all = changes?.all ?? new Set();
+  const proofs = [];
+  let renamedFiles = candidate.pull.renamedFiles;
+  let structured = changes?.names && changes, digest;
+  for (const assignment of ticket.assignments ?? []) {
+    for (const review of assignment.resultReviews ?? []) {
+      // A refresh can replace the observation while retaining its checked
+      // path digest. Use the same sorted expansion as BusinessVerification.
+      const saved = review.candidateDiffs?.[id];
+      if (saved !== undefined) {
+        digest ??= fingerprint([...all].sort());
+        // Both generations of legacy digests constrain the path set.
+        // Neither a plain digest nor a counted legacy digest proves a rename.
+        if (typeof saved === 'string') {
+          if (saved !== digest) throw incompleteChanges();
+        } else {
+          if (!saved || saved.changedFiles !== candidate.pull.changedFiles) throw incompleteChanges();
+          if ('legacyDigest' in saved) {
+            if (saved.legacyDigest !== digest) throw incompleteChanges();
+          } else {
+            if (saved.digest !== digest) throw incompleteChanges();
+            proofs.push(saved);
+          }
+        }
+      }
+      for (const earlier of review.verification?.observation?.candidates ?? []) {
+        if (earlier === candidate || !isDeepStrictEqual(coordinates(earlier), current)) continue;
+        const previous = stageChanges(earlier);
+        if (!previous) continue;
+        if (earlier.pull.changedFiles !== candidate.pull.changedFiles || !isDeepStrictEqual(previous.all, all) ||
+            previous.names && structured && !isDeepStrictEqual(previous, structured)) throw incompleteChanges();
+        // For a ticket review, an expanded list contributes only its path
+        // digest, just as in checkPullDiff. It cannot establish rename pairs.
+        if (previous.names) structured = previous;
+        else if ((!earlier.target?.repoId || !earlier.target?.prNumber) && earlier.pull.renamedFiles) {
+          // Preserve the separate pull-only format's nonzero count check.
+          renamedFiles ??= earlier.pull.renamedFiles;
+          if (earlier.pull.renamedFiles !== renamedFiles) throw incompleteChanges();
+        }
+      }
+    }
+  }
+  for (const proof of proofs) structured = retainedChanges(proof, all, structured ?? changes?.unverified);
+  if (structured && renamedFiles !== undefined && structured.renames.size !== renamedFiles) throw incompleteChanges();
+  return structured;
+}
+
+export function checkStageFiles(observation, production, ticket) {
+  if (!observation || observation.candidates !== undefined && !Array.isArray(observation.candidates)) throw incompleteChanges();
+  for (const candidate of observation.candidates ?? []) {
+    const pull = candidate?.pull, count = pull?.changedFiles;
+    if (!candidate) throw incompleteChanges();
+    const changes = stageChanges(candidate);
+    const live = production || candidate?.released?.action === 'deploy';
+    if ((live || pull?.renamedFiles) && (!Number.isSafeInteger(count) || count <= 0 || !changes))
+      throw incompleteChanges();
+    const verified = checkEarlierChanges(ticket, candidate, changes);
+    if (changes && !changes.names) {
+      if (!verified || verified.names.size !== count || !isDeepStrictEqual(changes.all, verified.all) ||
+          (changes.unverified ? !isDeepStrictEqual(changes.unverified, verified) : !verified.renames.size))
+        throw incompleteChanges();
+    }
+    if (!live) continue;
+    const profile = candidate.projectProfile;
+    if (profile?.environment !== undefined && profile.environment !== 'production')
+      throw new Error('项目指定的环境与生产环境不符，请重新核对。');
+    for (const manifest of [candidate.assetManifest, profile?.assetSnapshots]) {
+      if (manifest === undefined) continue;
+      if (manifest?.build?.environment !== 'production' ||
+          manifest.deployed !== undefined && manifest.deployed?.environment !== 'production' ||
+          manifest.environment !== undefined && manifest.environment !== 'production')
+        throw new Error('静态文件清单与生产环境不符，请重新核对。');
+    }
+  }
+}
+
+// Older successful recoveries recorded the provider ID only in the result.
+// A later acceptance check must bind to that same deployment, even if the
+// provider has since deployed the same commit again.
+export function deploymentIdForReview(expectedAfter, result) {
+  const ids = [expectedAfter?.deploymentId, result?.deploymentId, result?.observedDeploymentId,
+    result?.snapshot?.deploymentId, result?.evidence?.deploymentId];
+  if (!deploymentIdsAgree(...ids)) throw new Error('无法核对这次上线的记录，请重新验证。');
+  return ids.find(id => id != null);
+}
+
+// Development reports and earlier reviews can attest only to build outputs.
+// A deployment observation must be read again for this exact operation.
+export function candidateAssets(development, saved, live, expected) {
+  const invalid = () => new Error('构建或上线后的静态文件清单不一致，请重新核对。');
+  const build = development?.build ?? saved?.build;
+  if (development?.build && saved?.build && !isDeepStrictEqual(development.build, saved.build)) throw invalid();
+  if (!expected) {
+    if (live !== undefined) throw invalid();
+    return build ? { build } : undefined;
+  }
+  const snapshot = verifyLiveProductionObservation(live, expected);
+  if (snapshot.assetManifest !== undefined && live.assetManifest !== undefined &&
+      !isDeepStrictEqual(snapshot.assetManifest, live.assetManifest)) throw invalid();
+  const manifest = snapshot.assetManifest ?? live.assetManifest;
+  if (manifest === undefined) return build ? { build } : undefined;
+  const deployed = manifest?.files ? manifest : manifest?.deployed;
+  if (!build || !deployed || !Array.isArray(deployed.files) || deployed.environment !== 'production' ||
+      deployed.repository !== undefined && deployed.repository !== expected.repository ||
+      deployed.repoId !== expected.repoId || deployed.headSha !== expected.headSha ||
+      deployed.baseSha !== expected.baseSha || deployed.projectId !== build.projectId ||
+      deployed.commitSha !== undefined && deployed.commitSha !== expected.revision ||
+      deployed.operationId !== undefined && deployed.operationId !== expected.operationId) throw invalid();
+  return { build, deployed };
+}
+
+// Rounds are owner assignment indexes along an authenticated delegation
+// lineage. Arrival order, file timestamps and worker-supplied dates are not
+// evidence of which round superseded another.
+function compareRound(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return a.length - b.length;
+}
+export function currentStageRecord(rows, instanceId, kind, target, candidate) {
+  const matches = rows.filter(row => row.binding.instanceId === instanceId && row[kind] &&
+    (!target || row[kind].prNumber === target.prNumber && row[kind].binding?.repoId === target.repoId &&
+      isDeepStrictEqual(row[kind].binding, candidateBinding(candidate))));
+  if (matches.length > 1) throw new Error('同一项验证有多份记录，请核实对应的版本。');
+  return matches[0];
+}
+
+// The child replies only after its report transaction and TaskFiles index
+// commit. Tickets without a repository never call the publication adapter.
+class ReportingNativeHost extends NativeHost {
+  constructor(ctx, config, peer, { reportCommitted, ...options }) {
+    super(ctx, config, peer, options);
+    this.reportCommitted = reportCommitted;
+  }
+  async owner(method, input, signal) {
+    if (!this.reportCommitted || method !== 'tool' || input.name !== 'orchestrator_report' ||
+        input.args?.state !== 'ready' || !input.args.artifacts?.length) return super.owner(method, input, signal);
+    const binding = this.bindings.get(input.sessionId);
+    const ticketId = binding?.policy.ticketId, assignmentId = binding?.assignmentId;
+    if (!ticketId || !assignmentId || binding.role !== 'worker' || binding.parent || input.assignmentId !== assignmentId)
+      throw new Error('工单或负责人已变化，请重新确认后再提交。');
+    const result = await super.owner(method, input, signal);
+    if (result?.reported === true && !result.department_wait)
+      await this.reportCommitted({ ticketId, assignmentId });
+    return result;
+  }
+}
+
+// Older runtime bundles do not export the parent-help reader. In that case
+// read all four records from one owner snapshot and reject ambiguous bindings.
+function pendingSupplyAttempt(db, action) {
+  const { ticketId, assignmentId, decisionId, delegationId, childInstanceId, childAssignmentId,
+    requestId, revision, attempt, operation, repoId, headSha, path } = action;
+  const card = key('parent-help', delegationId, requestId, String(revision), childAssignmentId);
+  const name = 'process-delegation:supply-action:' + key(ticketId, decisionId, delegationId, operation, repoId, headSha, path);
+  if (action.id !== key('supply-action', card, name, String(attempt))) return;
+  const rows = db.prepare(`SELECT t.value ticket, a.value attempts, h.value help, b.value branch
+    FROM ticket t JOIN kv a ON a.key=? JOIN kv h ON h.key=? JOIN kv b
+      ON b.key GLOB 'process-delegation:out:*' AND json_extract(b.value,'$.request.delegationId')=?
+    WHERE t.id=? LIMIT 2`).all(name, 'process-delegation:help:' + card, delegationId, ticketId);
+  if (rows.length !== 1) return;
+  const row = rows[0], ticket = JSON.parse(row.ticket), attempts = JSON.parse(row.attempts);
+  const assignment = latestAssignment(ticket), help = JSON.parse(row.help), branch = JSON.parse(row.branch);
+  const { request, snapshot } = branch, pending = attempts.at(-1);
+  if (attempts.length !== attempt || pending?.status !== 'pending' || !isDeepStrictEqual(pending.action, action) ||
+      !liveTicket(ticket) || ticket.id !== ticketId || ticket.decisionId !== decisionId ||
+      assignment?.id !== assignmentId || assignment.state === 'ended' || !branch.submitAttempted ||
+      branch.finished || branch.stopped || branch.replacement || branch.handoff ||
+      request.path.at(-1) !== action.instanceId || request.parentTicketId !== ticketId ||
+      request.parentAssignmentId !== assignmentId || request.parentDecisionId !== decisionId ||
+      request.targetInstanceId !== childInstanceId || request.taskContext?.materialMode !== 'pull' ||
+      request.taskContext.researchSource || !request.tools.includes('read') ||
+      help.id !== card || help.superseded || help.decision || help.ticketId !== ticketId || help.assignmentId !== assignmentId ||
+      help.delegationId !== delegationId || help.request.id !== requestId || help.request.revision !== revision ||
+      help.request.assignmentId !== childAssignmentId || help.request.status !== 'open' ||
+      !isDeepStrictEqual(help.request.supply, { operation, repoId, headSha, path }) ||
+      snapshot?.status === 'stopped' || snapshot?.assignmentId !== childAssignmentId ||
+      snapshot.childInstanceId !== childInstanceId || snapshot.delegationId !== delegationId ||
+      snapshot.parentTicketId !== ticketId || snapshot.parentAssignmentId !== assignmentId ||
+      !snapshot.help?.requests.some(entry => isDeepStrictEqual(entry, help.request))) return;
+  return pending.action;
+}
+
 function managementReady(owner) {
   return owner?.phase === 'ready' && owner.active && !owner.closing && !owner.ended && !owner.peer.closed && owner.child.connected;
 }
@@ -440,7 +864,7 @@ function stoppedResults(store, ticket, assignment, instanceId) {
       }
       const tools = reviewGrantSet(ceiling.filter(name => config.workerTools.includes(name) &&
         (!saved || saved.tools.includes(name))), saved?.tools);
-      const skills = (config.workerSkills ?? []).filter(name => !saved || saved.skills.includes(name));
+      const skills = canonicalSkills(config.workerSkills).filter(name => !saved || canonicalSkills(saved.skills).includes(name));
       const evidence = child => child && fingerprint([child.delegationId, child.childInstanceId, child.ticketId, child.assignmentId,
         child.status, child.summary, verifiedDelegationArtifacts(child), ...[child.githubDraftReceipt, child.githubDraftFileVerification,
           child.admissionFence, child.launchFailure, child.researchVerification, child.help].filter(Boolean)]);
@@ -600,6 +1024,8 @@ function normalized(config, rootDir) {
     if (config[relation] !== undefined && (!Array.isArray(config[relation]) || config[relation].some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(id)))) throw new Error(`Invalid instance ${relation}`);
   }
   return { instanceId: config.instanceId, organizationName, description,
+    ...(typeof config.roleSkill === 'string' && { roleSkill: config.roleSkill }),
+    ...(typeof config.role === 'string' && { role: config.role }),
     brainName: String(config.brainName || '贾维斯'), stateDir, workspace, engine: normalizeEngineConfig(config.engine), model: { ...model }, roleModels: structuredClone(roleModels), workerSkills: [...new Set(workerSkills)], workerTools: [...new Set(workerTools)], maxWorkers };
 }
 
@@ -625,7 +1051,12 @@ function delegationGraph(instances, rawInstances) {
     item.config.allowedParents = relations.get(id).parents.filter(parent => relations.get(parent).children.includes(id));
     item.config.delegationTargets = relations.get(id).children.filter(child => relations.get(child).parents.includes(id)).map(child => {
       const target = instances.get(child).config;
+      // These host-owned hints trigger preflight even for opaque department IDs.
+      // They do not add skills to the child's own execution permissions.
+      const roleSkills = WorkerSkillsSchema.parse(roleSet(target));
+      const workerSkills = canonicalSkills(target.workerSkills);
       return { instanceId: child, organizationName: target.organizationName, description: target.description,
+        roleSkills, workerSkills,
         tools: item.config.workerTools.filter(tool => target.workerTools.includes(tool)) };
     });
   }
@@ -781,12 +1212,40 @@ export class ProcessManager {
   #delegationObservers = new Set();
   #delegationProgress = new Map();
   #stoppedQueries = new WeakMap();
+  #constraintVerifier;
+  #supplyAuthorizer;
+  #readSupplyAttempt;
+  #supplyReceipts = new WeakMap();
+  #management;
+  #customOwner;
+  #defaultHealth;
   constructor(ctx, config, { conversationModel, modelCatalog, preset, credentials, getCredentials = () => credentials, executionHeld = false,
     bridgeFactory = (instance, tool) => new DshBridge(ctx, instance, tool,
       { preset, credentials: getCredentials(), ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
-    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog, credentials: getCredentials() }), taskMaterials, businessEvidence, modelVerification,
+    nativeFactory, workspaceAllocator, taskMaterials, businessEvidence, modelVerification, policyProtocol,
+    healthInspector, probeModel, verifyHostAttestedConstraints, authorizeSupplyAction, readPendingSupplyAction,
     entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {}, managementIdleMs = 15000, autoWakeChildren = false, canAutoWakeTarget = () => true, wakeTarget = null, businessIdleMs = 15 * 60000 } = {}) {
-    this.ctx = ctx; this.rootDir = directory(config.rootDir); this.bridgeFactory = bridgeFactory; this.nativeFactory = nativeFactory; this.entry = entry;
+    this.ctx = ctx; this.rootDir = directory(config.rootDir); this.bridgeFactory = bridgeFactory; this.entry = entry;
+    this.#customOwner = !!nativeFactory || entry !== childEntry;
+    this.childPolicy = entry === childEntry || policyProtocol === 1;
+    this.nativeFactory = nativeFactory ?? ((instance, peer, options) =>
+      new ReportingNativeHost(ctx, instance, peer, { ...options, modelCatalog, credentials: getCredentials() }));
+    this.workspaceRuntime = lifecycleParticipants.root;
+    this.#management = config.systemManagement ?? this.workspaceRuntime?.config?.systemManagement;
+    this.workspaceAllocator = workspaceAllocator;
+    this.#defaultHealth = new HealthInspector({
+      modelCatalog: modelCatalog ?? ctx.sessionController?.modelCatalog?.bind(ctx.sessionController),
+      probeModel: probeModel ?? ctx.llm?.probeModel?.bind(ctx.llm)
+        ?? (ctx.llm?.resolveModelInfo && (async ({ provider, model }, { signal }) => {
+          const info = await ctx.llm.resolveModelInfo(provider, model, signal);
+          return info?.provider === provider && info.id === model && info.available !== false && info.disabled !== true;
+        })),
+    });
+    this.healthInspector = healthInspector ?? this.#defaultHealth;
+    this.#constraintVerifier = verifyHostAttestedConstraints;
+    this.#supplyAuthorizer = authorizeSupplyAction;
+    this.#readSupplyAttempt = readPendingSupplyAction ?? runtimeApi.readPendingSupplyAction ?? pendingSupplyAttempt;
+    this.workspaceProtocol = !!workspaceAllocator || (!nativeFactory && this.childPolicy && !!this.workspaceRuntime?.openWorkspaceHub);
     this.executionHeld = executionHeld;
     this.pullProtocol = 1; // Negotiated on each new owner, never inferred for restored tasks.
     this.modelVerification = typeof modelVerification === 'function' ? modelVerification : undefined;
@@ -845,7 +1304,19 @@ export class ProcessManager {
     this.launchLock = new LaunchLock(this.rootDir);
   }
   #recoverOperations() {
-    return Promise.resolve().then(async () => { await this.recoverCleanup(); await this.recoverRestarts(); });
+    return Promise.resolve().then(async () => {
+      await this.recoverCleanup();
+      if (this.closing) return;
+      await this.syncRepoRegistry();
+      const management = this.workspaceRuntime?.config?.systemManagement;
+      if (management?.inspectDeployedRelease && !management.externalObservers?.inspectProductionDeployment) {
+        const { productionDeploymentObserver } = await import('./host-repo-broker.mjs');
+        management.externalObservers = { ...management.externalObservers,
+          inspectProductionDeployment: productionDeploymentObserver(management.inspectDeployedRelease.bind(management)) };
+      }
+      await this.workspaceRuntime?.reconcilePendingOperations?.(orgId => this.#openRepoService(orgId));
+      if (!this.closing) await this.recoverRestarts();
+    });
   }
   /** Observe native child creation before initialization can discard an owner handle. */
   observeProcesses(observer) {
@@ -1047,6 +1518,15 @@ export class ProcessManager {
       installNativeLifecycleGuard(this.ctx, [...next.values()].map(item => item.config));
       installBridgeLifecycleGuard(this.ctx, [...next.values()].map(item => item.config));
       this.record();
+      if (this.launchLock && (catalogUpdates.length || previous.size !== next.size ||
+          [...next].some(([id, row]) => !isDeepStrictEqual(row.config.allowedParents, previous.get(id)?.config.allowedParents))))
+        this.bumpRevision('topologyRevision');
+      if (this.launchLock && [...next].some(([id, row]) => {
+        const prior = previous.get(id)?.config;
+        return prior && (row.config.roleSkill !== prior.roleSkill || row.config.role !== prior.role ||
+          !isDeepStrictEqual(row.config.workerTools, prior.workerTools) ||
+          !isDeepStrictEqual(row.config.workerSkills, prior.workerSkills));
+      })) this.bumpRevision('capabilityRevision');
       // The caller atomically commits its durable configuration in this same synchronous turn.
       persist();
       this.stoppedSettingsCache.clear();
@@ -1189,6 +1669,7 @@ export class ProcessManager {
         signal?.throwIfAborted();
       }
       // Every affected original owner is still frozen; commit and manager policy change share one turn.
+      if (this.launchLock) this.bumpRevision('topologyRevision');
       for (const item of items) item.config = next.get(item.config.instanceId).config;
       try { this.record(); persist(); committed = true; this.stoppedSettingsCache.clear(); this.configurationRevision++; }
       catch (error) { for (const [item, config] of originals) item.config = config; this.record(); throw error; }
@@ -1251,7 +1732,10 @@ export class ProcessManager {
       const config = next.get(id)?.config;
       if (!config) throw new Error('Missing organization during Worker configuration');
       const expected = ids.includes(id) ? { ...item.config, workerTools: config.workerTools, workerSkills: config.workerSkills,
-        delegationTargets: item.config.delegationTargets.map(target => ({ ...target, tools: config.delegationTargets.find(t => t.instanceId === target.instanceId)?.tools })) }
+        delegationTargets: item.config.delegationTargets.map(target => {
+          const current = config.delegationTargets.find(t => t.instanceId === target.instanceId);
+          return { ...target, tools: current?.tools, roleSkills: current?.roleSkills, workerSkills: current?.workerSkills };
+        }) }
         : initialChildCatalogChange(this.instances, next, id, ids) ? { ...item.config, delegationTargets: config.delegationTargets } : item.config;
       if (!sameConfiguration(expected, config) || !ids.includes(id) && !sameConfiguration(delegationLimits(this.instances, item.config), delegationLimits(next, config))) {
         throw new Error('Worker settings cannot change an unfrozen organization or its delegation grant');
@@ -1260,7 +1744,7 @@ export class ProcessManager {
     for (const item of items) {
       const id = item.config.instanceId, config = next.get(id).config;
       if (!this.capabilityHolds.get(id)?.frozen) throw new Error('Worker capability configuration requires a frozen owner');
-      const input = { operationId, workerTools: config.workerTools, workerSkills: config.workerSkills,
+      const input = { operationId, workerTools: config.workerTools, workerSkills: canonicalSkills(config.workerSkills),
         delegationTargets: config.delegationTargets, delegationLimits: delegationLimits(next, config) };
       const configure = async (peer, ownerMetadata) => {
         const result = await peer.call('capabilities.configure', { ...input, delegationTargets: ownerTargets(config, ownerMetadata) });
@@ -1285,8 +1769,10 @@ export class ProcessManager {
       }, { kind: 'management', queue: true });
     }
     // All participating owners are frozen. A failed durable commit leaves them fenced for idempotent retry.
+    if (this.launchLock) for (const instanceId of ids) this.bumpRevision('capabilityRevision', { instanceId });
     persist();
     for (const [id, item] of this.instances) if (ids.includes(id) || initialChildCatalogChange(this.instances, next, id, ids)) item.config = next.get(id).config;
+    await this.syncRepoRegistry();
   }
   validateCapabilityOperation(operationId) {
     if (typeof operationId !== 'string' || !operationId.trim() || operationId.length > 200) throw new Error('Invalid capability operation identity');
@@ -1540,16 +2026,1366 @@ export class ProcessManager {
     item.operation = operation; item.operationKind = kind;
     try { return await operation; } finally { if (item.operation === operation) item.operation = null; }
   }
+  #workspaceEnvironment(item) {
+    const dataRoot = this.workspaceRuntime?.workspaceHub?.dataRoot ?? this.workspaceAllocator?.store?.dataRoot;
+    const workspacesRoot = join(this.rootDir, 'workspaces');
+    return workspaceGitEnvironment({ ...item.config, dataRoot,
+      ...(existsSync(workspacesRoot) && { workspacesRoot }) }, childEnvironment());
+  }
+
+  #repoServices = new Map();
+  #materialOwner;
+
+  get materialGrants() {
+    return this.#management?.materialGrants ?? this.#materials()?.materialGrants;
+  }
+
+  #materials() {
+    const hub = this.workspaceRuntime?.workspaceHub ?? this.workspaceAllocator?.store;
+    if (hub?.bindMaterialConsumer && hub !== this.#materialOwner) {
+      this.#materialOwner = hub;
+      hub.bindMaterialConsumer(binding => this.#consumerAuthority(hub, binding));
+    }
+    if (this.workspaceRuntime?.store) hub?.bindMaterialBrowser?.(this.workspaceRuntime.store);
+    return hub;
+  }
+
+  #consumerAuthority(hub, { receiver: instanceId, ticketId, assignmentId, evidenceOnly = false }) {
+    const item = this.instances.get(instanceId);
+    if (this.closing || this.executionHeld || this.reconfiguring || !item || item.cleanupPending ||
+        !['starting', 'running'].includes(item.phase) && !(evidenceOnly && item.phase === 'stopped') ||
+        item.explicitlyStopped && !evidenceOnly || !item.config.workerTools.includes('read') ||
+        this.topologyTransitions.has(instanceId) || this.capabilityTransitions.has(instanceId) ||
+        this.capabilityHolds.get(instanceId)?.frozen) return;
+    const binding = { instanceId, ticketId };
+    this.operationStops.check(instanceId, ticketId);
+    const revisions = this.launchLock.revisions(binding);
+    if (!revisions.notPausedOrStopped) return;
+    const workRef = hub.materialWorkRef({ ...binding, assignmentId });
+    if (!workRef) return;
+    const db = new DatabaseSync(join(item.config.stateDir, 'orchestrator.sqlite'), { readOnly: true });
+    try {
+      db.exec('BEGIN');
+      const row = db.prepare('SELECT value FROM ticket WHERE id=?').get(ticketId);
+      const ticket = row && JSON.parse(row.value);
+      const assignment = ticket && (evidenceOnly ? ticket.assignments.find(a => a.id === assignmentId) : latestAssignment(ticket));
+      if (ticket?.id !== ticketId || assignment?.id !== assignmentId ||
+          !evidenceOnly && (!liveTicket(ticket) || assignment.state === 'ended')) return;
+      const store = Object.create(Store.prototype, { db: { value: db } });
+      const permissions = store.get('process-runtime:worker-capabilities:' + ticketId);
+      if (permissions && !permissions.tools?.includes('read')) return;
+      const link = ticket.mandate?.basis?.delegation;
+      if (ticket.mandate?.basis?.via === 'delegation' && !link) return;
+      if (link) {
+        const parent = this.instances.get(link.parentInstanceId);
+        const edge = parent?.config.delegationTargets.find(target => target.instanceId === instanceId);
+        const granted = store.get('process-delegation:granted-tools:' + link.delegationId);
+        if (!edge?.tools.includes('read') || !link.tools?.includes('read') ||
+            !item.config.allowedParents.includes(link.parentInstanceId) || granted && !granted.includes('read')) return;
+      }
+      const authorityRevision = revisions.executionEpoch + revisions.topologyRevision +
+        revisions.capabilityRevision + revisions.repoGrantRevision;
+      const workspace = ticket.execution?.directory;
+      // The ticket can be bound while its workspace is still waiting for a slot.
+      // Direct reads need no destination. Only grant a copy into a live, canonical directory.
+      const canCopy = !evidenceOnly && !!workspace && isAbsolute(workspace)
+        && lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory() === true
+        && !relative(workspace, realpathSync.native(workspace))
+        && !store.get('process-delegation:pull-v1:' + ticketId)
+        && ['write', 'edit'].some(tool => item.config.workerTools.includes(tool) && (!permissions || permissions.tools.includes(tool))
+          && (!link || link.tools.includes(tool)));
+      const extra = this.#management?.materialAuthority?.({ instanceId, ticketId, assignmentId, workRef });
+      if (extra?.then) throw new Error('暂时无法核实资料权限。');
+      const ops = canonicalSkills(item.config.workerSkills).includes('sj-release-ops') &&
+        (!permissions || canonicalSkills(permissions.skills).includes('sj-release-ops')) && extra?.restrictedOps !== false;
+      const operationId = ops && (extra?.operationId ?? fingerprint(['restricted_ops', instanceId, ticketId, assignmentId, workRef]));
+      const lineage = this.#materialLineage(item, ticket, workRef);
+      return { ...hub.materialScope(workRef), canRead: true, authorityRevision, lineage, canCopy,
+        ...(canCopy && { workspace }),
+        ...(operationId && { restrictedOps: true, operationId }) };
+    } finally { db.close(); }
+  }
+
+  #materialLineage(item, ticket, workRef, visited = new Set()) {
+    const { instanceId } = item.config;
+    if (visited.has(instanceId)) return [];
+    visited.add(instanceId);
+    if (ticket.mandate?.basis?.via === 'delegation') {
+      const edge = ticket.mandate.basis.delegation;
+      if (!edge || !item.config.allowedParents.includes(edge.parentInstanceId) || !edge.tools?.includes('read')) return [];
+      const parent = this.instances.get(edge.parentInstanceId);
+      if (!parent?.config.delegationTargets.some(target => target.instanceId === instanceId && target.tools.includes('read')))
+        return [];
+      const source = this.#ownerTicket(edge.parentInstanceId, edge.parentTicketId);
+      if (source.decisionId !== edge.parentDecisionId || !source.assignments.some(a => a.id === edge.parentAssignmentId) ||
+          this.#materials()?.materialWorkRef({ instanceId: edge.parentInstanceId,
+            ticketId: edge.parentTicketId, assignmentId: edge.parentAssignmentId }) !== workRef) return [];
+      return this.#materialLineage(parent, source, workRef, visited);
+    }
+    const ledger = join(item.config.stateDir, 'jarvis-gateway.sqlite');
+    if (!existsSync(ledger)) return [];
+    const db = new DatabaseSync(ledger, { readOnly: true });
+    try {
+      const read = db.prepare(`SELECT c.value FROM work_links w JOIN commands c ON c.id=w.command_id
+        WHERE w.work_ref=? AND c.transport!='rejected'`);
+      const lineage = [], current = JSON.parse(read.get(workRef)?.value ?? 'null');
+      if (!current?.origin?.conversationId || current.triggerId !== ticket.origin.triggerId) return [];
+      let ref = current.predecessorWorkRef;
+      while (ref && lineage.length < 8 && !lineage.includes(ref)) {
+        const previous = JSON.parse(read.get(ref)?.value ?? 'null');
+        if (previous?.workRef !== ref || previous.operation !== 'new' ||
+            !isDeepStrictEqual(previous.identity, current.identity) ||
+            previous.origin?.conversationId !== current.origin.conversationId) break;
+        lineage.push(ref);
+        ref = previous.predecessorWorkRef;
+      }
+      return lineage;
+    } finally { db.close(); }
+  }
+
+  #checkOwner(item, child, generation) {
+    const id = item.config.instanceId;
+    if (this.closing || this.executionHeld || this.instances.get(id) !== item || item.generation !== generation ||
+        item.child !== child || !child.connected || item.cleanupPending || item.explicitlyStopped ||
+        !['starting', 'running'].includes(item.phase) || this.topologyTransitions.has(id) ||
+        this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen)
+      throw new Error('工作已停止或权限已变化，请重新核对。');
+  }
+
+  #ownerTicket(instanceId, ticketId) {
+    const { stateDir } = this.instance(instanceId).config;
+    const db = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT value FROM ticket WHERE id=?').get(ticketId);
+      const ticket = row && JSON.parse(row.value);
+      if (ticket?.id !== ticketId || !ticket) throw new Error('找不到本次工单。');
+      return ticket;
+    } finally { db.close(); }
+  }
+
+  #grantReceiver(hub, binding, writable = false) {
+    if (!hub?.issueBoundMaterialGrants || !hub.materialWorkRef(binding)) return;
+    const authority = this.#consumerAuthority(hub, { ...binding, receiver: binding.instanceId });
+    if (authority) hub.issueBoundMaterialGrants(binding, { writable: writable && authority.canCopy });
+  }
+
+  // A single private pipe per generation. Never dispatch a method name on an arbitrary object.
+  #policyPipe(item, child, generation, socket) {
+    let pending = '', seq = 0, busy = false;
+    socket.setEncoding('utf8');
+    socket.on('error', () => socket.destroy());
+    socket.on('data', async part => {
+      pending += part;
+      if (busy || pending.length > 8 * 1024 * 1024) return socket.destroy();
+      if (!pending.endsWith('\n')) return;
+      busy = true;
+      let response;
+      try {
+        const frame = JSON.parse(pending);
+        pending = '';
+        if (frame.seq !== ++seq) return socket.destroy();
+        const check = () => this.#checkOwner(item, child, generation);
+        check();
+        const value = await this.#policyRequest(item, child, frame.method, frame.input, check);
+        check();
+        response = JSON.stringify({ seq, value: value ?? null });
+        if (response.length > 8 * 1024 * 1024) throw new Error('资料清单过大，请分批核对。');
+      } catch (error) {
+        response = JSON.stringify({ seq, error: String(error.message ?? '未能核实权限。').slice(0, 500) });
+      } finally { busy = false; }
+      if (!socket.destroyed) socket.write(response + '\n');
+    });
+  }
+
+  async #policyRequest(item, child, method, input, check) {
+    const { instanceId } = item.config;
+    if (!this.#materials() && this.workspaceProtocol) this.workspaceRuntime?.openWorkspaceHub?.();
+    const hub = this.#materials(), access = this.materialGrants;
+    const denied = () => new Error('无法确认这份资料与本次工作的关系。');
+    if (method === 'inspectSupply') {
+      const receipts = this.#supplyReceipts.get(child), proof = receipts?.get(input.action?.id);
+      if (!proof || !isDeepStrictEqual(proof, input)) throw denied();
+      receipts.delete(input.action.id);
+      return true;
+    }
+    // Initial dispatch can precede the ticket and its workspace. The pipe
+    // checks the live owner on both sides of the lookup. Expose only IDs.
+    if (method === 'resolveMatterProject') {
+      const matterId = input?.matterId;
+      if (typeof matterId !== 'string' || !matterId.trim()) return null;
+      const matters = this.workspaceRuntime?.store?.setting?.('projects-matters')?.value?.matters;
+      const matter = matters?.find(row => row.id === matterId) ?? await this.#management?.resolveMatterProject?.(matterId);
+      const projectId = typeof matter === 'string' ? matter : matter?.projectId;
+      return typeof projectId === 'string' && projectId && !projectId.startsWith('work:') ? { projectId } : null;
+    }
+    if (method === 'materialScope') {
+      const workRef = input?.workRef;
+      if (typeof workRef !== 'string' || !workRef.trim()) return null;
+      const scope = hub?.materialScope?.(workRef) ?? access?.materialScope?.(workRef);
+      return scope?.workRef === workRef ? { workRef, matterId: scope.matterId, projectKey: scope.projectKey } : null;
+    }
+    const { ticketId, assignmentId } = input;
+    if (![ticketId, assignmentId].every(id => typeof id === 'string' && id)) throw denied();
+    const binding = { instanceId: input.instanceId ?? input.receiver, ticketId, assignmentId };
+    if (binding.instanceId !== instanceId && !['materialPolicy', 'verificationOutputs', 'verifyHostAttestedConstraints'].includes(method))
+      throw denied();
+    if (method === 'ticketPolicy') {
+      if (!hub && !this.#management?.resolveTicketPolicy && !this.workspaceRuntime?.store) return;
+      const { originalOrder } = await import('./slot-workspace-mount.mjs');
+      check();
+      const owner = this.instance(input.originInstanceId).config;
+      const order = originalOrder(owner, input.originTriggerId);
+      if (!order || input.workRef && input.workRef !== order.workRef) throw denied();
+      const workRef = order.workRef;
+      // No consumer authorization is possible before the child commits its ticket.
+      hub?.bindMaterialWork?.({ ...binding, workRef });
+      const projectId = this.#orderProject(hub, order, instanceId);
+      const scope = { ...binding, workRef, decisionId: input.decisionId, acceptanceSpecDigest: input.acceptanceSpecDigest,
+        ...(projectId && { projectId }) };
+      const policy = this.workspaceRuntime?.store?.resolveTicketPolicy?.(scope) ?? this.#management?.resolveTicketPolicy?.(scope);
+      if (policy?.then || projectId && policy?.projectProfile && policy.projectProfile.projectId !== projectId) throw denied();
+      const fixed = policy ?? this.#ticketPolicy(hub, scope);
+      return projectId && !fixed?.projectProfile ? { ...fixed, projectProfile: { projectId } } : fixed;
+    }
+    if (method === 'supplyScope') {
+      const { supply } = input;
+      const scope = this.#management?.supplyScope?.(binding, supply);
+      if (scope) return scope;
+      const checkout = supply && this.workspaceAllocator?.supplyCheckout?.({ ...binding, repoId: supply.repoId, headSha: supply.headSha });
+      if (!checkout || checkout.workRef !== hub.materialWorkRef(binding)) throw denied();
+      return supply;
+    }
+    if (!access && method !== 'discardReuseProof') throw denied();
+    let workRef = hub?.materialWorkRef?.(binding);
+    if (binding.instanceId !== instanceId) {
+      if (!workRef || method === 'verifyHostAttestedConstraints' && input.stage !== 'verification' ||
+          !this.#producerOf(instanceId, binding, workRef)) throw denied();
+    } else if (hub?.bindMaterialWork && !workRef) {
+      const { reportedWorkRef } = await import('./slot-workspace-mount.mjs');
+      check();
+      workRef = reportedWorkRef(item.config, this.instances, ticketId, assignmentId, { active: true });
+      if (workRef) hub.bindMaterialWork({ ...binding, workRef });
+    }
+    switch (method) {
+      case 'materialPolicy':
+      case 'missingMaterial': {
+        const policy = hub?.materialPolicy?.(binding) ?? access.materialPolicy?.(binding);
+        if (policy?.then || !policy && hub) throw denied();
+        if (method === 'missingMaterial') return policy?.missingMaterial ?? null;
+        return { constraintsRequired: policy?.constraintsRequired ?? false, mustNotTouch: policy?.mustNotTouch ?? [] };
+      }
+      case 'verifyHostAttestedConstraints':
+        if (!['dispatch','registration','verification'].includes(input.stage)) throw denied();
+        if (input.stage === 'dispatch') this.#grantReceiver(hub, binding);
+        return this.verifyHostAttestedConstraints(input);
+      case 'discardReuseProof':
+        if (typeof input.bundle !== 'string' || !/^[a-f0-9]{64}$/.test(input.bundle)) throw denied();
+        return this.discardReuseProof({ ...binding, bundle: input.bundle });
+      case 'verificationOutputs':
+        return hub?.verificationOutputs?.(binding) ?? access.verificationOutputs?.(binding) ?? [];
+      case 'listFinalizedArtifacts': {
+        if (hub && !workRef) return [];
+        this.#grantReceiver(hub, binding, true);
+        return access.listFinalizedArtifacts({ receiver: instanceId, ticketId, assignmentId }).map(artifact => {
+          const { instanceId, ticketId, assignmentId, version: { bundle, path } } = artifact;
+          return hub?.resolveFinalizedArtifact?.({ instanceId, ticketId, assignmentId, bundle, path }) ?? artifact;
+        });
+      }
+      case 'authorizeMaterialGrant': {
+        const { artifact, grantId, writable } = input;
+        const consumer = { receiver: instanceId, ticketId, assignmentId };
+        let budgetExceeded = false, grant;
+        const bytes = input.budget?.bytes;
+        if (input.budget !== undefined && (!Number.isSafeInteger(bytes) || bytes < 0)) throw denied();
+        const budget = bytes === undefined ? undefined : { bytes, check, onLimit() { budgetExceeded = true; } };
+        try {
+          grant = access.authorizeMaterialGrant({ ...consumer, artifact, grantId, writable, ...(budget && { budget }) });
+        } catch (error) {
+          if (budgetExceeded) return { budgetExceeded: true };
+          throw error;
+        }
+        if (budgetExceeded) return { budgetExceeded: true };
+        if (!grant?.grantId) throw denied();
+        const version = { instanceId: artifact.instanceId, ticketId: artifact.ticketId, assignmentId: artifact.assignmentId,
+          bundle: artifact.version.bundle, path: artifact.version.path };
+        const finalized = hub?.resolveFinalizedArtifact?.(version) ?? access.resolveFinalizedArtifact?.(version) ??
+          access.listFinalizedArtifacts(consumer).find(row => row.instanceId === artifact.instanceId &&
+            row.ticketId === artifact.ticketId && row.assignmentId === artifact.assignmentId &&
+            isDeepStrictEqual(row.version, artifact.version));
+        return { ...grant, finalized, ...(budget && { remainingBytes: budget.bytes }) };
+      }
+      default: throw denied();
+    }
+  }
+
+  // Resolve targets from host-owned publications. A coordinate in a query
+  // can narrow a published handoff but cannot grant access to a new repo.
+  #publishedPulls(hub, { workRef, instanceId, ticket, codeCoordinates = [] }) {
+    const db = hub?.db, registry = hub?.repositories?.registryFor(instanceId) ?? hub?.repoRegistry;
+    if (!workRef || !db || !registry) return [];
+    const invalid = () => new Error('无法核对这次工作的仓库和合并请求。');
+    const published = new Map();
+    const add = (producer, repoId, prNumber, slug, base) => {
+      const repo = registry.getProjectRepository(repoId);
+      const baseRef = base ?? repo?.defaultBranch;
+      if (!repo || !Number.isSafeInteger(prNumber) || prNumber < 1 || !baseRef ||
+          slug?.toLowerCase() !== repo.slug.toLowerCase() || !producer.instanceId) throw invalid();
+      const target = { repoId, prNumber, baseRef, authorInstanceId: producer.instanceId, isSelfRepo: repo.isSelfRepo !== false };
+      const id = pullKey(target), prior = published.get(id);
+      if (prior && !isDeepStrictEqual(prior.target, target)) throw invalid();
+      if (!prior) published.set(id, { target, repo, producers: [] });
+      published.get(id).producers.push(producer);
+    };
+    const has = name => db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(name);
+    if (has('external_operations')) {
+      const rows = db.prepare(`SELECT o.repoId,o.orgId AS instanceId,o.assignmentId,o.resultJson,o.expectedAfterJson,
+          b.ticketId FROM external_operations o LEFT JOIN material_work_bindings b ON b.instanceId=o.orgId
+          AND b.assignmentId=o.assignmentId AND b.workRef=o.workRef
+        WHERE o.workRef=? AND o.kind='gh_pr_create' AND o.state='observed' ORDER BY o.rowid`).all(workRef);
+      for (const row of rows) {
+        const result = JSON.parse(row.resultJson), facts = JSON.parse(row.expectedAfterJson);
+        const prNumber = result?.number ?? result?.evidence?.number ?? result?.prNumber ?? result?.evidence?.prNumber ?? facts.number;
+        if (!facts.base) throw invalid();
+        add(row, row.repoId, prNumber, facts.slug, facts.base);
+      }
+    }
+    // PullRegistry and the workspace publisher can also learn a PR opened
+    // elsewhere. Require the original repository grant and exact work binding.
+    const handoff = has('workspace_code_handoffs') && db.prepare(`SELECT coordinates FROM workspace_code_handoffs
+      WHERE workRef=? AND instanceId=? AND ticketId=? AND assignmentId=?`);
+    const owners = db.prepare(`SELECT b.instanceId,b.ticketId,b.assignmentId,g.repoId,g.remoteGrant
+      FROM material_work_bindings b JOIN ticket_birth_grants g USING(instanceId,ticketId,workRef)
+      WHERE b.workRef=? AND g.birthRepoGrant IN ('branch-write','release-merge')`).all(workRef);
+    for (const row of owners) {
+      const config = this.instances.get(row.instanceId)?.config;
+      if (!config || !existsSync(join(config.stateDir, 'orchestrator.sqlite'))) continue;
+      const author = this.#ownerTicket(row.instanceId, row.ticketId);
+      const assignment = author.assignments.find(a => a.id === row.assignmentId);
+      if (!assignment || author.cancellation) continue;
+      const repo = registry.getProjectRepository(row.repoId);
+      if (!repo) continue;
+      const base = JSON.parse(row.remoteGrant ?? 'null')?.baseBranch ?? author.projectProfile?.branch;
+      const register = (prNumber, slug, baseRef = base) => {
+        const prior = published.get(pullKey({ repoId: row.repoId, prNumber }));
+        add(row, row.repoId, prNumber, slug, baseRef ?? prior?.target.baseRef);
+      };
+      for (const grant of author.pullGrants ?? []) {
+        if (grant.repoId !== row.repoId || grant.role !== 'author' || grant.workRef !== workRef ||
+            grant.ticketId !== author.id || grant.decisionId !== author.decisionId) continue;
+        register(grant.prNumber, grant.repository);
+      }
+      for (const follow of author.follows ?? []) {
+        if (!follow.own || follow.role && follow.role !== 'author' || follow.workRef && follow.workRef !== workRef) continue;
+        const saved = author.pullRepositories?.[follow.thread];
+        if ((follow.repoId ?? saved?.repoId) !== row.repoId || !follow.verifiedAuthor && !saved?.verifiedAuthor) continue;
+        const number = /^(?:github:|github-pr:[^#]+#)([1-9]\d*)$/.exec(follow.thread)?.[1];
+        if (number) register(Number(number), follow.repository ?? saved?.repository);
+      }
+      const saved = handoff && handoff.get(workRef, row.instanceId, row.ticketId, row.assignmentId);
+      if (!saved || !hasRole(config, 'sj-developer')) continue;
+      for (const coordinate of JSON.parse(saved.coordinates).codeCoordinates) {
+        if (coordinate.repoId !== row.repoId || coordinate.headSha === coordinate.baseSha) continue;
+        const candidates = [...codeCoordinates, ...ticket?.assignments.at(-1)?.verificationCandidates ?? []];
+        const supplied = candidates.find(c => c.repoId === row.repoId && c.headSha === coordinate.headSha &&
+          c.baseSha === coordinate.baseSha && (!c.slug || c.slug === repo.slug));
+        const prNumber = coordinate.prNumber ?? supplied?.prNumber;
+        if (prNumber) register(prNumber, coordinate.slug ?? repo.slug);
+      }
+    }
+    // A coordinator sees only publications in its own branch of this work.
+    return [...published.values()].filter(({ target, producers }) => {
+      if (!ticket || target.authorInstanceId === instanceId) return true;
+      if (ticket.mandate?.basis?.via === 'delegation' && !this.instance(instanceId).config.delegationTargets.length)
+        return true; // the checked reviewer still needs a live grant for every read
+      return producers.some(p => p.ticketId && this.#producerOf(instanceId, p, workRef, ticket.id));
+    });
+  }
+
+  // The original Gateway command, never the child's proposed IDs, selects
+  // the project. A coordinator can need its profile before any PR or checkout.
+  #orderProject(hub, { id, workRef, origin }, instanceId) {
+    const context = origin.userContext;
+    const projects = new Set(), matterIds = new Set();
+    for (const tag of context?.tags ?? []) {
+      if (tag.kind === 'project' && tag.id?.startsWith('proj:')) projects.add(tag.id.slice(5));
+      if (tag.kind === 'matter' && tag.id?.startsWith('matter:')) matterIds.add(tag.id.slice(7));
+    }
+    if (context?.requirements) matterIds.add(context.requirements.matterId);
+    for (const row of context?.requirementsBatch ?? []) matterIds.add(row.matterId);
+    const material = hub?.materialScope?.(workRef);
+    if (material?.projectKey && !material.projectKey.startsWith('work:')) projects.add(material.projectKey);
+    if (matterIds.size) {
+      const matters = this.workspaceRuntime?.store?.setting?.('projects-matters')?.value?.matters;
+      for (const matterId of matterIds) {
+        if (!matters && material?.matterId === matterId) continue;
+        const matter = matters?.find(row => row.id === matterId);
+        if (!matter || matter.conversationId && matter.conversationId !== origin.conversationId)
+          throw new Error('工单对应的事项已改变，请重新核对。');
+        if (!matter.projectId) return;
+        projects.add(matter.projectId);
+      }
+    }
+    // A coordinator with an explicit selection needs no checkout. Otherwise
+    // only a complete set of permitted original grants can identify a project.
+    if (!projects.size && hub?.workRepoGrant) {
+      if (hub.getWorkAssets?.(workRef)?.scopes?.length) return;
+      const grants = hub.db.prepare('SELECT repoId FROM work_repo_grants WHERE workRef=? AND originId=?').all(workRef, id);
+      if (grants.length) {
+        const registry = hub.repositories?.registryFor(instanceId) ?? hub.repoRegistry;
+        const permitted = registry?.resolveEffectiveOrgRepos(instanceId, this.#orgTree()) ?? [];
+        for (const grant of grants) {
+          const repo = permitted.find(row => row.repoId === grant.repoId);
+          if (!repo?.projectId) return;
+          projects.add(repo.projectId);
+        }
+      }
+    }
+    const [projectId] = projects;
+    if (projects.size === 1 && projectId && !projectId.startsWith('work:')) return projectId;
+  }
+
+  #ticketPolicy(hub, scope) {
+    const { instanceId, ticket, acceptanceSpecDigest } = scope;
+    if (!acceptanceSpecDigest || !hub?.db) return;
+    const assigned = ticket && latestAssignment(ticket);
+    const selected = assigned?.executionTargets ?? [assigned?.executionTarget];
+    const joinBarrier = this.#publishedPulls(hub, scope).map(({ target, repo }) => {
+      const permitted = id => {
+        const registry = hub.repositories?.registryFor(id) ?? hub.repoRegistry;
+        return registry?.resolveEffectiveOrgRepos(id, this.#orgTree()).some(r =>
+          r.repoId === repo.repoId && r.projectId === repo.projectId && r.slug === repo.slug);
+      };
+      const departments = verificationDepartments(this.instances, instanceId, target.authorInstanceId, selected, permitted);
+      return { ...target, ...departments };
+    });
+    if (joinBarrier.length) return { joinBarrier };
+  }
+
+  #producerRound(owner, binding, workRef, ownerTicketId) {
+    let { instanceId, ticketId, assignmentId } = binding;
+    const visited = new Set(), round = [];
+    while (!visited.has(instanceId)) {
+      visited.add(instanceId);
+      const ticket = this.#ownerTicket(instanceId, ticketId);
+      const index = ticket.assignments.findIndex(a => a.id === assignmentId);
+      if (index === -1) return;
+      round.unshift(index);
+      if (instanceId === owner) {
+        if ((!ownerTicketId || ownerTicketId === ticketId) &&
+            this.#materials()?.materialWorkRef({ instanceId, ticketId, assignmentId }) === workRef) return round;
+        return;
+      }
+      const edge = ticket.mandate?.basis?.delegation;
+      if (!edge || !this.instance(instanceId).config.allowedParents.includes(edge.parentInstanceId)) return;
+      instanceId = edge.parentInstanceId;
+      ticketId = edge.parentTicketId;
+      assignmentId = edge.parentAssignmentId;
+      if (this.#ownerTicket(instanceId, ticketId).decisionId !== edge.parentDecisionId) return;
+    }
+  }
+
+  #producerOf(owner, binding, workRef, ownerTicketId) {
+    return !!this.#producerRound(owner, binding, workRef, ownerTicketId);
+  }
+
+  discardReuseProof(input) {
+    const hub = this.#materials(), access = this.materialGrants;
+    return hub?.discardReuseProof?.(input) ?? access?.discardReuseProof?.(input) ??
+      this.workspaceRuntime?.store?.discardReuseProofs?.(input) ?? 0;
+  }
+
+  verifyHostAttestedConstraints(input) {
+    const hub = this.#materials();
+    if (this.#constraintVerifier && this.#constraintVerifier(input) !== true) return false;
+    if (this.materialGrants?.verifyHostAttestedConstraints) return this.materialGrants.verifyHostAttestedConstraints(input) === true;
+    if (hub?.verifyHostAttestedConstraints) return hub.verifyHostAttestedConstraints(input) === true;
+    return !!this.#constraintVerifier || !input.constraintsRequired;
+  }
+
+  authorizeSupplyAction(action) {
+    if (this.#supplyAuthorizer) return this.#supplyAuthorizer(action);
+    const { instanceId, ticketId, childInstanceId, repoId } = action;
+    const item = this.instance(instanceId), child = this.instance(childInstanceId);
+    if (!child.config.allowedParents.includes(instanceId) ||
+        [instanceId, childInstanceId].some(id => this.topologyTransitions.has(id) ||
+          this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen)) return;
+    const db = new DatabaseSync(join(item.config.stateDir, 'orchestrator.sqlite'), { readOnly: true });
+    let supplyAction;
+    try { supplyAction = this.#readSupplyAttempt(db, action); }
+    finally { db.close(); }
+    if (!isDeepStrictEqual(supplyAction, action)) return;
+    const checkout = this.workspaceAllocator?.supplyCheckout(action);
+    if (!checkout) return;
+    const { root, workRef, projectKey, leaseId } = checkout, hub = this.workspaceAllocator.store;
+    const registry = hub.repositories?.registryFor(instanceId) ?? hub.repoRegistry;
+    const policy = registry?.resolveEffectiveOrgRepos(instanceId, this.#orgTree()).find(r => r.repoId === repoId);
+    const grants = hub.db.prepare(`SELECT birthRepoGrant,userOriginGrant FROM ticket_birth_grants
+      JOIN work_repo_grants USING(workRef,repoId) WHERE instanceId=? AND ticketId=? AND workRef=? AND repoId=?`)
+      .get(instanceId, ticketId, workRef, repoId);
+    if (!policy || !grants || policy.credentialId && !registry.getCredentialProfile(policy.credentialId)?.verifiedPull) return;
+    const admin = readFileSync(join(root, '.git'), 'utf8').trimEnd();
+    if (!admin.startsWith('gitdir: ')) return;
+    const gitDir = realpathSync.native(resolve(root, admin.slice(8)));
+    if (dirname(gitDir) !== join(hub.dataRoot, 'repos', projectKey + '.git', 'worktrees')) return;
+    return { supplyAction, root, gitDir, permission: { ...grants, workRef, repoId, leaseId, projectId: policy.projectId,
+      parentChainGrant: policy.parentChainGrant, orgRepoPolicy: policy } };
+  }
+
+  executeSupplyAction(action, signal) {
+    return this.operationPermits.executeSupplyAction(action, signal);
+  }
+
+  bumpRevision(name, scope = {}) {
+    if (!['topologyRevision', 'capabilityRevision', 'repoGrantRevision'].includes(name) || !this.launchLock)
+      throw new Error('无法更新部门权限，请确认服务已启动。');
+    const revision = this.launchLock.bumpRevision(name, scope);
+    for (const [id, item] of this.instances)
+      if (!scope.instanceId || id === scope.instanceId) this.operationPermits.revoke(item, scope.ticketId);
+    return revision;
+  }
+
+  async pauseTicketWorkspace(input) {
+    const { instanceId, ticketId } = input, item = this.instance(instanceId);
+    if (!this.launchLock || !ticketId) throw new Error('无法确认要暂停的工单。');
+    const scope = { instanceId, ticketId };
+    if (this.launchLock.revisions(scope).notPausedOrStopped) this.launchLock.pause(scope);
+    this.operationPermits.revoke(item, ticketId);
+    return this.workspaceAllocator?.pauseTicketSlots(input) ?? { managed: false };
+  }
+
+  resumeTicketWorkspace({ instanceId, ticketId }) {
+    const item = this.instance(instanceId);
+    if (!this.launchLock || !ticketId || this.closing || item.explicitlyStopped)
+      throw new Error('无法确认要恢复的工单。');
+    this.operationStops.check(instanceId, ticketId);
+    this.operationPermits.revoke(item, ticketId);
+    return this.launchLock.resume({ instanceId, ticketId });
+  }
+
+  #orgTree() {
+    return [...this.instances.values()].map(({ config }) => ({ id: config.instanceId, parent: config.allowedParents[0] }));
+  }
+
+  async #checkStartup(item, result) {
+    const node = item.config;
+    const healthInspector = this.healthInspector?.checkStartup ? this.healthInspector : this.#defaultHealth;
+    const workspaceHub = this.#materials();
+    const warmSlotPool = this.workspaceRuntime?.warmSlotPool ?? this.workspaceAllocator?.pool;
+    const execution = result.execution ?? readExecutionSummary(node.stateDir, {
+      deploymentId: node.instanceId, principalId: 'local-user',
+    });
+    const roleSkills = canonicalSkills(node.workerSkills).filter(name => name.startsWith('sj-'));
+    // Only inspect existing mounts and resume points. Other projects may
+    // legitimately have no bare checkout until their first assignment.
+    const repositories = result.repositories ?? execution?.repositories ?? workspaceHub?.db?.prepare(`
+      SELECT DISTINCT s.projectKey AS repoKey, s.initialSha AS commitSha FROM ticket_workspaces w
+        JOIN ticket_slot_links l USING(mountId) JOIN slot_leases s USING(slotId,leaseId,fence)
+        WHERE w.instanceId=?
+      UNION SELECT json_extract(c.value,'$.projectKey'),json_extract(c.value,'$.commitSha')
+        FROM ticket_workspaces w,json_each(w.checkpoint) c
+        WHERE w.instanceId=? AND json_extract(c.value,'$.projectKey') IS NOT NULL`)
+      .all(node.instanceId, node.instanceId) ?? [];
+    // A standalone bridge used without a model service has no catalog or
+    // reachability probe. Never suppress a configured inspector's rejection.
+    if (healthInspector instanceof HealthInspector && healthInspector.checkStartup === HealthInspector.prototype.checkStartup &&
+        !healthInspector.options.probeModel && (!healthInspector.options.modelCatalog || this.#customOwner) &&
+        !repositories.length) return;
+    const health = await healthInspector.checkStartup({ node, execution, roleSkills, repositories, workspaceHub, warmSlotPool });
+    if (!health.ok) throw new Error(health.message);
+    if (item.config !== node) throw new Error('检查期间部门设置已变化，请重新启动。');
+  }
+
+  async #dispatchScope(source, target, request) {
+    const runtime = this.workspaceRuntime, orgId = target.config.instanceId;
+    const triggerId = request.taskContext?.source?.triggerId;
+    const origin = this.instances.get(request.path[0])?.config;
+    const useOrder = origin && this.workspaceProtocol && runtime && triggerId?.startsWith('jarvis:');
+    const resolve = useOrder && (await import('./slot-workspace-mount.mjs')).dispatchRepositories;
+    if (useOrder && !runtime.workspaceHub) runtime.openWorkspaceHub?.();
+    const hub = runtime?.workspaceHub ?? this.workspaceAllocator?.store;
+    const repoRegistry = hub?.repositories?.registryFor(orgId) ?? runtime?.repoRegistry ?? hub?.repoRegistry
+      ?? this.workspaceAllocator?.broker?.registry;
+    return () => {
+      const nodes = this.#orgTree();
+      const scope = resolve && hub ? resolve(runtime, origin, triggerId, orgId, nodes, repoRegistry)
+        : { requiresRepository: false, repoRequests: [] };
+      const registered = new Set(scope.repoRequests.map(row => row.repoId));
+      for (const requirement of request.taskContext?.materialRequirements ?? []) {
+        if (requirement.targetInstanceId && requirement.targetInstanceId !== orgId) continue;
+        if (scope.workRef && requirement.kind === 'repository' && requirement.required) {
+          const repo = scope.repoRequests.find(r =>
+            r.orgRepoPolicy.slug.toLowerCase() === requirement.repository.toLowerCase());
+          if (!repo) throw new Error('这个部门没有读取所需仓库的权限，请先核对项目和仓库设置。');
+          repo.required = true;
+        }
+        for (const { repoId } of requirement.codeCoordinates ?? []) {
+          if (!registered.has(repoId) && repoRegistry?.getProjectRepository?.(repoId))
+            throw new Error('交接的仓库不在这项任务的授权范围内，请核对后再派工。');
+        }
+      }
+      const binding = { instanceId: source.config.instanceId, ticketId: request.parentTicketId };
+      this.operationStops?.check(binding.instanceId, binding.ticketId);
+      const revisions = this.launchLock?.revisions(binding);
+      if (revisions && !revisions.notPausedOrStopped) throw new Error('任务已暂停，请恢复后再派工。');
+      return { nodes, repoRegistry, ...scope, revisions };
+    };
+  }
+
+  // Only committed owner settings may change the default repository policy.
+  // A requested Worker configuration can remain pending for a long time.
+  async syncRepoRegistry() {
+    if (this.closing || this.executionHeld || !this.workspaceRuntime?.syncRepoRegistry) return;
+    const owners = [...this.instances.values()].map(({ config }) => ({
+      instanceId: config.instanceId, stateDir: config.stateDir, parent: config.allowedParents[0],
+      workerTools: [...config.workerTools],
+    }));
+    const hub = this.workspaceRuntime.workspaceHub;
+    const refresh = () => this.workspaceRuntime.syncRepoRegistry(owners);
+    const policySnapshot = () => hub?.repoRegistry && hub.db.prepare(`
+      SELECT projectId,orgId,updatedAt,repoAccessRole,boundRepoIdsJson,protectedBranchesJson,constraintsJson
+      FROM org_repo_policies ORDER BY orgId,projectId`).all();
+    const before = policySnapshot();
+    try { await (hub?.refreshRepositoryOwners ? hub.refreshRepositoryOwners(refresh) : refresh()); }
+    finally {
+      if (this.launchLock && before && hub.db.isOpen && !isDeepStrictEqual(before, policySnapshot()))
+        this.bumpRevision('repoGrantRevision');
+    }
+  }
+
+  async #openRepoService(orgId) {
+    const runtime = this.workspaceRuntime;
+    if (this.workspaceAllocator?.broker) return this.workspaceAllocator.broker;
+    if (!this.#repoServices.has(orgId)) this.#repoServices.set(orgId, (async () => {
+      const { HostRepoBroker, productionDeploymentOptions } = await import('./host-repo-broker.mjs');
+      const { resolveMountedRepoToken } = await import('./slot-workspace-mount.mjs');
+      if (this.closing || !runtime.workspaceHub) throw new Error('仓库服务正在关闭。');
+      // A retry can encounter a write made by another department. Recheck
+      // that operation with its owner's account, even for the same repoId.
+      const resolveRegistry = targetOrgId => runtime.workspaceHub?.repositories?.registryFor(targetOrgId)
+        ?? (targetOrgId === orgId ? runtime.repoRegistry : undefined);
+      const secretResolver = runtime.config?.workspaceHub?.secretResolver ?? runtime.workspaceHub.secretResolver;
+      const management = this.#management;
+      const resolveRepoToken = (repo, profile) => resolveMountedRepoToken(repo, profile, { secretResolver });
+      const broker = new HostRepoBroker({ db: runtime.workspaceHub.db, orgId, secretResolver,
+        registry: resolveRegistry(orgId), resolveRegistry,
+        resolveToken: runtime.config?.workspaceHub?.resolveRepoToken ?? resolveRepoToken,
+        launchLock: this.launchLock, beforeRelease: query => this.#beforeRelease(query),
+        ...productionDeploymentOptions(management),
+        ledger: runtime.externalOperationLedger, inFlightOperations: runtime.inFlightOperations,
+        inFlightOpIds: runtime.inFlightOperations, orgTreeNodes: () => this.#orgTree() });
+      await broker.start();
+      return broker;
+    })().catch(error => { this.#repoServices.delete(orgId); throw error; }));
+    return this.#repoServices.get(orgId);
+  }
+
+  // A PR can outlive its checkout. Recheck both the original ticket binding
+  // and current department access, without renewing the Worker's write lease.
+  async #readRepositoryPull(item, generation, child, input, observe, target) {
+    const { repoId, repository, number, ticketId } = input ?? {};
+    const runtime = this.workspaceRuntime, orgId = item.config.instanceId;
+    const denied = () => new Error('无法确认这张工单的仓库读取权限，请检查仓库和账号设置。');
+    if (!this.workspaceProtocol || typeof ticketId !== 'string' || !ticketId ||
+        (repoId !== undefined && (typeof repoId !== 'string' || !repoId)) ||
+        (repository !== undefined && (typeof repository !== 'string' || !repository)) ||
+        !Number.isSafeInteger(number) || number < 1) throw denied();
+    const checkOwner = () => {
+      if (this.closing || item.generation !== generation || item.child !== child || this.instances.get(orgId) !== item ||
+          !['starting', 'running'].includes(item.phase) || item.cleanupPending || this.topologyTransitions.has(orgId))
+        throw denied();
+      this.operationStops?.check(orgId, ticketId);
+    };
+    checkOwner();
+    const { runHostGhCommand } = await import('../workspace-hub/credential-resolver.mjs');
+    checkOwner();
+    const hub = runtime?.workspaceHub ?? runtime?.openWorkspaceHub?.() ?? this.workspaceAllocator?.store;
+    const select = () => {
+      checkOwner();
+      const registry = hub?.repositories?.registryFor(orgId) ?? runtime?.repoRegistry ?? hub?.repoRegistry ?? this.workspaceAllocator?.broker?.registry;
+      if (!hub || !registry) throw denied();
+      // Older follows have only a slug, or just a number for the default repo.
+      // Resolve against this ticket's original scope before checking current access.
+      const grants = new Set(hub.db.prepare(`SELECT g.repoId FROM ticket_birth_grants g
+        JOIN ticket_workspaces w USING(instanceId,ticketId,workRef)
+        WHERE g.instanceId=? AND g.ticketId=?`).all(orgId, ticketId).map(row => row.repoId));
+      // A delegating parent may never have mounted its own checkout. The
+      // stage observer can read only the PR actually published for this
+      // ticket by the assigned author. Ordinary pull RPCs have no target.
+      let delegatedSlug;
+      if (observe && target && !grants.has(repoId) && target.repoId === repoId &&
+          target.prNumber === number && target.authorInstanceId !== orgId) {
+        const ticket = this.#ownerTicket(orgId, ticketId);
+        const assignmentId = latestAssignment(ticket)?.id;
+        if (!liveTicket(ticket) || !item.config.workerTools.includes('read')) throw denied();
+        const workRef = this.#workForStage(hub, ticket, orgId, assignmentId);
+        if (!workRef) throw denied();
+        const scope = { instanceId: orgId, ticket, workRef, acceptanceSpecDigest: ticket.acceptanceSpec?.acceptanceSpecDigest,
+          codeCoordinates: input.codeCoordinates };
+        const allowed = ticket.joinBarrier?.length ? ticket.joinBarrier : this.#ticketPolicy(hub, scope)?.joinBarrier;
+        if (!allowed?.some(t => isDeepStrictEqual(t, target))) throw denied();
+        const publication = this.#publishedPulls(hub, scope).find(({ target: t }) =>
+          t.repoId === repoId && t.prNumber === number && t.baseRef === target.baseRef &&
+          t.authorInstanceId === target.authorInstanceId);
+        const original = hub.db.prepare(`SELECT 1 FROM ticket_birth_grants b JOIN work_repo_grants w USING(workRef,repoId)
+          WHERE b.instanceId=? AND b.ticketId=? AND b.workRef=? AND b.repoId=?`);
+        if (!publication?.producers.some(p => p.ticketId && original.get(p.instanceId, p.ticketId, workRef, repoId) &&
+            this.#producerOf(orgId, p, workRef, ticketId))) throw denied();
+        delegatedSlug = publication.repo.slug;
+        grants.add(repoId);
+      }
+      const matches = registry.resolveEffectiveOrgRepos(orgId, this.#orgTree()).filter(repo =>
+        grants.has(repo.repoId) && (!repoId || repo.repoId === repoId) &&
+        (!delegatedSlug || repo.slug === delegatedSlug) &&
+        (!repository || repo.slug.toLowerCase() === repository.toLowerCase()) &&
+        (repoId || repository || repo.isDefault || grants.size === 1));
+      const [repo] = matches;
+      if (matches.length !== 1 || !repo.credentialId) throw denied();
+      const profile = registry.getCredentialProfile(repo.credentialId);
+      if (!profile?.verifiedPull || profile.id !== repo.credentialId) throw denied();
+      return { repoId: repo.repoId, repository: repo.slug, profile };
+    };
+    const selected = select();
+    const check = () => { if (!isDeepStrictEqual(selected, select())) throw denied(); };
+    const read = async path => {
+      check();
+      const result = await runHostGhCommand(selected.profile, ['api', 'repos/' + selected.repository + path,
+        '--hostname', 'github.com', '--method', 'GET'], { host: 'github.com', timeoutMs: 25_000, beforeExecute: check,
+        secretResolver: runtime?.config?.workspaceHub?.secretResolver ?? hub.secretResolver });
+      check();
+      if (result.code) {
+        if (result.status === 404 || /\bHTTP 404\b/.test(result.stderr)) return { notFound: true };
+        throw new Error('无法读取合并请求，请核对仓库账号和访问权限。');
+      }
+      return JSON.parse(result.stdout);
+    };
+    const pull = await read('/pulls/' + number);
+    if (pull.notFound) return pull;
+    if (pull?.number !== number || pull.base?.repo?.full_name?.toLowerCase() !== selected.repository.toLowerCase()) throw denied();
+    return observe ? observe(pull, read, selected.repository) : pull;
+  }
+
+  #workForStage(hub, ticket, instanceId, assignmentId) {
+    const binding = { instanceId, ticketId: ticket.id, assignmentId };
+    const current = hub?.materialWorkRef?.(binding);
+    if (current) return current;
+    const refs = new Set([ticket.mandate.basis.scope?.workRef, ...ticket.assignments.map(a =>
+      hub?.materialWorkRef?.({ ...binding, assignmentId: a.id }))].filter(Boolean));
+    if (refs.size > 1) throw new Error('无法确认当前工作对应的事项。');
+    return [...refs][0];
+  }
+
+  #stageOwner(item, child, generation, query) {
+    this.#checkOwner(item, child, generation);
+    const { instanceId } = item.config;
+    const ticket = this.#ownerTicket(instanceId, query.ticketId);
+    const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1);
+    const preflight = query.phase === 'preflight';
+    const changed = () => new Error('工作报告或验收要求已经变化。');
+    if (!liveTicket(ticket) || ticket.decisionId !== query.decisionId || assignment?.id !== query.assignmentId ||
+        assignment.state === 'ended' || !isDeepStrictEqual(ticket.acceptanceSpec, query.acceptanceSpec) ||
+        !isDeepStrictEqual(ticket.completionPolicy, query.completionPolicy) ||
+        !isDeepStrictEqual(ticket.projectProfile, query.projectProfile) ||
+        (preflight ? (ticket.pullRevision ?? 0) !== query.revision
+          : !review || review.decision || review.id !== query.reviewId || review.evidenceRef !== query.evidenceRef ||
+            review.verificationRevision !== query.revision || assignment.report?.state !== 'waiting'))
+      throw changed();
+    const binding = { instanceId, ticketId: ticket.id, assignmentId: assignment.id };
+    const hub = this.#materials();
+    const workRef = this.#workForStage(hub, ticket, instanceId, assignment.id);
+    const matterId = workRef && hub?.materialScope?.(workRef)?.matterId;
+    // An early ticket can predate publication. Accept an enriched preflight
+    // query only if the host independently derives the exact same targets.
+    // Preserve the original IPC request for the response digest.
+    let targets = ticket.joinBarrier;
+    if (!targets?.length && workRef && ticket.acceptanceSpec && ticket.acceptanceSpec.targetMilestone !== 'demo_only') {
+      const published = this.#ticketPolicy(hub, { workRef, instanceId, ticket,
+        codeCoordinates: query.codeCoordinates, acceptanceSpecDigest: ticket.acceptanceSpec.acceptanceSpecDigest });
+      targets = published?.joinBarrier;
+      if (ticket.completionPolicy?.mode === 'stage_handoff') {
+        targets = targets?.filter(t => [t.authorInstanceId, t.qaInstanceId, t.reviewInstanceId].includes(instanceId)
+          && ticket.completionPolicy.requiredPulls.some(p => pullKey(p) === pullKey(t)));
+      }
+    }
+    if (!isDeepStrictEqual(ticket.joinBarrier, query.targets)) {
+      if (!preflight || ticket.joinBarrier?.length) throw changed();
+      if (query.targets !== undefined && (!Array.isArray(query.targets) ||
+          query.targets.length && !isDeepStrictEqual(targets, query.targets))) throw changed();
+    }
+    return { ticket, assignment, review, workRef, matterId, binding, targets, codeCoordinates: query.codeCoordinates };
+  }
+
+  async #observeStage(item, child, generation, input) {
+    const query = input.query ?? input;
+    const owner = this.#stageOwner(item, child, generation, query);
+    const { workRef, matterId, targets } = owner;
+    const check = () => {
+      const latest = this.#stageOwner(item, child, generation, query);
+      if (latest.workRef !== workRef || latest.matterId !== matterId) throw new Error('验收对应的项目或事项已变化。');
+      if (!isDeepStrictEqual(latest.ticket.joinBarrier, owner.ticket.joinBarrier) || !isDeepStrictEqual(latest.targets, targets))
+        throw new Error('待验证的版本或负责部门已变化，请重新核对。');
+    };
+    const production = owner.ticket.acceptanceSpec?.targetMilestone === 'deployed_prod';
+    if (this.businessEvidence?.observeStage) {
+      const response = structuredClone(await this.businessEvidence.observeStage(structuredClone(query)));
+      check();
+      checkStageFiles(response?.observation, production, owner.ticket);
+      return response;
+    }
+    const action = input.action ?? (query.acceptanceSpec?.targetMilestone === 'deployed_prod' ? 'deploy' : 'merge');
+    const observations = this.#stageProducers(owner, query);
+    const sources = new Map(), candidates = [], handoffs = [];
+    const recordSource = binding => {
+      const { instanceId } = binding;
+      if (sources.has(instanceId) && !isDeepStrictEqual(sources.get(instanceId), binding))
+        throw new Error('验证记录来自不同的工作安排。');
+      sources.set(instanceId, binding);
+    };
+    const source = (instanceId, type, target, candidate) => {
+      const row = currentStageRecord(observations, instanceId, type, target, candidate);
+      if (!row) return;
+      recordSource(row.binding);
+      return row[type];
+    };
+    let demo;
+    if (query.acceptanceSpec?.targetMilestone === 'demo_only') {
+      const qa = observations.filter(row => row.demo && hasRole(this.instance(row.binding.instanceId).config, 'sj-qa-verifier'));
+      if (qa.length === 1) {
+        const { instanceId } = qa[0].binding;
+        const value = source(instanceId, 'demo');
+        if (value.authorInstanceId !== item.config.instanceId && !observations.some(row => row.binding.instanceId === value.authorInstanceId))
+          throw new Error('无法确认演示成果的原始制作部门。');
+        demo = { ...value, qaInstanceId: instanceId };
+      }
+    }
+    const handoff = query.completionPolicy?.mode === 'stage_handoff';
+    for (const target of targets ?? []) {
+      let dev;
+      const remote = await this.#candidateRemote(item, generation, child, owner, target, candidate => {
+        dev = source(target.authorInstanceId, 'development', target, candidate) ??
+          (handoff ? this.#developmentHandoff(owner, target, candidate) : undefined);
+        return dev;
+      });
+      check();
+      const { pull, currentRemoteState, repository, mergedCommit } = remote;
+      const binding = candidateBinding(pull);
+      const approval = this.#approval({ workRef, matterId, repository, ...binding, prNumber: target.prNumber, action });
+      const candidate = { target, pull, currentRemoteState, changedFilePaths: pull.changedFilePaths, explicitReleaseApproval: approval };
+      if (remote.assetManifest) candidate.assetManifest = remote.assetManifest;
+      if (query.phase !== 'preflight') {
+        const qa = source(target.qaInstanceId, 'qa', target, binding);
+        const quality = source(target.reviewInstanceId, 'quality', target, binding);
+        if (qa) { candidate.qa = qa.verdict; candidate.qaReportRef = qa.reportRef; }
+        if (quality) candidate.review = quality.verdict;
+      }
+      if (mergedCommit) {
+        const prior = this.#approval({ workRef, matterId, repository, ...binding, prNumber: target.prNumber, action: 'merge' });
+        if (prior) candidate.merge = { approval: prior, evidenceRef: mergedCommit.evidenceRef };
+        candidate.mergedCommit = mergedCommit;
+        if (action === 'merge') candidate.released = { binding, action, evidenceRef: mergedCommit.evidenceRef };
+        else {
+          const op = remote.deployment;
+          if (op) candidate.released = { action, binding, evidenceRef: op.operationId };
+        }
+      }
+      if (dev?.handoff && dev.handoff.snapshotSha === pull.headSha && pull.state === 'open' && !mergedCommit)
+        handoffs.push({ ...dev.handoff, repoId: target.repoId, prNumber: target.prNumber, remoteHeadSha: pull.headSha });
+      candidates.push(candidate);
+    }
+    const deliverables = (query.completionPolicy?.deliverables ?? []).flatMap(required => {
+      const matches = observations.flatMap(row => (row.completion?.deliverables ?? []).filter(
+        proof => proof.id === required.id && proof.kind === required.kind).map(proof => ({ row, proof })));
+      if (matches.length !== 1) return [];
+      const { row, proof } = matches[0];
+      if (required.kind === 'deployment' && !candidates.some(c => c.released?.action === 'deploy' &&
+          c.released.evidenceRef === proof.evidenceRef)) return [];
+      if (required.kind === 'post_merge' && !candidates.some(c => c.mergedCommit)) return [];
+      if (required.kind === 'verification' && !candidates.some(c => c.qa?.instanceId === row.binding.instanceId) &&
+          demo?.qaInstanceId !== row.binding.instanceId) return [];
+      recordSource(row.binding);
+      return [proof];
+    });
+    check();
+    const observation = { candidates, ...(demo && { demo }) };
+    checkStageFiles(observation, production, owner.ticket);
+    return { observation, sources: [...sources.values()],
+      ...(query.completionPolicy && { completion: { handoffs, deliverables } }), queryDigest: fingerprint(query) };
+  }
+
+  #stageProducers(owner, query) {
+    const records = [], hub = this.#materials(), active = new Map();
+    for (const binding of query.producers ?? []) {
+      const { instanceId, ticketId, assignmentId } = binding;
+      const ticket = this.#ownerTicket(instanceId, ticketId);
+      const assignment = ticket.assignments.find(a => a.id === assignmentId);
+      const local = instanceId === owner.binding.instanceId && ticketId === owner.ticket.id;
+      const round = local ? [ticket.assignments.indexOf(assignment)] : owner.workRef &&
+        this.#producerRound(owner.binding.instanceId, binding, owner.workRef, owner.ticket.id);
+      if (!assignment || !round) throw new Error('无法核对这份验证记录的来源和验收要求。');
+      const prior = active.get(instanceId);
+      const order = prior ? compareRound(round, prior.round) : 1;
+      if (order < 0) continue;
+      if (order > 0) active.set(instanceId, { round, rows: new Map() });
+      active.get(instanceId).rows.set(fingerprint(binding), { binding, ticket, assignment, local });
+    }
+    for (const { binding, ticket, assignment, local } of [...active.values()].flatMap(group => [...group.rows.values()])) {
+      const { instanceId } = binding;
+      if ((!local && assignment.report?.state !== 'ready') || ticket.cancellation ||
+          assignment.acceptanceSpec?.acceptanceSpecDigest !== query.acceptanceSpec?.acceptanceSpecDigest)
+        throw new Error('无法核对这份验证记录的来源和验收要求。');
+      // Only structured fields in the producing owner's committed snapshot or
+      // its immutable, authorized report bundle count. Never parse free text.
+      const add = (kind, data, ref) => {
+        for (const value of Array.isArray(data) ? data : [data]) {
+          if (!value || typeof value !== 'object') throw new Error('验证记录格式不正确。');
+          if (kind === 'qa' || kind === 'quality') {
+            const verdict = value.verdict;
+            if (verdict?.instanceId !== instanceId || !isDeepStrictEqual(verdict.binding, value.binding))
+              throw new Error('验证部门或候选版本与记录不一致。');
+          }
+          records.push({ binding, [kind]: { ...value, ...(kind === 'qa' && ref && { reportRef: ref }) } });
+        }
+      };
+      const structured = assignment.stageEvidence ?? assignment.report?.stageEvidence;
+      for (const kind of ['development', 'qa', 'quality', 'demo', 'completion'])
+        if (structured?.[kind]) add(kind, structured[kind]);
+      for (const artifact of hub?.verificationOutputs?.(binding) ?? []) {
+        const { path, sha256 } = artifact.version;
+        const match = /^(?:.*\/)?verification\/(development|qa|quality|demo|completion)\.json$/.exec(path);
+        if (!match) continue;
+        this.#grantReceiver(hub, owner.binding);
+        add(match[1], this.#readEvidence(owner.binding, artifact), sha256);
+      }
+    }
+    return records;
+  }
+
+  #readEvidence(binding, artifact) {
+    const { size, sha256 } = artifact.version;
+    if (size > 1024 * 1024) throw new Error('验证记录过大，请分开提交。');
+    const request = { receiver: binding.instanceId, ticketId: binding.ticketId, assignmentId: binding.assignmentId, artifact };
+    const grant = this.materialGrants.authorizeMaterialGrant(request);
+    const bytes = readFileSync(grant.immutablePath);
+    if (bytes.length !== size || createHash('sha256').update(bytes).digest('hex') !== sha256)
+      throw new Error('验证文件已经变化。');
+    this.materialGrants.authorizeMaterialGrant({ ...request, grantId: grant.grantId });
+    return JSON.parse(bytes.toString('utf8'));
+  }
+
+  // Reviewers consume the original development bundle through their own
+  // grants. A sibling's self-test cannot become the reviewer's own verdict.
+  #developmentHandoff(owner, target, candidate) {
+    const { instanceId, ticketId, assignmentId } = owner.binding;
+    if (!owner.workRef || ![target.qaInstanceId, target.reviewInstanceId].includes(instanceId)) return;
+    const hub = this.#materials();
+    this.#grantReceiver(hub, owner.binding);
+    const versions = this.materialGrants.listFinalizedArtifacts({ receiver: instanceId, ticketId, assignmentId });
+    const matches = [], parent = owner.ticket.mandate.basis.delegation;
+    let current;
+    for (const artifact of versions) {
+      if (artifact.instanceId !== target.authorInstanceId || hub.materialWorkRef(artifact) !== owner.workRef ||
+          !/(?:^|\/)verification\/development\.json$/.test(artifact.version.path)) continue;
+      const round = parent && this.#producerRound(parent.parentInstanceId, artifact, owner.workRef, parent.parentTicketId);
+      if (parent && !round || current && compareRound(round, current) < 0) continue;
+      if (round && (!current || compareRound(round, current) > 0)) {
+        current = round;
+        matches.length = 0;
+      }
+      const content = this.#readEvidence(owner.binding, artifact);
+      for (const row of Array.isArray(content) ? content : [content]) {
+        if (row?.prNumber === target.prNumber && isDeepStrictEqual(row.binding, candidateBinding(candidate))) matches.push(row);
+      }
+    }
+    if (matches.length > 1) throw new Error('发现多份研发自测记录，请核实对应的候选版本。');
+    return matches[0];
+  }
+
+  async #candidateRemote(item, generation, child, owner, target, readDevelopment) {
+    const { repoId, prNumber, baseRef } = target;
+    const invalid = () => new Error('无法核对合并请求、检查结果或候选版本，请重新验证。');
+    const remote = await this.#readRepositoryPull(item, generation, child,
+      { ticketId: owner.ticket.id, repoId, number: prNumber, codeCoordinates: owner.codeCoordinates }, async (pr, read, repository) => {
+        const headSha = pr.head?.sha, baseSha = pr.base?.sha, commitSha = pr.merge_commit_sha;
+        if (pr.base?.ref !== baseRef || ![headSha, baseSha, commitSha].every(sha => /^[a-f0-9]{40}$/.test(sha)))
+          throw invalid();
+        const commit = await read('/commits/' + commitSha);
+        const candidateTreeSha = commit.commit?.tree?.sha;
+        if (commit.sha !== commitSha || !candidateTreeSha) throw invalid();
+        if (!Number.isSafeInteger(pr.changed_files) || pr.changed_files < 1 || pr.changed_files > 3000)
+          throw incompleteChanges();
+        const changedFilePaths = [], seen = { names: new Set(), sources: new Set() };
+        let testFilesChanged = 0;
+        for (let page = 1; changedFilePaths.length < pr.changed_files; page++) {
+          const rows = await read('/pulls/' + prNumber + '/files?per_page=100&page=' + page);
+          if (!Array.isArray(rows) || !rows.length || rows.length > 100 ||
+              changedFilePaths.length + rows.length > pr.changed_files) throw incompleteChanges();
+          const entries = pullChangedEntries(rows, rows.length, seen);
+          changedFilePaths.push(...entries);
+          testFilesChanged += entries.filter(({ status, filename }, index) =>
+            ['added', 'modified'].includes(status) && rows[index].additions > 0 &&
+            /(?:^|\/)(?:tests?\/|__tests__\/|test_[^/]+\.|[^/]+[._-](?:test|spec)\.)/i.test(filename)).length;
+        }
+        const renamedFiles = changedFilePaths.filter(entry => entry.status === 'renamed').length;
+        let pull, mergedCommit, deployment, assetManifest;
+        if (pr.merged === true) {
+          const saved = owner.review?.verification?.observation?.candidates?.find(c =>
+            c.target.repoId === repoId && c.target.prNumber === prNumber);
+          if (!saved || saved.pull.headSha !== headSha || saved.pull.candidateTreeSha !== candidateTreeSha ||
+              saved.pull.baseRef !== baseRef || saved.pull.acceptanceSpecDigest !== owner.ticket.acceptanceSpec?.acceptanceSpecDigest)
+            throw invalid();
+          compareSavedChanges(saved, changedFilePaths);
+          pull = { ...saved.pull, changedFilePaths, renamedFiles };
+          const development = readDevelopment(pull);
+          mergedCommit = { sha: commitSha, treeSha: candidateTreeSha, evidenceRef: repository + '/commit/' + commitSha };
+          const op = owner.workRef && this.#deployedOperation(owner.workRef, target, candidateBinding(pull), commitSha);
+          let live, expected;
+          if (op) {
+            const expectedAfter = JSON.parse(op.expectedAfterJson);
+            if (expectedAfter.slug !== repository || !op.operationId || op.environment !== 'production') throw invalid();
+            const { credentialId, accountId, repositoryId } = expectedAfter;
+            const { deploymentId } = op;
+            expected = { ...candidateBinding(pull), operationId: op.operationId, revision: commitSha,
+              repository, credentialId, accountId, repositoryId, deploymentId, submittedAt: op.submittedAt };
+            const inspect = this.#management?.inspectDeployedRelease;
+            const signal = AbortSignal.timeout(10000);
+            if (inspect) {
+              live = await inspect.call(this.#management, { ...expected, environment: 'production', prNumber,
+                ticketId: expectedAfter.ticketId, orgId: op.orgId, workRef: owner.workRef, assignmentId: op.assignmentId, signal });
+            } else {
+              if (this.#management?.deployProduction) throw invalid();
+              const hub = this.#materials();
+              const registry = hub.repositories?.registryFor(op.orgId) ?? hub.repoRegistry;
+              live = await readOperationDeployment({ ...op, kind: 'prod_deploy', repoId,
+                expectedBefore: JSON.parse(op.expectedBeforeJson), expectedAfter }, { signal, broker: { registry },
+                secretResolver: this.workspaceRuntime?.config?.workspaceHub?.secretResolver ?? hub.secretResolver });
+            }
+            signal.throwIfAborted();
+            if (!isDeepStrictEqual(this.#deployedOperation(owner.workRef, target, candidateBinding(pull), commitSha), op))
+              throw invalid();
+            deployment = op;
+          }
+          assetManifest = candidateAssets(development?.assetManifest, saved.assetManifest, live, expected);
+        } else {
+          if (commit.parents?.length !== 2 || commit.parents[0]?.sha !== baseSha || commit.parents[1]?.sha !== headSha) throw invalid();
+          const [runs, status] = await Promise.all([
+            read('/commits/' + headSha + '/check-runs?per_page=100'), read('/commits/' + headSha + '/status?per_page=100'),
+          ]);
+          if (!Array.isArray(runs.check_runs) || runs.total_count !== runs.check_runs.length ||
+              !Array.isArray(status.statuses) || status.total_count !== status.statuses.length || status.sha !== headSha)
+            throw invalid();
+          const statusCheckRollup = [
+            ...runs.check_runs.map(run => ({ name: run.name, headSha: run.head_sha, status: run.status, conclusion: run.conclusion })),
+            ...status.statuses.map(row => ({ context: row.context, state: row.state, headSha })),
+          ];
+          const binding = { repoId, baseRef, baseSha, headSha, candidateTreeSha,
+            acceptanceSpecDigest: owner.ticket.acceptanceSpec?.acceptanceSpecDigest };
+          const development = readDevelopment(binding);
+          assetManifest = candidateAssets(development?.assetManifest);
+          pull = { ...binding, prNumber, changedFilePaths, changedFiles: changedFilePaths.length, renamedFiles,
+            state: pr.state, isDraft: pr.draft, mergeable: pr.mergeable, testFilesChanged, statusCheckRollup,
+            selfTestEvidence: development?.selfTestEvidence ?? [] };
+          if (development && !isDeepStrictEqual(candidateBinding(pull), development.binding)) throw invalid();
+        }
+        const latest = await read('/pulls/' + prNumber);
+        const branch = await read('/branches/' + encodeURIComponent(baseRef));
+        if (latest.changed_files !== pr.changed_files) throw incompleteChanges();
+        if (latest.head?.sha !== headSha || latest.base?.sha !== baseSha || latest.base?.ref !== baseRef ||
+            latest.merge_commit_sha !== commitSha || latest.merged !== pr.merged || latest.state !== pr.state ||
+            latest.draft !== pr.draft || latest.mergeable !== pr.mergeable || !branch.commit?.sha) throw invalid();
+        if (!mergedCommit) {
+          const required = branch.protection?.required_status_checks?.contexts;
+          if (Array.isArray(required)) pull.requiredChecks = required;
+          else if (branch.protected === false) pull.requiredChecks = [];
+          else throw invalid();
+        }
+        return { pull, currentRemoteState: { ...candidateBinding(pull), currentBaseSha: branch.commit.sha },
+          repository, mergedCommit, deployment, assetManifest };
+      }, target);
+    if (!remote?.pull) throw invalid();
+    return remote;
+  }
+
+  #approval(query) {
+    if (!query.workRef || !query.matterId) return;
+    const store = this.workspaceRuntime?.store;
+    const lookup = store?.findReleaseApproval ? store : this.#management;
+    if (!lookup?.findReleaseApproval) return;
+    const approval = lookup.findReleaseApproval(query);
+    if (approval?.manual !== true || !approval.userId || approval.action !== query.action || !approval.binding) return;
+    const binding = approval.binding;
+    if (!isDeepStrictEqual(binding, candidateBinding(query))) return;
+    const prNumber = approval.prNumber ?? query.prNumber;
+    return { binding, action: approval.action, manual: true, userId: approval.userId,
+      ...(Number.isSafeInteger(prNumber) && prNumber > 0 ? { prNumber } : {}) };
+  }
+
+  #deployedOperation(workRef, target, binding, revision) {
+    const rows = this.#materials()?.db.prepare(`SELECT operationId,orgId,assignmentId,environment,submittedAt,expectedBeforeJson,expectedAfterJson,resultJson FROM external_operations
+      WHERE kind='prod_deploy' AND state='observed' AND workRef=? AND repoId=? ORDER BY rowid DESC`)
+      .all(workRef, target.repoId) ?? [];
+    for (const row of rows) {
+      const facts = JSON.parse(row.expectedAfterJson);
+      if (facts.environment === 'production' && facts.prNumber === target.prNumber && facts.revision === revision &&
+          isDeepStrictEqual(candidateBinding(facts), binding))
+        return { ...row, deploymentId: deploymentIdForReview(facts, JSON.parse(row.resultJson)) };
+    }
+  }
+
+  async #releaseRemote(item, child, generation, { ticketId, assignmentId, reviewId, action, target }) {
+    this.#checkOwner(item, child, generation);
+    const ticket = this.#ownerTicket(item.config.instanceId, ticketId);
+    const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1);
+    const candidate = review?.verification?.observation.candidates?.find(c =>
+      c.target.repoId === target.repoId && c.target.prNumber === target.prNumber);
+    if (!candidate || !liveTicket(ticket) || review.decision || assignment.id !== assignmentId || review.id !== reviewId ||
+        review.verificationRevision !== review.verification.revision || candidate.explicitReleaseApproval?.action !== action)
+      throw new Error('无法确认本次合并或上线的授权。');
+    const remote = await this.#candidateRemote(item, generation, child, { ticket, review }, candidate.target,
+      () => ({ binding: candidateBinding(candidate.pull), selfTestEvidence: candidate.pull.selfTestEvidence }));
+    // A different page order (or a historical flat list) may describe the
+    // same files. Compare the full diff before comparing all remaining facts.
+    const { changedFilePaths, renamedFiles } = remote.pull;
+    compareSavedChanges(candidate, changedFilePaths);
+    if (!isDeepStrictEqual({ ...candidate.pull, changedFilePaths, renamedFiles }, remote.pull))
+      throw new Error('检查结果已变化，请重新验证。');
+    this.#checkOwner(item, child, generation);
+    return remote.currentRemoteState;
+  }
+
+  async #beforeRelease(query) {
+    const denied = () => new Error('这次合并或上线缺少独立验证记录或你的确认。');
+    const { orgId, workRef, repoId, repository, action, targetRef, revision } = query;
+    const hub = this.#materials();
+    let binding = { instanceId: orgId, ticketId: query.ticketId, assignmentId: query.assignmentId };
+    const seen = new Set();
+    while (!seen.has(binding.instanceId)) {
+      seen.add(binding.instanceId);
+      const item = this.instance(binding.instanceId), { child, generation } = item;
+      this.#checkOwner(item, child, generation);
+      const ticket = this.#ownerTicket(binding.instanceId, binding.ticketId);
+      const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1);
+      if (!liveTicket(ticket) || assignment?.id !== binding.assignmentId || !workRef || hub?.materialWorkRef(binding) !== workRef)
+        throw denied();
+      const targets = ticket.joinBarrier?.filter(t => t.repoId === repoId &&
+        (query.prNumber ? t.prNumber === query.prNumber : t.baseRef === query.baseRef)) ?? [];
+      if (review && !review.decision && targets.length === 1) {
+        const { prNumber } = targets[0];
+        const verified = await item.peer.call('authorizeRelease', { ticketId: ticket.id, assignmentId: assignment.id,
+          reviewId: review.id, action, target: { repoId, prNumber } }, 65000);
+        this.#checkOwner(item, child, generation);
+        const current = this.#ownerTicket(binding.instanceId, ticket.id);
+        const active = latestAssignment(current), latest = active?.resultReviews?.at(-1), record = latest?.verification;
+        const receipt = record?.verifiedGateReceipts?.find(row => row.repoId === repoId && row.prNumber === prNumber);
+        const observed = record?.observation.candidates?.find(c => c.target.repoId === repoId && c.target.prNumber === prNumber);
+        if (!liveTicket(current) || current.decisionId !== ticket.decisionId || active?.id !== assignment.id ||
+            latest?.id !== review.id || latest.decision || record?.revision !== latest.verificationRevision ||
+            !receipt?.verified || !receipt.evidenceDigest || receipt.queryDigest !== record.queryDigest ||
+            !isDeepStrictEqual(candidateBinding(receipt), verified) || !observed ||
+            (action === 'deploy' ? !revision || observed.mergedCommit?.sha !== revision : !!observed.mergedCommit)) throw denied();
+        const matterId = hub.materialScope(workRef)?.matterId;
+        const approval = this.#approval({ workRef, matterId, repository, ...verified, prNumber, action });
+        if (!approval || !isDeepStrictEqual(approval, observed.explicitReleaseApproval)) throw denied();
+        const common = { workRef, action, targetRef, prNumber, revision };
+        return { allowed: true, verifiedGateReceipt: { ...receipt, ...common },
+          humanReleaseGrant: { ...verified, ...common, authorized: true, userId: approval.userId } };
+      }
+      const edge = ticket.mandate?.basis?.delegation;
+      if (!edge || !item.config.allowedParents.includes(edge.parentInstanceId) ||
+          this.#ownerTicket(edge.parentInstanceId, edge.parentTicketId).decisionId !== edge.parentDecisionId) throw denied();
+      binding = { instanceId: edge.parentInstanceId, ticketId: edge.parentTicketId, assignmentId: edge.parentAssignmentId };
+    }
+    throw denied();
+  }
+
+  async #githubSubscriptions(item, start) {
+    const previous = item.unsubscribeGithub;
+    item.unsubscribeGithub = undefined;
+    const token = item.githubSubscriptionToken = Symbol();
+    const { child, generation, config: { instanceId, stateDir } } = item;
+    const isCurrent = () => !this.closing && this.instances.get(instanceId) === item && item.child === child &&
+      item.githubSubscriptionToken === token && item.generation === generation && item.phase === 'running' && !item.cleanupPending;
+    const switching = Promise.withResolvers();
+    item.githubSwitching = switching.promise;
+    try {
+      await previous?.();
+      if (start && isCurrent()) item.unsubscribeGithub = this.workspaceRuntime?.subscribeGithubRepositories?.({
+        instanceId, stateDir, orgTree: () => this.#orgTree(), isCurrent,
+        notificationIdentity: () => item.githubNotificationIdentity,
+        deliverGithubNotification: async input => {
+          if (!isCurrent()) return { ok: false };
+          try {
+            const result = await item.peer.call('deliverGithubNotification', input, 120_000);
+            if (!isCurrent()) return { ok: false };
+            return result === true || result?.ok === true ? { ok: true }
+              : { ok: false, permanent: result?.permanent === true, error: '部门暂时未收到这条通知。' };
+          } catch { return { ok: false, error: '部门暂时无法接收通知。' }; }
+        },
+      });
+    } finally {
+      if (item.githubSubscriptionToken === token) item.githubSwitching = undefined;
+      switching.resolve();
+    }
+  }
+
+  async #syncGithubSettings(item, request, response) {
+    if (this.closing || !(response?.status >= 200 && response.status < 300)) return;
+    const path = request.path?.split('?', 1)[0];
+    if (!/^(?:settings|github)(?:\/|$)/.test(path)) return;
+    const job = path === 'github/connection' && response.body?.job;
+    // Connection setup returns before Settings.save. The status read (or
+    // offline owner's final idle check) observes the durable connection.
+    if (job && ['checking', 'saving'].includes(job.status)) return;
+    if (['GET', 'HEAD'].includes(request.method) && (job?.status !== 'connected' ||
+        job.id && item.syncedGithubJob === job.id)) return;
+    await this.syncRepoRegistry();
+    if (item.phase === 'running') await this.#githubSubscriptions(item, true);
+    item.syncedGithubJob = job?.status === 'connected' ? job.id : undefined;
+  }
+
+  #ticketWorkspaces(item, generation, child) {
+    const { instanceId } = item.config;
+    const current = () => item.generation === generation && item.child === child && this.instances.get(instanceId) === item;
+    // A child can replay a committed publication after losing its IPC reply,
+    // before any department has requested a fresh checkout on this host.
+    const openAllocator = (runtime, WorkspaceAllocator) => {
+      if (this.workspaceAllocator) return this.workspaceAllocator;
+      const pool = runtime?.warmSlotPool;
+      if (!pool || pool.store !== runtime.workspaceHub) throw new Error('项目工作目录尚未就绪，请稍后再试。');
+      pool.env = childEnvironment();
+      pool.maxSlots = Math.max(6, ...[...this.instances.values()].map(i => i.config.maxWorkers ?? 0));
+      this.workspaceAllocator = new WorkspaceAllocator({ pool, queueTimeoutMs: 120_000 });
+      return this.workspaceAllocator;
+    };
+    return {
+      prepareTicketWorkspace: async (input, signal) => {
+        const scope = { instanceId, ticketId: input.ticketId };
+        const revisions = this.launchLock.revisions(scope);
+        const check = () => {
+          signal.throwIfAborted();
+          if (!current() || this.closing || !['starting', 'running'].includes(item.phase) ||
+              this.capabilityHolds.get(instanceId)?.frozen || this.topologyTransitions.has(instanceId))
+            throw new Error('组织正在停止或更改设置，请稍后再试。');
+          this.operationStops?.check(instanceId, input.ticketId);
+          const live = this.launchLock.revisions(scope);
+          if (!live.notPausedOrStopped || !isDeepStrictEqual(live, revisions))
+            throw new Error('这张工单已暂停或重新开始，请重新打开任务。');
+        };
+        check();
+        const runtime = this.workspaceRuntime;
+        if (!runtime?.workspaceHub && runtime?.openWorkspaceHub) runtime.openWorkspaceHub();
+        let binding;
+        if (runtime?.workspaceHub) {
+          const { WorkspaceAllocator, resolveTicketWorkspace } = await import('./slot-workspace-mount.mjs');
+          check();
+          const topology = () => nativeHash(item.config.allowedParents);
+          const capabilities = () => nativeHash(item.config.workerTools);
+          const topologyRevision = topology(), capabilityRevision = capabilities();
+          binding = await resolveTicketWorkspace({ runtime, input, instances: this.instances, config: item.config, signal,
+            getBroker: () => this.#openRepoService(instanceId),
+            authority: { ...revisions, checkPermit: () => {
+              check();
+              return topologyRevision === topology() && capabilityRevision === capabilities();
+            } } });
+          check();
+          if (!this.verifyHostAttestedConstraints({ stage: 'dispatch', ...scope, assignmentId: input.assignmentId }))
+            throw new Error('无法核实必须使用的原件，请先核对任务要求。');
+          if (!binding.managed) return binding;
+          openAllocator(runtime, WorkspaceAllocator);
+        }
+        if (!this.workspaceAllocator) throw new Error('项目工作目录尚未就绪，请稍后再试。');
+        const request = { ...input, ...binding, instanceId,
+          env: { ...input.environment, GIT_CEILING_DIRECTORIES: this.#workspaceEnvironment(item).GIT_CEILING_DIRECTORIES },
+          onQueueWait: ({ position, waitedMs }) => this.event(item, 'workspace-wait', {
+            title: '等待工作目录', ticketId: input.ticketId, assignmentId: input.assignmentId, position, waitedMs,
+          }) };
+        const result = await this.workspaceAllocator.prepareTicketWorkspace(request, signal);
+        try { check(); }
+        catch (error) {
+          await this.workspaceAllocator.releaseTicketWorkspace({ ...request, saveWipEpoch: Date.now() });
+          throw error;
+        }
+        return result;
+      },
+      releaseTicketWorkspace: async input => {
+        if (!current()) throw new Error('组织已经重新启动，不能归还其他任务的目录。');
+        if (!this.workspaceAllocator && ['commit', 'discard'].includes(input.publication) && this.workspaceRuntime) {
+          const { WorkspaceAllocator } = await import('./slot-workspace-mount.mjs');
+          if (!current() || this.closing) throw new Error('组织正在停止，请稍后再试。');
+          if (!this.workspaceRuntime.workspaceHub) this.workspaceRuntime.openWorkspaceHub();
+          openAllocator(this.workspaceRuntime, WorkspaceAllocator);
+        }
+        const allocator = this.workspaceAllocator;
+        if (input.publication !== undefined) {
+          if (!allocator || !input.assignmentId || !input.ticketId || !input.ticketDir || !input.workRef)
+            throw new Error('无法确认要交付的工单和仓库。');
+          const request = { instanceId, ticketId: input.ticketId, assignmentId: input.assignmentId, ticketDir: input.ticketDir,
+            workRef: input.workRef, candidateId: input.candidateId };
+          switch (input.publication) {
+            case 'stage': {
+              if (this.closing || !['starting', 'running'].includes(item.phase) || this.topologyTransitions.has(instanceId))
+                throw new Error('组织正在停止或更改设置，请稍后再试。');
+              this.operationStops?.check(instanceId, input.ticketId);
+              const staged = await allocator.stageTicketWorkspacePublication(request);
+              if (!current()) {
+                await allocator.discardTicketWorkspacePublication(staged);
+                throw new Error('组织已经重新启动，请重新提交。');
+              }
+              return { managed: true, candidateId: staged.candidateId };
+            }
+            case 'commit': {
+              const result = await allocator.commitTicketWorkspacePublication({ ...request, keepMounted: input.keepMounted === true });
+              if (result.managed) await this.#finalizeReport(item, request);
+              return result;
+            }
+            case 'discard': return allocator.discardTicketWorkspacePublication(request);
+            default: throw new Error('无法确认这次仓库操作。');
+          }
+        }
+        const result = await allocator?.releaseTicketWorkspace({ ...input, instanceId });
+        if (result?.managed && input.outcome === 'completed')
+          await this.#finalizeReport(item, { ticketId: input.ticketId, assignmentId: input.assignmentId });
+        return { managed: !!result?.managed };
+      },
+    };
+  }
+
+  async #finalizeReport(item, { ticketId, assignmentId, workRef }) {
+    const { instanceId, stateDir } = item.config;
+    if (!ticketId || !assignmentId || !existsSync(join(stateDir, 'task-files.json'))) return;
+    if (!this.#materials() && this.workspaceProtocol) this.workspaceRuntime?.openWorkspaceHub?.();
+    const hub = this.#materials();
+    if (!hub?.finalizeReportedArtifacts) return;
+    if (!workRef) workRef = hub.materialWorkRef?.({ instanceId, ticketId, assignmentId });
+    if (!workRef) {
+      const { reportedWorkRef } = await import('./slot-workspace-mount.mjs');
+      workRef = reportedWorkRef(item.config, this.instances, ticketId, assignmentId);
+      if (workRef) hub.bindMaterialWork({ instanceId, ticketId, assignmentId, workRef });
+    }
+    if (workRef) {
+      const binding = { instanceId, ticketId, assignmentId, workRef };
+      const authority = this.#management?.materialAuthority?.(binding);
+      if (authority?.then) throw new Error('暂时无法核实资料权限。');
+      hub.finalizeReportedArtifacts({ ...binding, stateDir, materialVisibility: authority?.materialVisibility ?? authority?.visibility });
+    }
+  }
+
   #forkOwner(item, prefix = '') {
     let stdout, stderr;
     try {
+      ensureWorkspaceBoundary(item.config.workspace);
       stdout = openSync(join(item.config.stateDir, prefix + 'stdout.log'), 'a');
       stderr = openSync(join(item.config.stateDir, prefix + 'stderr.log'), 'a');
+      const policy = !prefix && this.childPolicy;
       const child = fork(this.entry, [], { cwd: item.config.workspace, execPath: process.execPath, execArgv: [],
-        windowsHide: true, stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'advanced', env: childEnvironment() });
+        windowsHide: true, stdio: ['ignore', stdout, stderr, 'ipc', ...(policy ? ['pipe'] : [])], serialization: 'advanced',
+        env: { ...this.#workspaceEnvironment(item), ...(this.workspaceProtocol && { SUPERJARVIS_WORKSPACE_PROTOCOL: '1' }),
+          ...(this.workspaceProtocol && this.workspaceRuntime?.recordWorkspaceOrigin && { SUPERJARVIS_WORKSPACE_ORIGIN: '1' }),
+          ...(!prefix && this.workspaceRuntime?.subscribeGithubRepositories && { SUPERJARVIS_GITHUB_COLLECTOR: '1' }) } });
       // A verified root keeps its original child through promotion. A new
       // fork always gets its own timestamp, even when the OS reuses a PID.
-      if (child.pid) this.#spawnTimes.set(child, new Date().toISOString());
+      if (child.pid) {
+        this.#spawnTimes.set(child, new Date().toISOString());
+        if (policy) this.#policyPipe(item, child, item.generation, child.stdio[4]);
+      }
       return child;
     } finally { if (stdout !== undefined) closeSync(stdout); if (stderr !== undefined) closeSync(stderr); }
   }
@@ -1559,7 +3395,9 @@ export class ProcessManager {
   }
   #businessConfig(item) {
     const hold = this.capabilityHolds.get(item.config.instanceId);
-    return { ...item.config, pullProtocol: this.pullProtocol, operationProtocol: 2, modelVerification: !!this.modelVerification,
+    return { ...item.config, workerSkills: canonicalSkills(item.config.workerSkills),
+      pullProtocol: this.pullProtocol, operationProtocol: 2, modelVerification: !!this.modelVerification,
+      ...(this.childPolicy && { policyProtocol: 1, materialProtocol: this.workspaceProtocol || this.materialGrants ? 1 : 0 }),
       lockRoot: this.rootDir, delegationLimits: delegationLimits(this.instances, item.config), ...(hold && { capabilityHold: { ...hold } }) };
   }
   // Start the actual business child, but do not give it host execution or
@@ -1611,6 +3449,7 @@ export class ProcessManager {
       // settings before telling the watchdog the root has finished startup.
       owner.execution = result.execution;
       await Promise.race([interrupted, verifyExecution?.(owner.execution)]);
+      await Promise.race([interrupted, this.#checkStartup(item, result)]);
       if (this.closing || owner.ended || peer.closed || !child.connected) throw new Error('Verification owner exited');
       item.phase = 'running';
       this.finishStartup(item, 'ready');
@@ -1746,6 +3585,25 @@ export class ProcessManager {
       item.error = error.message; this.event(item, 'initialization-failed'); throw error;
     }
     bridge.setCapabilityHold?.(this.capabilityHolds.get(item.config.instanceId));
+    const githubReady = Promise.withResolvers();
+    // Wait for the running source to identify itself before subscribing.
+    item.githubNotificationIdentity = { accountLogin: '', repoSlug: '' };
+    const transfers = new Map();
+    child.once('disconnect', () => {
+      for (const controller of transfers.values()) controller.abort();
+      transfers.clear();
+    });
+    const transfer = async (id, timeout, run) => {
+      if (!id || typeof id !== 'string' || transfers.has(id)) throw new Error('这次材料请求无效或正在处理中。');
+      const controller = new AbortController();
+      transfers.set(id, controller);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]);
+      try {
+        const value = await run(signal);
+        signal.throwIfAborted();
+        return value;
+      } finally { transfers.delete(id); }
+    };
     item.peer = new ProcessPeer(child, {
       'session.run': input => {
         if (item.generation !== generation || !['starting', 'running'].includes(item.phase)) throw new Error('Instance generation is no longer active');
@@ -1763,7 +3621,64 @@ export class ProcessManager {
         return bridge.preparationReceipt?.(input) ?? null;
       },
       'delegation.catalog': () => this.delegationCatalog(item, generation),
+      cancelMaterial: ({ id }) => {
+        transfers.get(id)?.abort();
+        this.#supplyReceipts.get(child)?.delete(id);
+      },
+      executeSupplyAction: async action => {
+        if (this.closing || action?.instanceId !== item.config.instanceId || item.generation !== generation ||
+            item.child !== child || item.phase !== 'running') throw new Error('部门已停止，请重新确认补交请求。');
+        const result = await transfer(action.id, 60000, signal => this.executeSupplyAction(action, signal));
+        this.#checkOwner(item, child, generation);
+        let receipts = this.#supplyReceipts.get(child);
+        if (!receipts) this.#supplyReceipts.set(child, receipts = new Map());
+        receipts.set(action.id, { action, size: result.size, sha256: result.sha256 });
+        const timer = setTimeout(() => receipts.delete(action.id), 60000);
+        timer.unref();
+        return result;
+      },
+      resumeCopy: input => {
+        const access = this.materialGrants;
+        const check = () => {
+          this.#checkOwner(item, child, generation);
+          if (!access || access !== this.materialGrants || input.receiver !== item.config.instanceId)
+            throw new Error('这份资料的读取权限已经变化。');
+        };
+        check();
+        const { receiver, ticketId, assignmentId, artifacts, deadline } = input;
+        const now = Date.now();
+        const remaining = Number.isSafeInteger(deadline) ? Math.min(590000, deadline - now) : 0;
+        if (!Number.isSafeInteger(remaining) || remaining < 1) throw new Error('交接时间已用完。');
+        return transfer(input.id, remaining, signal =>
+          access.resumeCopy({ receiver, ticketId, assignmentId, artifacts, deadline: now + remaining, check, signal }));
+      },
+      observeStage: input => this.#observeStage(item, child, generation, input),
+      beforeRelease: input => this.#releaseRemote(item, child, generation, input),
+      readRepositoryPull: input => this.#readRepositoryPull(item, generation, child, input),
+      'workspace.recordOrigin': ({ triggerId, ticketId, assignmentId }) => {
+        if (!this.workspaceProtocol || this.closing || item.generation !== generation || item.child !== child ||
+            !['starting', 'running'].includes(item.phase)) throw new Error('组织已停止，请重新打开任务。');
+        return this.workspaceRuntime?.recordWorkspaceOrigin(item.config, triggerId,
+          ticketId && assignmentId ? { ticketId, assignmentId } : undefined);
+      },
       'delegation.inspect': input => this.inspectDelegation(item, generation, input?.githubSourceVersion === 1),
+      'githubNotifications.mode': async input => {
+        if (this.closing || item.generation !== generation || item.child !== child ||
+            !['starting', 'running'].includes(item.phase) || item.cleanupPending) throw new Error('组织正在停止。');
+        // A polling decision can arrive before initialization returns. Wait
+        // for the actual subscription instead of guessing during startup.
+        if (input?.accountLogin !== undefined || input?.repoSlug !== undefined) {
+          item.githubNotificationIdentity = {
+            accountLogin: typeof input.accountLogin === 'string' ? input.accountLogin.toLowerCase() : '',
+            repoSlug: typeof input.repoSlug === 'string' ? input.repoSlug.toLowerCase() : '',
+          };
+        }
+        await githubReady.promise;
+        if (item.githubSwitching) await item.githubSwitching;
+        if (this.closing || item.generation !== generation || item.child !== child ||
+            item.phase !== 'running' || item.cleanupPending) throw new Error('组织正在停止。');
+        return item.unsubscribeGithub?.isManaged?.() === true;
+      },
       'taskMaterials.stop': input => {
         if (item.generation !== generation || item.child !== child) throw new Error('Obsolete stop owner');
         return this.operationStops.change(item.config.instanceId, input, ticket => this.operationPermits.revoke(item, ticket));
@@ -1802,14 +3717,26 @@ export class ProcessManager {
       'taskMaterials': async input => {
         if (item.generation !== generation || item.child !== child || !['starting', 'running'].includes(item.phase))
           throw new Error('Instance generation is no longer active');
-        if (this.taskMaterials) return this.taskMaterials(input);
+        let codeCoordinates;
+        const originTriggerId = input.workspaceOrigin?.originTriggerId ?? input.ticket?.originTriggerId;
+        if (this.workspaceProtocol && this.workspaceRuntime && originTriggerId?.startsWith('jarvis:')) {
+          if (!this.workspaceRuntime.workspaceHub) this.workspaceRuntime.openWorkspaceHub?.();
+          const { handoffForTicket } = await import('./slot-workspace-mount.mjs');
+          if (item.generation !== generation || item.child !== child || this.closing) throw new Error('组织正在停止。');
+          codeCoordinates = handoffForTicket(this.workspaceRuntime, item.config, input, this.#orgTree(), this.instances);
+        }
+        const handoff = codeCoordinates ? { codeCoordinates } : {};
+        if (input.codeCoordinatesOnly) return { requirements: [], facts: [], ...handoff };
+        if (this.taskMaterials) {
+          const bundle = await this.taskMaterials(input);
+          return bundle && codeCoordinates ? { ...bundle, ...handoff } : bundle;
+        }
         // A host without an external material adapter must still distinguish
         // an explicit no-prerequisite contract from an unavailable adapter.
         // Declared prerequisites remain fail-closed because no local fact can
         // attest them here.
         const requirements = Array.isArray(input?.declaredRequirements) ? input.declaredRequirements : [];
-        if (!requirements.length) return { requirements: [], facts: [] };
-        return { requirements, facts: [] };
+        return { requirements, facts: [], ...handoff };
       },
       'businessEvidence': async input => {
         const current = () => item.generation === generation && item.child === child && item.config.instanceId === 'root'
@@ -1846,10 +3773,18 @@ export class ProcessManager {
     });
     try {
       const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
+      if (this.childPolicy) {
+        item.pullProtocol = this.pullProtocol;
+        item.operationProtocol = 2;
+      }
       item.native = this.nativeFactory(item.config, item.peer, { adoption, operationGate: this.operationPermits.gate(item, generation),
+        reportCommitted: report => this.#finalizeReport(item, report),
+        ...(this.workspaceProtocol && { workspaceAllocator: this.#ticketWorkspaces(item, generation, child),
+          dataRoot: this.workspaceRuntime?.workspaceHub?.dataRoot ?? this.workspaceAllocator?.store?.dataRoot }),
         capabilityHold: this.capabilityHolds.get(item.config.instanceId),
         isCurrent: () => item.generation === generation && item.child === child && ['starting', 'running', 'stopping'].includes(item.phase) });
     } catch (error) {
+      githubReady.resolve();
       item.peer.close(); child.on('error', () => {}); child.kill(); item.child = null; item.phase = 'failed';
       item.error = error.message; this.finishStartup(item, 'failed');
       await Promise.resolve(bridge.close()).catch(() => {}); item.bridge = null; throw error;
@@ -1871,7 +3806,15 @@ export class ProcessManager {
         }
         const native = item.native;
         const suspension = this.suspendParticipant(item, 'Instance process exited');
-        Promise.allSettled([suspension, Promise.resolve().then(() => bridge.close()), Promise.resolve().then(() => native?.close())]).then(results => {
+        const closeNative = async () => {
+          try {
+            try { if (item.child === child) await this.#githubSubscriptions(item, false); }
+            finally { await native?.close(); }
+          } finally {
+            if (item.child === child) await this.workspaceAllocator?.releaseInstance?.(item.config.instanceId);
+          }
+        };
+        Promise.allSettled([suspension, Promise.resolve().then(() => bridge.close()), closeNative()]).then(results => {
           if (item.child === child) {
             const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
             item.child = null; item.peer = null;
@@ -1900,6 +3843,13 @@ export class ProcessManager {
       item.pullProtocol = result.pullProtocol;
       item.operationProtocol = result.operationProtocol;
       item.peer.historyIndexVersion = result.historyIndexVersion;
+      const startingPeer = item.peer;
+      await this.#checkStartup(item, result);
+      guard?.();
+      if (this.closing || this.instances.get(item.config.instanceId) !== item || item.child !== child ||
+          item.generation !== generation || item.phase !== 'starting' || item.stopEpoch !== stopEpoch ||
+          item.peer !== startingPeer || startingPeer.closed || !child.connected || child.exitCode !== null)
+        throw new Error('启动检查期间部门已停止或重新启动。');
       item.phase = 'running'; this.record();
       const participant = this.lifecycleParticipants.get(item.config.instanceId);
       if (participant) {
@@ -1907,6 +3857,9 @@ export class ProcessManager {
         await participant.resumeInstance({ runtimeId: this.lifecycleOwnerId, generation, isCurrent });
         if (!isCurrent()) throw new Error('Instance changed while resuming its lifecycle participant');
       }
+      await this.syncRepoRegistry();
+      await this.#githubSubscriptions(item, true);
+      githubReady.resolve();
       this.finishStartup(item, result.ready === false ? 'blocked' : 'ready');
       if (result.ready !== false) this.event(item, 'ready');
       // The owner must persist a confirmed run before its last restart/Worker
@@ -1916,6 +3869,7 @@ export class ProcessManager {
       this.scheduleBusinessIdle(item);
       return this.status();
     } catch (error) {
+      githubReady.resolve();
       item.error = error.message;
       if (item.startup?.state !== 'cancelling') this.finishStartup(item, 'failed');
       try { await this.stopInstance(item, { preserveDepartmentWaits: true, suspendInFlight: true }); } catch (cleanup) { error.message += `; Cleanup pending: ${cleanup.message}`; }
@@ -2279,9 +4233,44 @@ export class ProcessManager {
       }, { kind: 'management', queue: true });
     } else if (result === undefined) {
       current(target, targetGeneration);
+      if (request.operation === 'submit') {
+        const healthInspector = this.healthInspector?.checkDispatch ? this.healthInspector : this.#defaultHealth;
+        const revision = this.configurationRevision, parent = source.config, child = target.config;
+        const getScope = await this.#dispatchScope(source, target, request);
+        guard();
+        current(target, targetGeneration, targetPeer);
+        const scope = getScope();
+        const health = await healthInspector.checkDispatch({ source, target, request, ...scope });
+        if (!health.ok) throw new Error(health.message);
+        guard();
+        current(target, targetGeneration, targetPeer);
+        if (revision !== this.configurationRevision || parent !== source.config || child !== target.config ||
+            targetPeer.closed || target.cleanupPending || target.executionHeld || target.error ||
+            target.startup && (target.startup.state !== 'ready' || target.startup.generation !== targetGeneration) ||
+            !isDeepStrictEqual(scope, getScope()))
+          throw new Error('部门或仓库权限已变化，请重新确认后再派工。');
+        const binding = { instanceId: sourceId, ticketId: request.parentTicketId, assignmentId: request.parentAssignmentId };
+        const hub = this.#materials();
+        if (scope.workRef) hub?.bindMaterialWork?.({ ...binding, workRef: scope.workRef });
+        this.#grantReceiver(hub, binding);
+        if (!this.verifyHostAttestedConstraints({ stage: 'dispatch', instanceId: sourceId,
+          ticketId: request.parentTicketId, assignmentId: request.parentAssignmentId }))
+          throw new Error('无法核实必须使用的原件，请核对任务要求后再派工。');
+      }
       result = await (control ? targetPeer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000)
         : target.native ? target.native.wire.call('delegation', { sourceInstanceId: sourceId, request }) : targetPeer.call('delegation', { sourceInstanceId: sourceId, request }));
       current(target, targetGeneration, targetPeer);
+      if (result?.ticketId && result.assignmentId && request.operation === 'submit') {
+        const hub = this.#materials();
+        const workRef = hub?.materialWorkRef?.({ instanceId: sourceId, ticketId: request.parentTicketId,
+          assignmentId: request.parentAssignmentId });
+        if (workRef && result.parentTicketId === request.parentTicketId && result.delegationId === request.delegationId &&
+            result.childInstanceId === request.targetInstanceId) {
+          const binding = { instanceId: result.childInstanceId, ticketId: result.ticketId, assignmentId: result.assignmentId };
+          hub.bindMaterialWork({ ...binding, workRef });
+          this.#grantReceiver(hub, binding, true);
+        }
+      }
     }
     if (managementOwner) {
       if (source.management !== managementOwner || managementOwner.ended) throw new Error('Delegation cleanup owner changed');
@@ -2326,7 +4315,43 @@ export class ProcessManager {
   chat(id, input, options) { return this.conversationCall(id, 'chat', input, options); }
   conversation(id, { generation, ...input } = {}) { return this.conversationCall(id, 'conversation', input, { generation }); }
   feedback(id, input, options) { return this.conversationCall(id, 'feedback', input, options); }
-  gateway(id, input, options) { return this.conversationCall(id, 'gateway', input, options); }
+  // Resolve the grant against the durable owning command and the current
+  // execution, including when the corresponding business process is offline.
+  workspaceExportOwner(id, workRef, conversationId) {
+    const item = this.instances.get(id);
+    if (!item || this.executionHeld || this.closing) return;
+    const read = (name, query) => {
+      const file = join(item.config.stateDir, name);
+      if (!existsSync(file) || realpathSync.native(file) !== file) return;
+      const db = new DatabaseSync(file, { readOnly: true });
+      try { db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF'); return query(db); }
+      finally { db.close(); }
+    };
+    const row = read('jarvis-gateway.sqlite', db => db.prepare(`SELECT w.value AS link, c.value AS command
+      FROM work_links w JOIN commands c ON w.command_id=c.id WHERE w.work_ref=? AND c.transport!='rejected'`).get(workRef));
+    if (!row) return;
+    const link = JSON.parse(row.link), command = JSON.parse(row.command);
+    if (link.workRef !== workRef || link.conversationId !== conversationId || link.commandId !== command.id ||
+        command.operation !== 'new' || command.workRef !== workRef || command.origin.source !== 'user' ||
+        command.origin.conversationId !== conversationId || !link.ticketId) return;
+    const record = read('orchestrator.sqlite', db => db.prepare('SELECT value FROM ticket WHERE id=?').get(link.ticketId));
+    if (!record) return;
+    const ticket = JSON.parse(record.value), assignment = latestAssignment(ticket);
+    if (!liveTicket(ticket) || ticket.cancellation || ticket.origin.triggerId !== command.triggerId ||
+        ticket.id !== link.ticketId || !assignment || assignment.state === 'ended') return;
+    return { commandId: command.id, userMessageId: command.origin.userMessageId, ticketId: ticket.id, assignmentId: assignment.id };
+  }
+  async gateway(id, input, options) {
+    const runtime = this.workspaceProtocol && this.workspaceRuntime;
+    const capture = runtime?.recordWorkspaceOrigin && input?.operation === 'submit' &&
+      input.input?.operation === 'new' && input.origin?.source === 'user';
+    const config = capture && this.ready(id).config;
+    if (capture) input = runtime.captureWorkspaceOrder(config, input);
+    const result = await this.conversationCall(id, 'gateway', input, options);
+    if (capture && result?.commandId && ['queued', 'replayed'].includes(result.status))
+      await runtime.recordWorkspaceOrigin(config, 'jarvis:' + result.commandId);
+    return result;
+  }
   stopChat(id, input, options) { return this.conversationCall(id, 'stopChat', input, options); }
   #observing = new WeakMap();
   #stateReads = new WeakMap();
@@ -2404,10 +4429,15 @@ export class ProcessManager {
     const result = this.exclusive(item, async () => {
       signal?.throwIfAborted();
       guard?.();
-      if (item.phase !== 'running') return this.manageStopped(item, request, { inspection: inspect, revision, purpose, signal, guard });
-      const peer = item.peer, native = item.native, generation = item.generation;
-      const value = await (native ? native.wire.call('management', request, signal) : peer.call('management', request, undefined, signal));
-      if (item.peer !== peer || item.generation !== generation || item.phase !== 'running') throw new Error('Instance changed while managing configuration');
+      let value;
+      if (item.phase !== 'running') {
+        value = await this.manageStopped(item, request, { inspection: inspect, revision, purpose, signal, guard });
+      } else {
+        const { peer, native, generation } = item;
+        value = await (native ? native.wire.call('management', request, signal) : peer.call('management', request, undefined, signal));
+        if (item.peer !== peer || item.generation !== generation || item.phase !== 'running') throw new Error('Instance changed while managing configuration');
+      }
+      await this.#syncGithubSettings(item, request, value);
       return value;
     }, { kind: 'management', queue: true });
     if (!share) return result;
@@ -2511,6 +4541,10 @@ export class ProcessManager {
         return response;
       }
     }
+    const snapshot = await cachedManagementSnapshot(this, item, request, { inspection, revision, purpose, signal, guard });
+    if (snapshot) return snapshot;
+    signal?.throwIfAborted();
+    guard?.();
     const owner = await this.managementOwner(item);
     clearTimeout(owner.idleTimer);
     const pathname = typeof request?.path === 'string' ? request.path.split('?', 1)[0] : undefined;
@@ -2629,6 +4663,7 @@ export class ProcessManager {
     }
     owner.connectionMisses = 0;
     owner.connectionPending = ['checking', 'saving'].includes(check.body?.job?.status);
+    if (!owner.connectionPending) await this.#syncGithubSettings(item, { method: 'GET', path: 'github/connection' }, check);
     return !owner.connectionPending;
   }
   idleManagement(item, owner) {
@@ -2940,6 +4975,7 @@ export class ProcessManager {
     const child = item.child;
     const bridge = item.bridge;
     await Promise.all([
+      attempt(() => this.#githubSubscriptions(item, false)),
       attempt(() => this.githubDrafts.revoke(item, undefined,
         (owner, request) => this.#revokeOfflineDraft(owner, request, item))),
       attempt(() => item.nativeStopping),
@@ -2980,6 +5016,7 @@ export class ProcessManager {
     if (!item.child) {
       if (item.bridge && await attempt(() => item.bridge.close())) item.bridge = null;
       if (item.native && await attempt(() => item.native.close())) item.native = null;
+      await attempt(() => this.workspaceAllocator?.releaseInstance?.(item.config.instanceId));
       if (!item.pendingManagementCleanup) await attempt(() => this.drainStoredDelegations(item, { preserveDepartmentWaits, suspendInFlight }));
     }
     if (failures.length || item.child || item.bridge || item.native || item.management || item.pendingManagementCleanup) {
@@ -3048,6 +5085,14 @@ export class ProcessManager {
             suspendInFlight: !explicitCancel,
           });
         } catch (error) { errors.push(error); }
+      }
+      try {
+        await this.workspaceAllocator?.close?.();
+        if (!this.workspaceAllocator?.close) this.workspaceRuntime?.warmSlotPool?.close();
+      } catch (error) { errors.push(error); }
+      for (const [orgId, service] of this.#repoServices) {
+        try { await (await service).close(); this.#repoServices.delete(orgId); }
+        catch (error) { errors.push(error); }
       }
       if (errors.length) throw new AggregateError(errors, errors.map(error => error.message).join('; '));
       this.launchLock?.close(); this.launchLock = undefined;

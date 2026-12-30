@@ -1,8 +1,10 @@
 import { GatewayDelivery } from './gateway-delivery.mjs';
 import { UserError } from '../config.mjs';
 import { createHash } from 'node:crypto';
-import { isTerminalWork, reviewFailureStates, ticketFailureRef } from '../../lib/jarvis-gateway.js';
+import { AutonomySchema, isTerminalWork, reviewFailureStates, ticketFailureRef } from '../../lib/jarvis-gateway.js';
+import { materialDispatch } from './matter-control.mjs';
 import { OrganizationGateway } from './organization-gateway.mjs';
+import { ensureWorkMatterLinks, projectWorkMatterIds } from './work-matter-ledger.mjs';
 import { canVerifyResearchSource } from '../../lib/process-runtime.js';
 import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
@@ -28,6 +30,19 @@ function workReceipt(result, origin, operation) {
 function committedMatterMetadata(previous, metadata) {
   if (!previous) return metadata;
   return { ...matterReceiptMetadata(previous), ...(previous.matterTitleTruncated && { matterTitleTruncated: true }) };
+}
+
+// The local reservation records human:false. The strict owner IPC derives
+// the same identity from source and the sealed grant, and rejects extra keys.
+// Older reservations may lack the local marker. Never coerce a human origin.
+function machineOrigin(value) {
+  if (value?.source !== 'background' || value.human !== undefined && value.human !== false) return;
+  const { human, ...origin } = value;
+  const proof = AutonomySchema.safeParse(origin.autonomy);
+  if (!proof.success || origin.selectedWorkRef !== proof.data.workRef ||
+      origin.userMessageId !== `matter-autonomy:${proof.data.matterId}:${proof.data.batchId}` ||
+      !origin.conversationId || !origin.sessionId || !Number.isSafeInteger(origin.generation)) return;
+  return origin;
 }
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
@@ -81,7 +96,7 @@ export function notificationText(delivery) {
 }
 const request = { type: 'object', additionalProperties: false, required: ['quote', 'summary'],
   properties: { quote: { type: 'string', minLength: 1, maxLength: 20000 }, summary: { type: 'string', minLength: 1, maxLength: 500 },
-    question: { type: 'string', minLength: 1, maxLength: 2000, description: '若本轮先向用户列选项求决定，在new或append中填写完整问题及选项；程序把它与实际回执绑定并展示。不要只在普通回复里提出未关联的工单问题。' } } };
+    question: { type: 'string', minLength: 1, maxLength: 2000, description: '需要用户先选方案时，在 new 或 append 中填写完整问题及选项。程序会将问题显示在对应任务中，请勿只在普通回复里提问。' } } };
 const queryParameters = { type: 'object', additionalProperties: false, required: ['operation'], properties: {
   operation: { type: 'string', enum: ['search', 'get'] }, query: { type: 'string', maxLength: 300 },
   cursor: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 20 }, workRef: { type: 'string', minLength: 1 },
@@ -90,7 +105,7 @@ const submitParameters = { type: 'object', additionalProperties: false, required
   operation: { type: 'string', enum: ['new', 'append', 'answer', 'stop'] }, request,
   matterTitle: { type: 'string', minLength: 1, maxLength: 60, description: '新交办时的精炼短标题（8-25字，概括核心目标；不要照抄用户的“去问一下/好的/开始”等口语短句）' },
   projectId: { type: 'string', minLength: 1, maxLength: 48, description: '所属项目 ID（对照系统提示词中的项目列表填写，如 ttjf；不属于任何项目时省略）' },
-  workKind: { type: 'string', enum: [...MATTER_KINDS], description: '仅做只读询问/查进展/核对现状（不新增需求也不改代码）时填 inquiry；正式开发、修复或交付任务填 task（默认）' },
+  workKind: { type: 'string', enum: [...MATTER_KINDS], description: '只查进展、核对现状且不新增需求或改代码时填 inquiry。正式开发、修复或交付任务填 task（默认）。' },
   targetToken: { type: 'string', minLength: 1 }, questionToken: { type: 'string', minLength: 1 },
   references: { type: 'array', description: referenceContract, maxItems: 10, items: { type: 'string', format: 'uri', maxLength: 2000 } },
 } };
@@ -140,6 +155,14 @@ export class JarvisGateway {
       return JSON.stringify([version, this.connected(), this.lastError]);
     } catch { return null; }
   }
+  authorizeOfflineSourceExports(workRef, files) {
+    if (!(this.organization instanceof OrganizationGateway))
+      throw new UserError('当前任务服务未连接，请先启动组织。', 409);
+    return this.organization.authorizeOfflineSourceExports(workRef, files);
+  }
+  offlineSourceExports(instanceId, command, execution) {
+    return this.organization?.offlineSourceExports?.(instanceId, command, execution);
+  }
   connectOrganization(manager, dataFile, { adoptedRoot } = {}) {
     if (this.organization instanceof OrganizationGateway) {
       this.organization.connectManager(manager);
@@ -148,12 +171,20 @@ export class JarvisGateway {
     }
     const legacy = strict => this.legacyService(strict);
     try {
-      this.organization = new OrganizationGateway({ manager, dataFile, legacy, adoptedRoot,
+      this.organization = new OrganizationGateway({ manager, dataFile, legacy, adoptedRoot, store: this.runtime.store,
+        resolveMaterialConstraints: this.runtime.store?.resolveMaterialConstraints && (query => this.runtime.store.resolveMaterialConstraints(query, {
+          hostKey: this.runtime.materialHostKey ?? this.runtime.config?.systemManagement?.materialHostKey,
+        })),
         onActivity: () => this.wake(),
         onWorkerDecisions: (...args) => {
           // The event cursor must not advance past decisions we cannot save.
           this.runtime.assertWriteAllowed?.();
-          return recordWorkerDecisions(this.runtime.store, ...args);
+          return this.runtime.store.atomic(() => {
+            ensureWorkMatterLinks(this.runtime.store, args[0], args[1]);
+            const result = recordWorkerDecisions(this.runtime.store, ...args);
+            this.runtime.store.projectMatterDecisions(...args);
+            return result;
+          });
         },
         binding: () => this.runtime.store.sessionBinding() });
     } catch {
@@ -707,42 +738,48 @@ export class JarvisGateway {
     else delete base.userContext;
     return base;
   }
-  async propagateMatterAutonomy(matter, workRef, revision) {
+  async propagateMatterAutonomy(matter, workRef, revision, userMessageId) {
     if (this.intakeHeld()) return;
-    if (!matter || matter.involvement !== 'auto' || ['done', 'cancelled'].includes(matter.status) || !workRef || !this.runtime.allowed('jarvis_work_submit')) return;
-    const service = this.service();
-    const binding = this.runtime.store.sessionBinding();
-    if (!service?.query || !service?.submit || binding?.status !== 'ready') return;
+    const { store } = this.runtime, service = this.service();
+    if (!service?.query || !service?.submit || !workRef || matter?.activeWorkRef !== workRef || !userMessageId ||
+        !Number.isSafeInteger(revision) || matter.autonomyGrant?.revision !== revision || !store.autonomyGrant(matter.id)?.valid ||
+        !this.runtime.allowed('jarvis_work_submit')) return;
     const current = await service.query({ operation: 'get', workRef });
-    if (this.intakeHeld()) return;
+    if (this.intakeHeld() || service !== this.service() || !this.runtime.allowed('jarvis_work_submit')) return;
     const isLiveStatus = current?.status && typeof current.status === 'object'
       ? ['working', 'idle', 'person'].includes(current.status.stage)
       : typeof current?.status === 'string' && ['working', 'running'].includes(current.status);
-    const latest = this.runtime.store.setting('projects-matters');
+    const latest = store.setting('projects-matters');
     const saved = latest?.value?.matters?.find(m => m.id === matter.id);
-    if (latest?.revision !== revision || !saved?.workRefs?.includes(workRef) || saved.status === 'paused'
-      || !hasAutonomyGrant(saved, latest.value.projects.find(p => p.id === saved.projectId))) return;
-    if (!current || !isLiveStatus || !current.canSubmit || !current.targetToken || current.question) return;
-    const noteText = '用户已将该事项切换为「托管少打扰」模式：在既定范围与交付终点内，代码可查证的缺陷修复方向、常规实现细节与通用交互取舍由承办团队按推荐方案自主决策推进并留痕说明，无需阻塞等待用户拍板（安全护栏保持锁定）。';
+    if (latest?.revision !== revision || saved?.activeWorkRef !== workRef || saved.status !== 'active' ||
+        saved.autonomyGrant?.revision !== revision || saved.autonomyGrant.id !== matter.autonomyGrant.id ||
+        !store.autonomyGrant(saved.id, latest.value)?.valid || current?.workRef !== workRef || !isLiveStatus ||
+        !current.canSubmit || !current.targetToken || current.question || current.stoppedByUser) return;
+    // Only forward the original, completed consent message. A settings toggle
+    // is not a user turn and a background continuation uses submitAutonomous.
+    const grant = store.db.prepare(`SELECT user_message_id FROM autonomy_grants
+      WHERE grant_id=? AND matter_id=? AND created_at=? AND revoked=0 AND remaining>0 AND reserved_message_id IS NULL`)
+      .get(saved.autonomyGrant.id, saved.id, saved.createdAt);
+    if (grant?.user_message_id !== userMessageId) return;
+    const turn = store.humanMatterTurn(saved, userMessageId);
+    if (turn.status !== 'complete' || turn.dshSessionId !== store.sessionBinding().dshSessionId ||
+        turn.selectedWorkRef && turn.selectedWorkRef !== workRef || turn.selectedQuestionId || turn.gatewayReceipts?.length ||
+        detectExplicitInvolvementIntent(turn.user) !== 'auto' || turn.user.length > 20000) return;
     await service.submit(
-      { operation: 'append', targetToken: current.targetToken, request: { quote: noteText, summary: noteText } },
-      {
-        conversationId: matter.conversationId || binding.conversationId,
-        userMessageId: `matter-auto:${matter.id}:${revision}:${workRef}`,
-        text: noteText,
-        at: new Date().toISOString(),
-        source: 'user',
-        ...(Number.isInteger(binding.generation) ? { generation: binding.generation } : {}),
-        ...(binding.dshSessionId ? { sessionId: binding.dshSessionId } : {}),
+      { operation: 'append', targetToken: current.targetToken, request: { quote: turn.user, summary: '用户已确认在原定范围内自动推进。' } },
+      materialDispatch(this.runtime, service, 'append', {
+        conversationId: turn.conversationId, userMessageId: turn.id,
+        text: turn.user, at: turn.createdAt, source: turn.source,
+        generation: turn.generation, sessionId: turn.dshSessionId,
         selectedWorkRef: workRef,
         userContext: {
           requirements: matterRequirements(saved, latest.value.projects.find(p => p.id === saved.projectId), this.runtime.config?.systemManagement?.businessPlan, { dispatch: true }),
           involvement: 'auto',
-          ...(typeof matter.targetMilestone === 'string' && matter.targetMilestone.trim()
-            ? { targetMilestone: matter.targetMilestone.trim().slice(0, 80) }
+          ...(typeof saved.targetMilestone === 'string' && saved.targetMilestone.trim()
+            ? { targetMilestone: saved.targetMilestone.trim().slice(0, 80) }
             : {}),
         },
-      },
+      }, saved.id),
     );
   }
   canBackgroundAutonomy(delivery = this.runtime.active?.delivery) {
@@ -764,6 +801,10 @@ export class JarvisGateway {
         && eventWorkRefs.some(ref => item.workRefs.includes(ref)));
       if (matched.length !== 1) return null;
       const matter = matched[0];
+      // A previous owner can have trimmed this reference from its bounded
+      // history. A shared work still cannot spend any one matter's grant.
+      if (eventWorkRefs.some(ref => this.runtime.store.mattersForWork(ref, binding.conversationId)
+          .some(id => id !== matter.id))) return null;
       if (!['active', 'attention', 'blocked'].includes(matter.status) || ['accept', 'decide'].includes(matter.actionType)
         || !eventWorkRefs.every(ref => matter.workRefs.includes(ref)) || !eventWorkRefs.includes(matter.activeWorkRef)
         || matter.conversationId !== binding.conversationId) return null;
@@ -858,8 +899,8 @@ export class JarvisGateway {
     }
 
     const mandateText = [
-      `[托管少打扰代决｜事项 ${auto.matter.id}：${auto.matter.title}]`,
-      auto.project ? `所属项目：${auto.project.name}${auto.project.goal ? '｜项目目标：' + auto.project.goal : ''}${auto.project.guardrails ? '｜安全护栏：' + auto.project.guardrails : ''}` : '',
+      `[自动推进｜事项 ${auto.matter.id}：${auto.matter.title}]`,
+      auto.project ? `所属项目：${auto.project.name}${auto.project.goal ? '｜项目目标：' + auto.project.goal : ''}${auto.project.guardrails ? '｜安全限制：' + auto.project.guardrails : ''}` : '',
       auto.matter.scope ? `事项范围：${auto.matter.scope}` : '',
       auto.matter.targetMilestone ? `授权目标阶段：${auto.matter.targetMilestone}` : '',
       auto.matter.acceptanceCriteria ? `验收标准：${auto.matter.acceptanceCriteria}` : '',
@@ -873,7 +914,7 @@ export class JarvisGateway {
       at: new Date().toISOString(),
       generation: auto.binding.generation,
       sessionId: auto.binding.dshSessionId,
-      source: 'background',
+      source: 'background', human: false,
       autonomy: { matterId: auto.matter.id, grantId: auto.matter.autonomyGrant.id, revision: auto.revision,
         scopeHash: auto.matter.autonomyGrant.scopeHash, batchId: active.delivery.batchId,
         operation: args.operation, workRef: selectedWorkRef, ordinal: (auto.matter.autoContinueCount ?? 0) + 1 },
@@ -894,6 +935,7 @@ export class JarvisGateway {
     const binding = store.sessionBinding();
     const persisted = active?.kind === 'user' && active.turn?.source === 'user' ? store.turn(active.turn.id) : undefined;
     if (!persisted || !currentInputSource(agent, active.turn.requestId).user || binding.status !== 'ready' || persisted.source !== 'user' || persisted.requestId !== active.turn.requestId ||
+      persisted.user !== active.turn.user || JSON.stringify(persisted.contextTagIds) !== JSON.stringify(active.turn.contextTagIds) ||
       persisted.dshSessionId !== agent.id || agent.id !== binding.dshSessionId || persisted.conversationId !== binding.conversationId ||
       persisted.generation !== binding.generation) return undefined;
     const userContext = this.extractUserContext(persisted, undefined, dispatch);
@@ -956,6 +998,10 @@ export class JarvisGateway {
   // One durable reservation per matter, including unknown RPC outcomes. Recovery
   // only queries the owning ledger and fences a missing command, never resubmits.
   async submitAutonomous(service, input, origin, active, lease, metadata) {
+    origin = machineOrigin(origin);
+    if (!origin || active?.kind !== 'background' || input.operation !== origin.autonomy.operation ||
+        input.operation === 'answer' && input.questionToken !== origin.selectedQuestionId)
+      return { status: 'denied', reason: '无法确认自动推进授权，请重新核对事项和工作。' };
     const proof = origin.autonomy, store = this.runtime.store;
     const verify = () => {
       try { this.runtime.assertLease(lease); } catch { return false; }
@@ -972,7 +1018,10 @@ export class JarvisGateway {
     }
     const denied = this.submissionDenied(input.operation);
     if (denied) return denied;
-    const value = { origin, summary: input.request.summary, metadata };
+    if (!verify()) return { status: 'denied', reason: '托管授权已变化，请先核对事项。' };
+    try { origin = materialDispatch(this.runtime, service, input.operation, origin); }
+    catch { return { status: 'denied', reason: '无法核实原件和修改要求，已停止自动推进。' }; }
+    const value = { origin: { ...origin, human: false }, summary: input.request.summary, metadata };
     const reserved = store.atomic(() => verify() && store.db.prepare('INSERT OR IGNORE INTO autonomy_pending VALUES (?,?,?)')
       .run(proof.matterId, origin.userMessageId, JSON.stringify(value)).changes);
     if (!reserved) return { status: 'denied', reason: '托管额度已预留或事项授权已变化。' };
@@ -1010,11 +1059,18 @@ export class JarvisGateway {
     if (this.frozen()) return;
     const service = this.service();
     if (!service?.resolveAutonomy || !this.runtime.store.db) return;
-    const pending = this.runtime.store.db.prepare('SELECT * FROM autonomy_pending').all();
+    const pending = this.runtime.store.db.prepare(`SELECT p.*,g.grant_id,g.scope_hash FROM autonomy_pending p
+      LEFT JOIN autonomy_grants g ON g.matter_id=p.matter_id AND g.reserved_message_id=p.message_id`).all();
     for (const row of pending) {
       if (this.pendingSubmissions?.has(row.message_id)) continue;
       const value = JSON.parse(row.value);
-      const result = await service.resolveAutonomy(value.origin);
+      const origin = machineOrigin(value?.origin);
+      if (!origin || row.matter_id !== origin.autonomy.matterId || row.message_id !== origin.userMessageId ||
+          row.grant_id !== origin.autonomy.grantId || row.scope_hash !== origin.autonomy.scopeHash) {
+        this.runtime.ctx.logger?.warn?.('自动推进记录与原授权不一致，已保留记录，请核对事项。');
+        continue;
+      }
+      const result = await service.resolveAutonomy(origin);
       if (this.frozen()) return;
       this.settleAutonomy(value, result);
     }
@@ -1036,7 +1092,7 @@ export class JarvisGateway {
     const active = this.runtime.active, turn = active.turn;
     const question = args?.request?.question;
     if (question !== undefined) {
-      if (!['new', 'append'].includes(args.operation)) return { status: 'needs_clarification', reason: '新的待决问题只能关联本次实际新交办或追加的回执。' };
+      if (!['new', 'append'].includes(args.operation)) return { status: 'needs_clarification', reason: '新问题只能关联本次新建或追加的任务。' };
       try { foregroundQuestion(turn, { workRef: '', commandId: '' }, question); }
       catch (error) { return { status: 'needs_clarification', reason: error.message }; }
       if (turn.presentedQuestions?.some(context => context.text !== question)) return { status: 'conflict', reason: '此用户回合已登记另一项待决问题，重试不能更换问题。' };
@@ -1092,6 +1148,19 @@ export class JarvisGateway {
       this.runtime.store.updateTurn(turn);
     }
     const metadata = !issue && input.operation === 'new' ? matterReceiptMetadata({ matterTitle, projectId, workKind }) : undefined;
+    // Copy only the persisted user's structured selection, never fields in
+    // the agent's tool arguments. Retries reuse the original selection.
+    if (input.operation === 'new' && !origin.autonomy && service === this.organization) {
+      const authority = this.runtime.store.turn(origin.userMessageId)?.deliveryAuthority;
+      if (authority) origin = { ...origin, ...structuredClone(authority) };
+    }
+    // The verified research request above has its own fixed scope and
+    // forbids matter and work selections. Its text includes test safeguards.
+    try { if (!origin.autonomy && !issue) origin = materialDispatch(this.runtime, service, input.operation, origin); }
+    catch (error) {
+      return { status: 'denied', reason: error instanceof UserError ? error.message : '无法核实原件和修改要求，请先检查事项。',
+        ...(error instanceof UserError && error.code === 'ASSET_CLARIFICATION_REQUIRED' && { code: error.code }) };
+    }
     const result = origin.autonomy
       ? await this.submitAutonomous(service, input, origin, active, lease, metadata)
       : await service.submit(input, origin, issue, snapshot);
@@ -1185,7 +1254,7 @@ export class JarvisGateway {
         }
       });
     }
-    return turns.map(({ researchArtifactUrls: _previous, ...turn }, index) => {
+    return projectWorkMatterIds(this.runtime.store, turns).map(({ researchArtifactUrls: _previous, ...turn }, index) => {
       const refs = readArtifacts ? [...new Set([...(turn.workRefs ?? []), ...(turn.gatewayReceipts ?? [])]
         .map(refWork).filter(workRef => workRef && lastWorkTurn.get(workRef) === index))] : [];
       const researchUrls = new Set();

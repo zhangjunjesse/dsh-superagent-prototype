@@ -4,17 +4,21 @@ import { ModelDiscovery } from './model-discovery.mjs';
 import { DesktopModels } from './desktop-model-client.mjs';
 import { JarvisGateway, currentInputSource, gatewayToolNames } from './gateway.mjs';
 import { JarvisPrompts, isOrgMutation, withoutOrgManagement } from './prompts.mjs';
-import { createOrgManagementExecutor, orgControlToolName, orgInspectToolName, orgManagementToolDefinitions, orgManagementToolNames } from './org-management-tools.mjs';
+import { createOrgManagementExecutor, orgControlToolName, orgInspectToolName, orgManagementToolDefinitions, orgManagementToolNames, projectMatterControl } from './org-management-tools.mjs';
+import { ensureWorkMatterLinks } from './work-matter-ledger.mjs';
+import { reconcileRemoteOperation } from './matter-control.mjs';
 import { showForegroundQuestions } from './reply-context.mjs';
 import { credentialTool } from './credentials.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bindDailyGlob, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
-import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, recoverMatterDispatch, restoreMatterReceipts, preserveMatterDispatches, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
-import { collectWorkAssetScopes, normalizeAssetSource, normalizeProjectAssets, PROJECTS_MATTERS_SETTING_ID } from '../projects-matters.mjs';
-import { createHash, randomUUID } from 'node:crypto';
+import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, recoverMatterDispatch, restoreMatterReceipts, preserveMatterDispatches, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool, detectExplicitInvolvementIntent } from '../projects-matters.mjs';
+import { assertCoordinateFields, checkProjectCoordinateBytes, collectWorkAssetScopes, normalizeAssetBranches,
+  normalizeAssetSource, normalizeDefaultBranch, normalizeProjectAssets, PROJECTS_MATTERS_SETTING_ID } from '../projects-matters.mjs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import { createRequire } from 'node:module';
-import { chmodSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, closeSync, constants, copyFileSync, createReadStream, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -74,6 +78,42 @@ export function parseDshModel(value) {
     if (!result[key] || !Number.isFinite(number) || number < min || number > max || (integer && !Number.isInteger(number))) throw new UserError(`${key} 的数值范围不正确`);
   }
   return result;
+}
+
+function offlineExports(files) {
+  if (!Array.isArray(files) || files.length > 256 || files.some(file =>
+    !file || typeof file.path !== 'string' || !file.path.length || file.path.length > 1000 || /[\\:\0]/.test(file.path) ||
+    file.path.split('/').some(part => !part || /[. ]$/.test(part)) ||
+    typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256)) ||
+    new Set(files.map(file => file.path)).size !== files.length)
+    throw new UserError('请确认每个导出文件的相对路径和 SHA-256 校验值。', 400);
+  return files.map(({ path, sha256 }) => ({ path, sha256 }));
+}
+
+// Accept structured authority only from the original user turn or private
+// process submission. No model-generated summary or project label is a grant.
+function deliveryAuthority(input) {
+  const { remoteWriteAuthorized, remoteGrants, offlineSourceExports } = input;
+  const bad = () => { throw new UserError('请核对允许操作的仓库、分支和操作范围。', 400); };
+  if (remoteWriteAuthorized !== undefined && typeof remoteWriteAuthorized !== 'boolean') bad();
+  if (remoteGrants !== undefined) {
+    if (!remoteGrants || typeof remoteGrants !== 'object') bad();
+    const list = Array.isArray(remoteGrants) ? remoteGrants : remoteGrants.role ? [remoteGrants] : Object.values(remoteGrants);
+    if (!list.length || list.length > 8) bad();
+    for (const grant of list) {
+      if (!grant || !['read-verify','branch-write','release-merge'].includes(grant.role) ||
+          ((Array.isArray(remoteGrants) || grant === remoteGrants) && !grant.repoId && !grant.repository && !grant.slug) ||
+          ['workRef','repoId','projectId','repository','slug','headBranch','baseBranch'].some(key =>
+            grant[key] !== undefined && (typeof grant[key] !== 'string' || !grant[key].trim())) ||
+          ['allowPush','draftOnly'].some(key => grant[key] !== undefined && typeof grant[key] !== 'boolean') ||
+          grant.draftOnly && (!grant.headBranch || !grant.baseBranch) ||
+          grant.allowedActions !== undefined && (!Array.isArray(grant.allowedActions) ||
+            grant.allowedActions.some(action => typeof action !== 'string' || !action))) bad();
+    }
+  }
+  return { ...(remoteWriteAuthorized !== undefined && { remoteWriteAuthorized }),
+    ...(remoteGrants !== undefined && { remoteGrants: structuredClone(remoteGrants) }),
+    ...(offlineSourceExports !== undefined && { offlineSourceExports: offlineExports(offlineSourceExports) }) };
 }
 
 // The organization notification database only mirrors events. For work imported
@@ -206,6 +246,46 @@ export function isImmediateNextDeliveredTurn(store, conversationId, issuedTurnId
     issued.status === 'complete' && hasVisibleReply(issued.assistant);
 }
 
+// Publish a complete key without replacing another host's concurrent first
+// write. A corrupt key is never silently regenerated over existing signatures.
+function openMaterialHostKey(config) {
+  const supplied = config.systemManagement?.materialHostKey;
+  const invalid = () => new UserError('无法读取原件核对密钥，请检查工作区文件和访问权限。', 503);
+  if (supplied !== undefined) {
+    if (!(supplied instanceof Uint8Array) || supplied.byteLength !== 32) throw invalid();
+    return Buffer.from(supplied);
+  }
+  if (!config.stateDir && config.dataFile === ':memory:') return randomBytes(32);
+  const directory = config.stateDir || dirname(config.dataFile);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const path = join(directory, 'material-host.key');
+  if (!existsSync(path)) {
+    const temporary = path + '.' + randomUUID();
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      writeFileSync(fd, randomBytes(32));
+      fsyncSync(fd);
+      try { linkSync(temporary, path); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    } finally {
+      closeSync(fd);
+      rmSync(temporary, { force: true });
+    }
+  }
+  const entry = lstatSync(path);
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.size !== 32) throw invalid();
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const current = fstatSync(fd);
+    if (current.dev !== entry.dev || current.ino !== entry.ino || !current.isFile() ||
+        process.getuid && current.uid !== process.getuid()) throw invalid();
+    if (process.platform !== 'win32' && (current.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+    const key = readFileSync(fd);
+    if (key.length !== 32) throw invalid();
+    return key;
+  } finally { closeSync(fd); }
+}
+
 // SQLite contains UI projections and Jarvis preferences; the DSH session owns model/tool history.
 export class JarvisRuntime {
   constructor(ctx, config, { readOrganizationDirectory, readRecentReports, getSystem, executionHeld = false, dataRoot } = {}) {
@@ -262,6 +342,17 @@ export class JarvisRuntime {
       const existing = this.ctx.agents?.get(this.sessionId());
       if (!executionHeld && existing && !this.retiredSessionIds.has(existing.id)) this.decorate(existing);
     }
+    if (ctx.webServer?.register && config.systemManagement !== false) {
+      const csrf = randomUUID();
+      for (const [kind, path, action] of [
+        ['exact', '/jarvis/api/repo-registry', 'registry'],
+        ['exact', '/jarvis/api/repo-registry/operations/resolve', 'resolve'],
+        ['prefix', '/jarvis/api/works', 'export'],
+      ]) {
+        const dispose = ctx.webServer.register({ kind, path, handler: repositoryHandler(this, csrf, action) });
+        if (typeof dispose === 'function') this.disposers.push(dispose);
+      }
+    }
     if (!executionHeld && (dataRoot || config.workspaceHub || config.dataRoot ||
         process.env.SUPERJARVIS_DATA_DIR && existsSync(new URL('../workspace-hub/index.mjs', import.meta.url))))
       this.openWorkspaceHub();
@@ -284,17 +375,33 @@ export class JarvisRuntime {
     const api = createRequire(import.meta.url)('../workspace-hub/index.mjs');
     const file = this.config.dataFile;
     const profile = existsSync(file) ? realpathSync(file) : resolve(file);
-    const store = openTaskStore(api, { dataRoot: this.workspaceDataRoot, tmutil: this.config.workspaceHub?.tmutil },
+    const store = openTaskStore(api, { dataRoot: this.workspaceDataRoot, tmutil: this.config.workspaceHub?.tmutil,
+      hostKey: this.materialHostKey, browserStore: this.store,
+      resolveConstraints: query => this.store.resolveMaterialConstraints(query, { hostKey: this.materialHostKey }) },
       'profile-' + activityHash(profile).slice(0, 32) + '.');
     try {
       const state = this.config.stateDir;
       const productionDataDir = state && (existsSync(state) ? realpathSync(state) : resolve(state));
       if (productionDataDir && (store.dataRoot === productionDataDir || store.dataRoot.startsWith(productionDataDir + sep)))
         this.runtimeTmpRoot = mkdtempSync(join(realpathSync(tmpdir()), 'sj-workspace-'));
-      const pool = new api.WarmSlotPool({ store, productionDataDir, runtimeTmpRoot: this.runtimeTmpRoot });
+      const pool = new api.WarmSlotPool({ store, productionDataDir, runtimeTmpRoot: this.runtimeTmpRoot,
+        maxSlots: 6, queueTimeoutMs: 120_000, waitForSlot: true });
+      const registry = new api.RepoRegistry(store.db);
+      const inFlightOperations = new Set();
+      const ledger = new api.ExternalOperationLedger(store.db, { inFlightOpIds: inFlightOperations });
+      const subscriptions = new GithubSubscriptions(this, store, registry, api);
+      store.repoRegistry = registry;
+      store.repositories = new ProjectRepositories(this, store, registry, api);
       this.workspaces = new WorkspaceOperations(this, store, api);
+      this.repoRegistry = registry;
+      this.externalOperationLedger = ledger;
+      this.inFlightOperations = inFlightOperations;
+      this.githubSubscriptions = subscriptions;
+      this.githubCollector = subscriptions.collector;
       this.workspaceHub = store;
       this.warmSlotPool = pool;
+      if (this.repoOwners) store.repositories.syncOwners(this.repoOwners);
+      if (this.repoBrokerForRecovery) void this.reconcilePendingOperations(this.repoBrokerForRecovery);
       return store;
     } catch (error) {
       store.close();
@@ -306,7 +413,109 @@ export class JarvisRuntime {
     if (this.runtimeTmpRoot) rmSync(this.runtimeTmpRoot, { recursive: true, force: true });
     this.runtimeTmpRoot = undefined;
   }
+  subscribeGithubRepositories(owner) {
+    return this.githubSubscriptions?.subscribe(owner);
+  }
+  // The private host submission can carry per-file download permission and
+  // a structured delivery purpose. Neither belongs in model tool arguments.
+  captureWorkspaceOrder(config, request) {
+    const { offlineSourceExports, remoteWriteAuthorized, remoteGrants, workType, userOriginGrant, ...origin } = request.origin;
+    const authority = deliveryAuthority({ offlineSourceExports, remoteWriteAuthorized, remoteGrants });
+    const store = this.openWorkspaceHub();
+    const key = this.workspaceOrderKey(config, origin);
+    const proof = JSON.stringify({ workType, userOriginGrant, ...authority });
+    const binding = activityHash([origin.text, origin.at, request.input.request?.quote?.trim()]);
+    store.db.prepare('INSERT OR IGNORE INTO workspace_order_attestations(id,binding,proof) VALUES (?,?,?)')
+      .run(key, binding, proof);
+    const prior = store.db.prepare('SELECT binding,proof FROM workspace_order_attestations WHERE id=?').get(key);
+    if ((prior.binding !== binding || prior.proof !== proof) && (prior.proof !== '{}' || proof !== '{}'))
+      throw new UserError('这条消息的授权与原记录不一致，请重新确认。', 409);
+    return { ...request, origin };
+  }
+  workspaceOrderKey(config, origin) {
+    return this.workspaceHub.projectKey(activityHash([config.instanceId, origin.conversationId, origin.userMessageId]));
+  }
+  authorizeOfflineSourceExports(workRef, body) {
+    this.assertWriteAllowed();
+    const files = offlineExports(body?.offlineSourceExports ?? body?.files ?? body);
+    return this.gateway.authorizeOfflineSourceExports(workRef, files);
+  }
+  async recordWorkspaceOrigin(config, triggerId, execution) {
+    const { recordWorkspaceOrigin } = await import('../process-runtime/slot-workspace-mount.mjs');
+    const store = this.openWorkspaceHub();
+    let exportBinding;
+    const receipt = recordWorkspaceOrigin(this, config, triggerId, command => {
+      if (command.id !== commandId(command.identity, command.origin) || command.hash !== commandFingerprint(command))
+        throw new UserError('无法核实原始任务，请检查任务记录。', 409);
+      const key = this.workspaceOrderKey(config, command.origin);
+      const binding = activityHash([command.origin.text, command.origin.at, command.quote]);
+      // An order created by the child's own Gateway has no extra grants.
+      // Pin that absence too, so a replay cannot attach a new permission.
+      store.db.prepare("INSERT OR IGNORE INTO workspace_order_attestations(id,binding,proof) VALUES (?,?,'{}')")
+        .run(key, binding);
+      const row = store.db.prepare('SELECT proof FROM workspace_order_attestations WHERE id=? AND binding=?').get(key, binding);
+      const proof = row ? JSON.parse(row.proof) : {};
+      const grant = this.gateway.offlineSourceExports(config.instanceId, command, execution);
+      if (grant !== undefined) {
+        proof.offlineSourceExports = grant;
+        exportBinding = { ticketId: execution.ticketId, assignmentId: execution.assignmentId, triggerId };
+      }
+      return proof;
+    });
+    return exportBinding ? { ...receipt, exportBinding } : receipt;
+  }
+  async syncRepoRegistry(owners) {
+    this.repoOwners = owners;
+    if (!this.workspaceHub || this.closing || this.writeFreezeReason()) return;
+    await this.workspaceHub.repositories.syncOwners(owners);
+    this.githubSubscriptions?.rememberOwners(owners);
+  }
+  async reconcilePendingOperations(openBroker) {
+    this.repoBrokerForRecovery = openBroker;
+    if (!this.externalOperationLedger || this.closing || this.writeFreezeReason()) return;
+    try {
+      const ledger = this.externalOperationLedger;
+      if (!ledger.getUnresolvedOperations({ includePrepared: true }).some(op => op.state !== 'conflict')) return;
+      // A cold start has no surviving broker permits, regardless of slot TTL.
+      await ledger.reconcilePendingOperations({ activeLeaseIds: new Set() });
+      const orgs = new Set();
+      for (const op of ledger.getUnresolvedOperations()) {
+        if (this.closing || this.externalOperationLedger !== ledger || this.writeFreezeReason()) return;
+        if (op.state === 'conflict') continue;
+        if (op.kind === 'prod_deploy') {
+          // The daily runtime can recover before the process manager has
+          // installed its provider. Use the same operation-bound observer,
+          // never a different deployment service or a generic Git probe.
+          const management = this.config?.systemManagement;
+          let observers = management?.externalObservers;
+          if (!observers?.inspectProductionDeployment && (management?.deployProduction !== undefined ||
+              management?.inspectDeployedRelease !== undefined)) {
+            if (typeof management.inspectDeployedRelease !== 'function') continue;
+            const { productionDeploymentObserver } = await import('../process-runtime/host-repo-broker.mjs');
+            if (this.closing || this.externalOperationLedger !== ledger || this.writeFreezeReason()) return;
+            observers = {
+              inspectProductionDeployment: productionDeploymentObserver(management.inspectDeployedRelease.bind(management)),
+            };
+          }
+          if (observers?.inspectProductionDeployment) await ledger.reconcileDeployOperation(op.operationId, { observers });
+          else await reconcileRemoteOperation(this, op);
+        } else if (op.kind === 'gh_pr_merge') await reconcileRemoteOperation(this, op);
+        else orgs.add(op.orgId);
+      }
+      for (const orgId of orgs) {
+        const broker = await openBroker(orgId);
+        if (this.closing || this.externalOperationLedger !== ledger || this.writeFreezeReason()) return;
+        await broker.reconcilePendingOperations({ activeLeaseIds: new Set(), orgId });
+      }
+    } catch {
+      this.ctx.logger?.warn?.('部分仓库操作的结果还没查清，请检查网络和 GitHub 账号后重试。');
+    }
+  }
   async closeWorkspaceHub() {
+    this.workspaceHub?.repositories?.close();
+    await this.githubSubscriptions?.close();
+    this.githubSubscriptions = this.githubCollector = undefined;
+    this.repoRegistry = this.externalOperationLedger = this.inFlightOperations = undefined;
     await this.workspaces?.settle();
     this.workspaces = undefined;
     this.warmSlotPool?.close();
@@ -315,9 +524,11 @@ export class JarvisRuntime {
     this.workspaceHub = undefined;
     this.removeRuntimeTmpRoot();
   }
-  checkProjectAssetsWrite() {
+  checkProjectAssetsWrite(changes) {
     this.assertWriteAllowed();
     if (this.workspaceUpdatePending?.() || this.isDraining?.()) throw new UserError('系统正在准备升级，请稍后再修改项目来源。', 409);
+    if (changes && this.workspaceHub) for (const [id, assets] of changes)
+      if (assets) this.workspaceHub.repositories.validateAssets(id, assets);
   }
   syncProjectAssets(projectKey, assets) {
     try {
@@ -331,7 +542,13 @@ export class JarvisRuntime {
   }
   openDailyStore(file) {
     const previous = this.store;
+    if (!this.executionHeld || file !== ':memory:') this.materialHostKey ??= openMaterialHostKey(this.config);
     this.store = new Store(file);
+    this.store.materialBinding = query => {
+      const hub = this.workspaceHub;
+      const workRef = hub?.materialWorkRef(query);
+      return workRef && hub.materialScope(workRef);
+    };
     previous?.close();
     const insert = this.store.db.prepare('INSERT OR IGNORE INTO settings VALUES (?, 0, ?)');
     insert.run('dsh-model', JSON.stringify(defaults));
@@ -1058,16 +1275,14 @@ export class JarvisRuntime {
     checkAccess();
     const result = await executeProjectTool(this.store, name, args, {
       userTurn: this.store.turn(this.gateway.origin(agent).userMessageId),
-      beforeProjectAssetsChange: () => this.checkProjectAssetsWrite(),
+      controlMatter: (op, revision) => projectMatterControl(this, op, revision, () => {
+        checkAccess();
+        return this.gateway.origin(agent);
+      }),
+      beforeProjectAssetsChange: changes => this.checkProjectAssetsWrite(changes),
       onProjectAssetsChange: (id, assets) => this.syncProjectAssets(id, assets),
       readOrganizationDirectory: this.readOrganizationDirectory,
       readTurnArtifacts: () => this.projectTurnArtifacts(),
-      onInvolvementChange: async (updated, revision) => {
-        const refs = [...new Set([updated.activeWorkRef, ...(Array.isArray(updated.workRefs) ? updated.workRefs : [])].filter(Boolean))];
-        for (const workRef of refs) {
-          try { await this.gateway.propagateMatterAutonomy?.(updated, workRef, revision); } catch {}
-        }
-      },
     });
     checkAccess();
     return result;
@@ -1269,8 +1484,13 @@ export class JarvisRuntime {
   }
   restoreMatterReceipts(ledger, delivery, workReceipt) {
     try {
-      return restoreMatterReceipts(this.store, delivery, ref =>
-        this.dispatchFromLedger(ledger, ref, delivery.conversationId, workReceipt));
+      return this.store.atomic(() => {
+        const { conversationId, events } = delivery;
+        for (const ref of new Set(events.filter(event => event?.workRef && (!event.conversationId || event.conversationId === conversationId))
+          .map(event => event.workRef))) ensureWorkMatterLinks(this.store, ref, conversationId);
+        return restoreMatterReceipts(this.store, delivery, ref =>
+          this.dispatchFromLedger(ledger, ref, conversationId, workReceipt));
+      });
     } catch (cause) {
       // The existing delivery stays pending until its original dispatch can be read.
       throw new Error('暂时无法核对原交办记录，稍后会重试。', { cause });
@@ -1291,7 +1511,7 @@ export class JarvisRuntime {
   projectViewOptions() {
     const service = this.gateway.service();
     return {
-      beforeProjectAssetsChange: () => this.checkProjectAssetsWrite(),
+      beforeProjectAssetsChange: changes => this.checkProjectAssetsWrite(changes),
       onProjectAssetsChange: (id, assets) => this.syncProjectAssets(id, assets),
       readOrganizationDirectory: this.readOrganizationDirectory,
       readTurnArtifacts: () => this.projectTurnArtifacts(),
@@ -1312,20 +1532,18 @@ export class JarvisRuntime {
     if (this.isPreflighting?.() && input?.action === 'update' && input.involvement === 'auto')
       throw Object.assign(new UserError('系统正在准备升级，暂不接收新任务。', 409), { code: 'SELF_UPDATE_DRAINING' });
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
-    const previousInvolvement = input?.action === 'update' && typeof input?.id === 'string'
-      ? this.store.setting('projects-matters')?.value?.matters?.find(item => item?.id === input.id)?.involvement
-      : undefined;
-    const view = await mutateMatter(this.store, input, this.projectViewOptions());
-    if (input?.action === 'update' && input?.involvement === 'auto' && previousInvolvement !== 'auto') {
-      const updated = view?.matters?.find(item => item?.id === input.id);
-      if (updated && !['done', 'cancelled'].includes(updated.status)) {
-        const refs = [...new Set([updated.activeWorkRef, ...(Array.isArray(updated.workRefs) ? updated.workRefs : [])].filter(Boolean))];
-        for (const workRef of refs) {
-          try { await this.gateway.propagateMatterAutonomy?.(updated, workRef, view.revision); } catch {}
-        }
-      }
+    return mutateMatter(this.store, input, this.projectViewOptions());
+  }
+  async propagateTurnAutonomy(turn) {
+    if (turn.source !== 'user' || turn.status !== 'complete' || turn.autonomyError || turn.gatewayReceipts?.length ||
+        detectExplicitInvolvementIntent(turn.user) !== 'auto') return;
+    try {
+      const { revision, value } = this.store.setting(PROJECTS_MATTERS_SETTING_ID);
+      const matter = value.matters.find(m => turn.contextTagIds?.includes('matter:' + m.id) && m.autonomyGrant?.revision === revision);
+      if (matter?.activeWorkRef) await this.gateway.propagateMatterAutonomy(matter, matter.activeWorkRef, revision, turn.id);
+    } catch {
+      this.ctx.logger?.warn?.('已保存你的回复，但没能确认团队是否收到自动推进的授权。');
     }
-    return view;
   }
   async saveProjectsTrash(input) {
     this.assertWriteAllowed();
@@ -1498,7 +1716,9 @@ export class JarvisRuntime {
     this.gateway.finishRegistration();
     const binding = this.store.sessionBinding();
     const promptSnapshot = this.promptSettings.snapshot(old ? 'retry' : 'user');
+    const authority = old ? old.deliveryAuthority ?? {} : deliveryAuthority(input);
     const turn = { id: input.id, user: text.trim(), source: 'user', conversationId: binding.conversationId, generation: binding.generation, promptRevision: promptSnapshot.revision,
+      ...(Object.keys(authority).length && { deliveryAuthority: authority }),
       assistant: '', status: 'streaming', error: '', createdAt: old?.createdAt || new Date().toISOString(), attempt: (old?.attempt || 0) + 1,
       ...(input.submissionId ? { submissionId: input.submissionId } : {}),
       ...(input.submissionId || old?.submissionId || old?.submissionIds?.length ? {
@@ -1670,6 +1890,7 @@ export class JarvisRuntime {
           showForegroundQuestions(turn);
           applyMatterToTurn(this.store, turn);
           this.store.updateTurn(turn);
+          await this.propagateTurnAutonomy(turn);
           emit({ type: 'done', turn });
         }
       }
@@ -1760,7 +1981,8 @@ export class JarvisRuntime {
         () => this.desktopModels?.close(),
         () => this.closeWorkspaceHub(),
         () => {
-          this.closeSteps.push(...this.detachSteps(), ...this.disposers.splice(0).reverse(), () => this.store.close());
+          this.closeSteps.push(...this.detachSteps(), ...this.disposers.splice(0).reverse(),
+            () => this.store.close(), () => this.materialHostKey?.fill(0));
         },
       ];
     }
@@ -1813,6 +2035,719 @@ function directoryIdentity(path) {
   if (info?.isDirectory()) return [info.dev, info.ino, info.birthtimeNs].join(':');
 }
 
+// The registry lives in the same SQLite database as the workspaces. Record
+// which defaults we created, so an explicit policy always survives a restart.
+function githubSlug(input) {
+  const match = /^(?:(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:))?([a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,100})\/?$/i.exec(input);
+  return match?.[1].replace(/\.git$/i, '');
+}
+
+function checkoutDefaultBranch(localPath) {
+  if (!localPath || !isAbsolute(localPath) || !existsSync(join(localPath, '.git'))) return;
+  const env = Object.fromEntries(['PATH', 'SystemRoot', 'WINDIR', 'PATHEXT'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
+  try {
+    // This is only a cached hint. The worker's checked-out branch may
+    // contain unpublished work and must never become the project default.
+    const target = execFileSync('git', ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], { cwd: localPath,
+      env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
+      stdio: ['ignore', 'pipe', 'ignore'], timeout: 2500, windowsHide: true, encoding: 'utf8' }).trim();
+    if (target.startsWith('refs/remotes/origin/')) return target.slice('refs/remotes/origin/'.length);
+  } catch { /* Remote HEAD may be absent in a local-only checkout. */ }
+}
+
+function registeredSources(project, assets) {
+  const gitSources = (assets?.sources ?? []).filter(s => s.kind === 'git');
+  const candidates = [...gitSources, ...(assets?.repositories ?? project?.repositories ?? []),
+    assets?.repositoryUrl ?? project?.repositoryUrl];
+  const sources = new Map();
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const entry = typeof candidate === 'string' ? { repositoryUrl: candidate } : candidate;
+    const slug = githubSlug(entry.remoteUrl ?? entry.repositoryUrl ?? entry.url ?? entry.slug);
+    if (!slug) {
+      if (entry.required && !entry.localPath && !entry.remoteUrl && !entry.localCheckoutPath)
+        throw new UserError('缺少项目所需的仓库，请填写本机路径或仓库地址。', 400);
+      continue;
+    }
+    const existing = [...sources.values()].find(s => s.slug.toLowerCase() === slug.toLowerCase());
+    const alias = existing?.alias ?? entry.alias ?? (sources.size ? slug.split('/')[1] : 'main');
+    assertCoordinateFields({ alias });
+    if (sources.has(alias) && !existing) throw new UserError('仓库别名重复，请核对仓库地址和别名。', 400);
+    // A local git source may declare the branch while the matching repository
+    // supplies its GitHub address. Keep that choice across account refreshes.
+    const local = gitSources.find(s => !s.remoteUrl && s.alias?.toLowerCase() === alias.toLowerCase());
+    const localCheckoutPath = entry.localCheckoutPath ?? entry.localPath ?? existing?.localCheckoutPath ?? local?.localPath ?? null;
+    const defaultBranch = normalizeDefaultBranch(entry.defaultBranch ?? existing?.defaultBranch ?? local?.defaultBranch ?? undefined);
+    sources.set(alias, { slug, alias, localCheckoutPath, required: existing?.required === true || entry.required === true || local?.required === true,
+      remoteUrl: 'https://github.com/' + slug + '.git', defaultBranch,
+      defaultBranchSource: defaultBranch === undefined ? 'guessed' : 'explicit',
+      dependencyCachePolicy: assets?.dependencyCache ?? null, isDefault: entry.isDefault ?? existing?.isDefault });
+  }
+  return sources;
+}
+
+class ProjectRepositories {
+  owners = [];
+  accounts = new Map();
+  branches = new Map();
+  connections = new Map();
+  unbound = new Set();
+  controller = new AbortController();
+  checks = new Map();
+
+  constructor(runtime, store, registry, api) {
+    Object.assign(this, { runtime, store, registry, api, db: store.db });
+    this.db.exec('CREATE TABLE IF NOT EXISTS workspace_registry_defaults (key TEXT PRIMARY KEY, stamp INTEGER NOT NULL)');
+  }
+  close() { this.controller.abort(); }
+  key(...ids) { return this.store.projectKey(activityHash(ids)); }
+  accountKey(orgId, slug) { return JSON.stringify([orgId, slug.toLowerCase()]); }
+  accountFor(orgId, slug, repoId) {
+    const key = this.accountKey(orgId, slug);
+    if (this.accounts.has(key) || orgId == null) return this.accounts.get(key);
+    if (this.connections.has(key) && !this.unbound.has(key)) return;
+    const owners = new Map(this.owners.map(owner => [owner.instanceId, owner]));
+    if (owners.get(orgId)?.parent) {
+      const tree = this.owners.map(({ instanceId: id, parent }) => ({ id, parent }));
+      const accessible = this.registry.resolveEffectiveOrgRepos(orgId, tree)
+        .filter(repo => repo.slug.toLowerCase() === slug.toLowerCase() && (!repoId || repo.repoId === repoId));
+      // Only a reader of the same repository may borrow the nearest direct
+      // ancestor's account. Never fall through a failed account selection.
+      if (accessible.length === 1 && accessible[0].repoAccessRole === 'read-verify') {
+        const target = accessible[0].repoId;
+        for (let parent = owners.get(orgId).parent; parent; parent = owners.get(parent)?.parent) {
+          if (!this.registry.resolveEffectiveOrgRepos(parent, tree).some(repo => repo.repoId === target)) return;
+          const ancestor = this.accountKey(parent, slug);
+          if (this.accounts.has(ancestor) || this.connections.has(ancestor) && !this.unbound.has(ancestor))
+            return this.accounts.get(ancestor);
+        }
+      }
+    }
+    if (!this.connections.has(key)) return this.accounts.get(this.accountKey(null, slug));
+  }
+  registryFor(orgId) {
+    const registry = this.registry;
+    const select = repo => {
+      if (!repo || !this.stamp(this.key('repository', repo.repoId))) return repo;
+      return { ...repo, credentialId: this.accountFor(orgId, repo.slug, repo.repoId) ?? null };
+    };
+    return Object.assign(Object.create(registry), {
+      getProjectRepository: id => select(registry.getProjectRepository(id)),
+      resolveEffectiveOrgRepos: (id, nodes) => {
+        if (id !== orgId) throw new Error('无法确认仓库所属部门。');
+        return registry.resolveEffectiveOrgRepos(id, nodes).map(select);
+      },
+    });
+  }
+  stamp(key) { return this.db.prepare('SELECT stamp FROM workspace_registry_defaults WHERE key=?').get(key)?.stamp; }
+  remember(key, stamp) {
+    this.db.prepare('INSERT OR REPLACE INTO workspace_registry_defaults VALUES (?,?)').run(key, stamp);
+  }
+  projects() { return this.runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value.projects; }
+  policies(projectId) {
+    const { registry } = this;
+    for (const { instanceId: orgId, workerTools = [] } of this.owners) {
+      const key = this.key('policy', orgId, projectId);
+      const previous = registry.getOrgRepoPolicy(orgId, projectId);
+      if (this.stamp(key) !== previous?.updatedAt) continue;
+      const repoAccessRole = !workerTools.includes('read') ? 'none' :
+        workerTools.some(tool => ['write', 'edit'].includes(tool)) ? 'branch-write' : 'read-verify';
+      if (previous?.repoAccessRole === repoAccessRole) continue;
+      this.remember(key, registry.setOrgRepoPolicy({ orgId, projectId, repoAccessRole }).updatedAt);
+    }
+  }
+  validateSelection(projectId, assets, registered) {
+    const local = (assets?.sources ?? []).filter(s => s.kind === 'git' && !registered.some(repo =>
+      repo.alias.toLowerCase() === s.alias.toLowerCase() ||
+      githubSlug(s.remoteUrl)?.toLowerCase() === repo.slug.toLowerCase() ||
+      s.localPath && s.localPath === repo.localCheckoutPath));
+    checkProjectCoordinateBytes([...registered, ...local]);
+    if (local.some(s => s.required && !s.remoteUrl && !s.localPath))
+      throw new UserError('缺少项目所需的仓库，请填写本机路径或仓库地址。', 400);
+  }
+  validateAssets(projectId, assets, project) {
+    const desired = registeredSources(project, assets);
+    const manual = this.registry.listProjectRepositories(projectId).filter(repo => !this.stamp(this.key('repository', repo.repoId)));
+    const combined = [...manual, ...[...desired.values()].filter(repo => !manual.some(m =>
+      m.alias.toLowerCase() === repo.alias.toLowerCase() || m.slug.toLowerCase() === repo.slug.toLowerCase()))];
+    this.validateSelection(projectId, assets, combined);
+    return desired;
+  }
+  syncProject(projectId, assets, project = this.projects().find(item => item.id === projectId)) {
+    const { registry, store } = this;
+    const desired = this.validateAssets(projectId, assets, project);
+    const existing = registry.listProjectRepositories(projectId);
+    if (!existing.length && !desired.size) return;
+    for (const { slug } of desired.values()) {
+      if (this.owners.length && !this.owners.some(o => this.connections.has(this.accountKey(o.instanceId, slug))) &&
+          !this.accountFor(null, slug)) void this.discover(null, slug);
+    }
+    store.transaction(() => {
+      for (const repo of existing) {
+        const key = this.key('repository', repo.repoId);
+        if (!this.stamp(key)) continue;
+        if (desired.get(repo.alias)?.slug.toLowerCase() !== repo.slug.toLowerCase()) this.removeRepo(repo, false);
+      }
+      const ordered = [...desired.values()].sort((a, b) => Number(b.isDefault === true) - Number(a.isDefault === true));
+      for (const { required, ...source } of ordered) {
+        const current = registry.listProjectRepositories(projectId);
+        if (current.some(repo => repo.slug.toLowerCase() === source.slug.toLowerCase() &&
+            repo.alias !== source.alias && !this.stamp(this.key('repository', repo.repoId)))) continue;
+        const prior = current.find(r => r.alias.toLowerCase() === source.alias.toLowerCase());
+        const repoId = prior?.repoId ?? 'repo-' + this.key(projectId, source.alias, source.slug.toLowerCase()).slice(-32);
+        const key = this.key('repository', repoId);
+        if (this.stamp(key) === 0 || prior && !this.stamp(key)) continue;
+        const profiles = new Set(this.owners.map(o => this.accountFor(o.instanceId, source.slug)).filter(Boolean));
+        const credentialId = profiles.size === 1 ? [...profiles][0] : null;
+        const explicit = source.defaultBranchSource === 'explicit';
+        const remote = prior?.defaultBranchSource === 'remote' && prior.slug.toLowerCase() === source.slug.toLowerCase()
+          ? prior.defaultBranch : this.branches.get(source.slug.toLowerCase());
+        // Only a missing discovery result uses the registry's HEAD marker.
+        // User-provided names and real branch names always go through validation.
+        const defaultBranch = explicit ? source.defaultBranch :
+          normalizeDefaultBranch(remote || checkoutDefaultBranch(source.localCheckoutPath)) ?? 'HEAD';
+        const defaultBranchSource = explicit ? 'explicit' : remote ? 'remote' : 'guessed';
+        const input = { ...source, projectId, repoId, credentialId,
+          defaultBranch, defaultBranchSource, isDefault: current.length ? source.isDefault ?? prior?.isDefault : true };
+        if (input.isDefault === undefined) delete input.isDefault;
+        if (prior && Object.keys(input).every(k => isDeepStrictEqual(prior[k], input[k]))) continue;
+        this.remember(key, registry.upsertProjectRepository(input).updatedAt);
+      }
+      if (registry.listProjectRepositories(projectId).length) this.policies(projectId);
+    });
+  }
+  removeRepo(repo, manual) {
+    if (this.db.prepare("SELECT 1 FROM external_operations WHERE repoId=? AND state IN ('prepared','submitted','unknown','conflict')").get(repo.repoId))
+      throw new UserError('这个仓库还有操作未确认，请核对结果后再移除。', 409);
+    this.db.prepare('DELETE FROM project_repositories WHERE repoId=?').run(repo.repoId);
+    const next = repo.isDefault && this.registry.listProjectRepositories(repo.projectId)[0];
+    if (next) this.registry.upsertProjectRepository({ repoId: next.repoId, isDefault: true });
+    const key = this.key('repository', repo.repoId);
+    if (manual) this.remember(key, 0);
+    else this.db.prepare('DELETE FROM workspace_registry_defaults WHERE key=?').run(key);
+  }
+  saveAccount(orgId, slug, account) {
+    const id = 'github-' + this.key(orgId, slug.toLowerCase(), account.accountLogin, account.cliPath).slice(-32);
+    const prior = this.registry.getCredentialProfile(id);
+    if (!prior || !Object.keys(account).every(k => isDeepStrictEqual(account[k], prior[k])))
+      this.registry.upsertCredentialProfile({ ...account, id, label: account.accountLogin, checkedAt: Date.now() });
+    this.accounts.set(this.accountKey(orgId, slug), id);
+  }
+  syncOwners(owners) {
+    this.owners = owners;
+    this.accounts.clear();
+    this.connections.clear();
+    this.unbound.clear();
+    for (const owner of owners) {
+      try {
+        const current = githubSubscriptionSource(owner), config = current?.config;
+        const slug = githubSlug(config?.repository);
+        if (!slug) continue;
+        const key = this.accountKey(owner.instanceId, slug);
+        this.connections.set(key, activityHash([key, config.cli || 'gh', config.accessMode]));
+        const selected = selectedGithubConnection(owner, current);
+        if (selected?.login && selected.repository === config.repository && selected.cli === config.cli) {
+          const cli = config.cli || 'gh', managed = dirname(dirname(cli)) === join(owner.stateDir, 'github-connections');
+          this.saveAccount(owner.instanceId, slug, { accountLogin: selected.login, cliPath: cli,
+            kind: managed ? 'dpapi-token' : 'gh-cli', ...(managed && { credentialRef: config.cli }),
+            verifiedPull: true, verifiedPush: config.accessMode !== 'read-only' && selected.accessMode !== 'read-only' });
+        } else {
+          if (!selected?.login && (!config.cli || config.cli === 'gh')) this.unbound.add(key);
+          void this.discover(owner.instanceId, slug, config.cli || 'gh', config.accessMode);
+        }
+      } catch { /* An unavailable owner cannot establish a new login. */ }
+    }
+    this.refreshProjects();
+  }
+  refreshProjects() {
+    const projects = new Map(this.projects().map(project => [project.id, project]));
+    for (const id of this.store.registeredProjects()) if (!projects.has(id)) projects.set(id, { id });
+    for (const project of projects.values()) this.syncProject(project.id, this.store.getProjectAssets(project.id), project);
+  }
+  async discover(orgId, slug, cliPath = 'gh', accessMode) {
+    const accountKey = this.accountKey(orgId, slug);
+    const key = activityHash([accountKey, cliPath, accessMode]);
+    const cached = this.checks.get(key);
+    if (cached && cached.expires > Date.now()) {
+      if (cached.id && this.registry.getCredentialProfile(cached.id)) this.accounts.set(accountKey, cached.id);
+      return;
+    }
+    const check = { expires: Date.now() + 60_000 };
+    this.checks.set(key, check);
+    try {
+      const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
+      const profile = { kind: 'gh-cli', cliPath };
+      const { accountLogin: login } = await this.api.resolveCredentialToken(profile, { signal });
+      const { defaultBranch, ...rights } = await this.verify({ ...profile, accountLogin: login }, slug, signal);
+      if (signal.aborted || this.runtime.writeFreezeReason() || this.runtime.closing || this.accounts.has(accountKey)) return;
+      if (orgId !== null && this.connections.get(accountKey) !== key) return;
+      this.recordDefaultBranch(slug, defaultBranch);
+      this.saveAccount(orgId, slug, { ...profile, accountLogin: login, ...rights,
+        verifiedPush: rights.verifiedPush && accessMode !== 'read-only' });
+      check.id = this.accounts.get(accountKey);
+      this.refreshProjects();
+      this.runtime.githubSubscriptions?.rememberOwners(this.owners);
+    } catch { /* A local checkout remains usable without a connected GitHub account. */ }
+  }
+  async verify(profile, slug, signal = this.controller.signal) {
+    const account = await githubRead(this.api, profile, 'user', signal);
+    if (account.login?.toLowerCase() !== profile.accountLogin.toLowerCase()) throw new UserError('请重新连接这个 GitHub 账号。', 409);
+    const repo = await githubRead(this.api, profile, 'repos/' + slug, signal);
+    if (repo.full_name?.toLowerCase() !== slug.toLowerCase() || !repo.permissions?.pull)
+      throw new UserError('这个 GitHub 账号不能读取所选仓库，请检查权限。', 403);
+    return { defaultBranch: repo.default_branch, verifiedPull: true,
+      verifiedPush: repo.permissions.push === true, verifiedAdmin: repo.permissions.admin === true };
+  }
+  recordDefaultBranch(slug, branch) {
+    if (!branch) return;
+    branch = normalizeDefaultBranch(branch);
+    // Refresh metadata without changing the policy timestamp checked by
+    // paused work. A branch entered by the owner always wins.
+    this.db.prepare(`UPDATE project_repositories SET defaultBranch=?,defaultBranchSource='remote'
+      WHERE lower(slug)=? AND defaultBranchSource<>'explicit'`).run(branch, slug.toLowerCase());
+    this.branches.set(slug.toLowerCase(), branch);
+  }
+}
+
+// These routes take precedence over the broad /jarvis handler. The registry
+// GET supplies one owner-only CSRF token for all three repository operations.
+function repositoryHandler(runtime, csrf, action) {
+  const { ctx } = runtime;
+  return async (req, res) => {
+    const send = (status, result) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-store' });
+      res.end(JSON.stringify(result));
+    };
+    const { method, headers } = req;
+    const check = () => {
+      const { host, origin } = headers;
+      if (!['127.0.0.1', 'localhost'].some(name => host === name + ':' + ctx.webServer.port) ||
+          origin && origin !== 'http://' + host || headers['sec-fetch-site'] === 'cross-site')
+        throw new UserError('不允许跨站访问。', 403);
+      if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('暂时无法验证登录状态。', 503);
+      const rejection = ctx.connection.requestRejection(req);
+      if (rejection !== undefined) throw new UserError('请重新登录。', rejection);
+      const peer = ctx.connection.admit?.(req)?.peer;
+      if (!peer || peer !== ctx.connection.browserPeer || peer.principal?.kind !== 'owner')
+        throw new UserError('请从当前工作区的浏览器页面管理仓库。', 403);
+      if (runtime.closing || runtime.executionHeld || runtime.writeFreezeReason()) throw new UserError('服务还没准备好，请稍后重试。', 503);
+      if (method !== 'GET') {
+        if (headers['x-jarvis-csrf'] !== csrf) throw new UserError('页面会话已失效，请刷新页面。', 403);
+        runtime.checkProjectAssetsWrite();
+      }
+      return peer.principal;
+    };
+    try {
+      check();
+      if (action === 'registry' ? !['GET', 'PUT', 'POST', 'DELETE'].includes(method) : method !== 'POST')
+        throw new UserError('不支持这种操作。', 405);
+      const workRef = action === 'export' && /^\/jarvis\/api\/works\/([\w-]+)\/offline-source-exports$/.exec(req.url?.split(/[?#]/, 1)[0])?.[1];
+      if (action === 'export' && !workRef) throw new UserError('找不到这项任务。', 404);
+      const store = runtime.openWorkspaceHub(), service = store.repositories;
+      if (method !== 'GET') {
+        if (!/^application\/json(?:;|$)/i.test(headers['content-type'])) throw new UserError('请求格式不正确。', 415);
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of req) {
+          size += Buffer.byteLength(chunk);
+          if (size > 100_000) throw new UserError('请求内容过长。', 413);
+          chunks.push(Buffer.from(chunk));
+        }
+        const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const principal = check();
+        if (action === 'export') {
+          const result = await runtime.workspaces.read(() => runtime.authorizeOfflineSourceExports(workRef, input));
+          check();
+          return send(200, result);
+        }
+        if (action === 'resolve') {
+          const { operationId = input.opId, status, note, evidence } = input;
+          if (typeof operationId !== 'string' || !operationId.trim() || typeof note !== 'string' || !note.trim())
+            throw new UserError('请选择要核对的仓库操作，并说明核对结果。');
+          const ledger = runtime.externalOperationLedger;
+          const operation = ledger.getOperation(operationId);
+          if (!operation) throw new UserError('找不到这次仓库操作。', 404);
+          store.checkWorkProfile(operation.workRef);
+          if (ledger.isOperationInFlight(operation)) throw new UserError('这次操作仍在进行，请稍后再试。', 409);
+          const resolvedBy = principal.id ?? principal.principalId ?? principal.kind;
+          const resolved = await runtime.workspaces.read(() =>
+            ledger.resolveConflict(operationId, { status, note, resolvedBy, evidence }));
+          check();
+          return send(200, { ok: true, operationId, state: resolved.state });
+        }
+        await runtime.workspaces.read(() => changeRegistry(service, method, input, check));
+      }
+      check();
+      const { registry, db } = service;
+      const projectRepositories = db.prepare('SELECT repoId FROM project_repositories ORDER BY projectId,alias').all()
+        .map(row => registry.getProjectRepository(row.repoId));
+      const orgRepoPolicies = db.prepare('SELECT orgId,projectId FROM org_repo_policies ORDER BY orgId,projectId').all()
+        .map(row => registry.getOrgRepoPolicy(row.orgId, row.projectId));
+      const externalOperations = db.prepare('SELECT operationId,kind,orgId,workRef,repoId,targetRef,state,issuedAt,submittedAt,observedAt ' +
+        'FROM external_operations ORDER BY issuedAt DESC').all();
+      send(200, { csrf, credentialProfiles: registry.listCredentialProfiles().map(({ credentialRef, ...profile }) => profile),
+        projectRepositories, orgRepoPolicies, externalOperations });
+    } catch (error) {
+      const message = error instanceof UserError ? error.message : '无法保存或读取仓库设置，请核对账号、权限和仓库信息。';
+      send(error instanceof UserError ? error.status : 400, { error: runtime.workspaces?.api.redactCredentialSecrets?.(message) ?? message });
+    }
+  };
+}
+
+async function changeRegistry(service, method, input, check) {
+  const { registry, store, db } = service;
+  const { action, credentialProfile, projectRepository, orgRepoPolicy } = input;
+  if (action === 'verify' || action === 'verifyAccess') {
+    const repo = registry.getProjectRepository(input.repoId);
+    const profile = repo?.credentialId && registry.getCredentialProfile(repo.credentialId);
+    if (!profile) throw new UserError('请先为这个仓库选择 GitHub 账号。');
+    const { defaultBranch, ...rights } = await service.verify(profile, repo.slug);
+    check();
+    if (registry.getProjectRepository(repo.repoId)?.updatedAt !== repo.updatedAt ||
+        registry.getCredentialProfile(profile.id)?.updatedAt !== profile.updatedAt)
+      throw new UserError('仓库或账号已更改，请重新验证。', 409);
+    service.recordDefaultBranch(repo.slug, defaultBranch);
+    registry.upsertCredentialProfile({ ...profile, ...rights, checkedAt: Date.now() });
+    return;
+  }
+  if ([credentialProfile, projectRepository, orgRepoPolicy].filter(Boolean).length !== 1)
+    throw new UserError('请每次只修改一个账号、仓库或部门权限。');
+  store.transaction(() => {
+    if (credentialProfile) {
+      const { id, cliPath, host } = credentialProfile;
+      if (method === 'DELETE') {
+        if (!db.prepare('DELETE FROM credential_profiles WHERE id=?').run(id).changes) throw new UserError('找不到这个账号。', 404);
+        return;
+      }
+      if (host && host !== 'github.com' || cliPath && cliPath !== 'gh' && !service.owners.some(owner =>
+        githubSubscriptionSource(owner)?.config?.cli === cliPath)) throw new UserError('请先在组织设置中连接 GitHub。');
+      registry.upsertCredentialProfile({ ...credentialProfile, verifiedPull: false, verifiedPush: false,
+        verifiedAdmin: false, checkedAt: null });
+    } else if (projectRepository) {
+      const { repoId, localCheckoutPath, bareHubPath, ...settings } = projectRepository;
+      if (method === 'DELETE') {
+        const repo = registry.getProjectRepository(repoId);
+        if (!repo) throw new UserError('找不到这个仓库。', 404);
+        service.removeRepo(repo, true);
+        return;
+      }
+      if (bareHubPath || localCheckoutPath && !isAbsolute(localCheckoutPath))
+        throw new UserError('请填写本机仓库的完整路径。');
+      if (settings.defaultBranch != null) settings.defaultBranch = normalizeDefaultBranch(settings.defaultBranch);
+      const saved = registry.upsertProjectRepository({ ...settings, repoId, ...(localCheckoutPath !== undefined && { localCheckoutPath }) });
+      service.validateSelection(saved.projectId, store.getProjectAssets(saved.projectId), registry.listProjectRepositories(saved.projectId));
+      service.remember(service.key('repository', saved.repoId), 0);
+      service.policies(saved.projectId);
+    } else {
+      const { orgId, projectId } = orgRepoPolicy;
+      if (method === 'DELETE') db.prepare('DELETE FROM org_repo_policies WHERE orgId=? AND projectId=?').run(orgId, projectId);
+      else registry.setOrgRepoPolicy(orgRepoPolicy);
+      service.remember(service.key('policy', orgId, projectId), 0);
+    }
+  });
+}
+
+// Observe the committed source of a running owner. A project permission alone
+// never enables notifications, and the Worker cannot nominate an executable.
+function selectedGithubConnection({ stateDir }, { config, revision }) {
+  const path = join(stateDir, 'github-connection.json');
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
+  const record = JSON.parse(readFileSync(path, 'utf8'));
+  const committed = record?.status === 'saving' && revision > record.revision &&
+    record.repository === config.repository && record.cli === config.cli &&
+    (config.accessMode ?? 'write') === (record.accessMode ?? 'write');
+  return record?.status === 'connected' || committed ? record : record?.selected;
+}
+
+function githubSubscriptionSource({ instanceId, stateDir }) {
+  const file = join(stateDir, 'orchestrator.sqlite');
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || relative(file, realpathSync.native(file))) return;
+  const marker = JSON.parse(readFileSync(join(stateDir, 'process-instance.json'), 'utf8'));
+  if (marker.instanceId !== instanceId) return;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
+    const row = db.prepare(`SELECT s.value -> '$.settings.sources.github' AS source,
+      s.value ->> '$.savedAt' AS savedAt, CAST(r.value AS INTEGER) AS revision FROM kv r JOIN kv s ON s.key='settings-version:' || r.value
+      WHERE r.key='settings-revision' AND s.value ->> '$.revision'=CAST(r.value AS INTEGER)`).get();
+    if (row?.source) return { ...JSON.parse(row.source), savedAt: row.savedAt, revision: row.revision };
+  } finally { db.close(); }
+}
+
+async function githubRead(api, profile, path, signal, ...args) {
+  const output = await api.runHostGhCommand(profile, ['api', path, '--hostname', 'github.com', '--method', 'GET', ...args],
+    { signal, timeoutMs: 60000, maxBuffer: 16 * 1024 * 1024 });
+  if (output.code) throw new UserError('GitHub 读取失败，请核对这个账号的仓库权限。', 403);
+  return JSON.parse(output.stdout ?? output);
+}
+
+async function readGithubNotifications({ accountLogin, repoSlug, profile, since, signal, api }) {
+  const get = (path, ...args) => githubRead(api, profile, path, signal, ...args);
+  const checkAccount = async () => {
+    if ((await get('user')).login?.toLowerCase() !== accountLogin) throw new Error('GitHub 登录账号已更改，请重新连接。');
+  };
+  await checkAccount();
+  const pages = await get('repos/' + repoSlug + '/notifications?all=true&per_page=100&since=' +
+    encodeURIComponent(new Date(since).toISOString()), '--paginate', '--slurp');
+  await checkAccount();
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error('GitHub 通知不完整，请稍后重试。');
+  return pages.flat();
+}
+
+// One host timer and one authenticated read per account/repository. GitHub
+// updates notification rows in place. Keep an ordered, append-only local feed
+// so an offline recipient can resume even when a remote row has changed.
+class GithubSubscriptions {
+  groups = new Map();
+  constructor(runtime, store, registry, api) {
+    this.runtime = runtime;
+    this.api = api;
+    this.store = store;
+    this.registry = registry;
+    this.collector = new api.GithubCollector({ store: new api.GithubCollectorStore(store.db),
+      pollUpstream: input => this.read(input) });
+  }
+  current(owner, repoId) {
+    const { instanceId, orgTree, isCurrent } = owner;
+    if (this.runtime.closing || this.runtime.executionHeld || this.runtime.writeFreezeReason() ||
+        this.runtime.isDraining?.() || !isCurrent()) return;
+    if (!this.store.db.prepare('SELECT 1 FROM org_repo_policies LIMIT 1').get()) return;
+    let source, selected;
+    try {
+      source = githubSubscriptionSource(owner);
+      if (source?.enabled !== true || !source.config?.repository || !source.config.cli) return;
+      selected = selectedGithubConnection(owner, source);
+    } catch { return; }
+    const slug = source.config.repository.toLowerCase();
+    // Credentials inherited for fetching a checkout cannot subscribe this
+    // organization to another account's notifications. Recheck the saved
+    // selection on delivery as well as when joining a shared poll.
+    if (typeof selected?.login !== 'string' || !selected.login || selected.repository !== source.config.repository ||
+        selected.cli !== source.config.cli) return;
+    const login = selected.login.toLowerCase(), live = owner.notificationIdentity?.();
+    if (live && (live.accountLogin !== login || live.repoSlug !== slug)) return;
+    const service = this.store.repositories;
+    const own = service.accounts.get(service.accountKey(instanceId, slug));
+    const profile = own && this.registry.getCredentialProfile(own);
+    if (!profile?.verifiedPull || profile.accountLogin.toLowerCase() !== login || profile.cliPath !== selected.cli) return;
+    const tree = typeof orgTree === 'function' ? orgTree() : orgTree;
+    const repo = this.registry.resolveEffectiveOrgRepos(instanceId, tree)
+      .find(item => item.slug.toLowerCase() === slug && (!repoId || item.repoId === repoId));
+    if (repo) return { repo, profile, source };
+  }
+  // A stopped organization has no IPC endpoint. Save only its subscription
+  // so the feed can queue its events when another organization polls.
+  rememberOwners(owners) {
+    const orgTree = owners.map(({ instanceId: id, parent }) => ({ id, parent }));
+    for (const owner of owners) {
+      try {
+        const match = this.current({ ...owner, orgTree, isCurrent: () => true });
+        if (!match) continue;
+        const { repo, profile, source } = match;
+        this.store.db.prepare(`INSERT OR IGNORE INTO github_notification_subscribers
+          (subscriberOrgId,streamKind,accountLogin,repoSlug,since) VALUES (?,?,?,?,?)`)
+          .run(this.store.projectKey(owner.instanceId), 'notifications', profile.accountLogin.toLowerCase(),
+            repo.slug.toLowerCase(), Date.parse(source.savedAt) || Date.now());
+      } catch {
+        this.runtime.ctx.logger?.warn?.('暂时无法核对部门的 GitHub 通知设置，将在下次启动时重试。');
+      }
+    }
+  }
+  subscribe(owner) {
+    if (this.closed || typeof owner.deliverGithubNotification !== 'function') return;
+    this.collector.resetTransientRetries(this.store.projectKey(owner.instanceId));
+    let membership, stopped = false;
+    const stop = async () => {
+      stopped = true;
+      await membership?.leave();
+    };
+    // Re-check on the child's normal polling cadence. A late account probe
+    // or a changed registry entry can switch ownership without a restart.
+    stop.isManaged = () => {
+      if (stopped || this.closed || !owner.isCurrent()) return false;
+      if (membership?.permitted()) return true;
+      if (membership) {
+        void membership.leave().catch(() => {});
+        membership = undefined;
+      }
+      const match = this.current(owner);
+      if (!match) return false;
+      membership = this.join(owner, match);
+      return true;
+    };
+    stop.isManaged();
+    return stop;
+  }
+  join(owner, match) {
+    const { repo, profile, source } = match;
+    const scope = { accountLogin: profile.accountLogin.toLowerCase(), repoSlug: repo.slug.toLowerCase() };
+    const key = JSON.stringify(scope);
+    const group = this.groups.get(key) ?? { scope, members: new Set(), controller: new AbortController() };
+    const permitted = () => {
+      const live = this.current(owner, repo.repoId);
+      return live?.repo.updatedAt === repo.updatedAt && live.profile.updatedAt === profile.updatedAt &&
+        live.profile.id === profile.id && live.profile.accountLogin.toLowerCase() === scope.accountLogin &&
+        live.repo.slug.toLowerCase() === scope.repoSlug;
+    };
+    const subscriberOrgId = this.store.projectKey(owner.instanceId), streamKind = 'notifications';
+    const subscription = { ...scope, subscriberOrgId, streamKind };
+    const { db } = this.store;
+    // Membership survives a process stop. A later settings save must not
+    // move the subscription start past still-undelivered events.
+    const prior = this.collector.store.getCursor(subscription);
+    const previous = prior && db.prepare(`SELECT min(e.updatedAt) AS oldest FROM github_org_notifications n
+      JOIN github_notification_events e USING(seq) WHERE n.subscriberOrgId=? AND n.streamKind=?
+      AND e.accountLogin=? AND e.repoSlug=? AND n.deliveredAt IS NULL`)
+      .get(subscriberOrgId, streamKind, scope.accountLogin, scope.repoSlug).oldest;
+    const since = Math.min(Date.parse(source.savedAt) || Date.now(), previous ?? Infinity);
+    db.prepare(`INSERT INTO github_notification_subscribers(subscriberOrgId,streamKind,accountLogin,repoSlug,since)
+      VALUES (?,?,?,?,?) ON CONFLICT(subscriberOrgId,streamKind,accountLogin,repoSlug)
+      DO UPDATE SET since=min(since,excluded.since)`)
+      .run(subscriberOrgId, streamKind, scope.accountLogin, scope.repoSlug, since);
+    const member = { permitted, profile, subscriberOrgId, since: db.prepare(`SELECT since FROM github_notification_subscribers
+      WHERE subscriberOrgId=? AND streamKind=? AND accountLogin=? AND repoSlug=?`)
+      .get(subscriberOrgId, streamKind, scope.accountLogin, scope.repoSlug).since,
+      interval: 1000 * Math.max(60, Number(source.config.pollSeconds) || 60) };
+    const deliver = async ({ cursor, event, signal }) => {
+      if (!group.members.has(member) || !permitted()) return false;
+      if (event.updatedAt < member.since) return true;
+      const interrupted = Promise.withResolvers();
+      member.interrupt = () => interrupted.resolve(false);
+      let delivered;
+      try {
+        delivered = await Promise.race([interrupted.promise,
+          owner.deliverGithubNotification({ ...scope, ...event, since: member.since })]);
+      } finally { member.interrupt = undefined; }
+      if (signal?.aborted || !group.members.has(member) || !permitted()) return false;
+      // The collector owns delivery state and cursor advancement in the
+      // same fenced transaction. Never acknowledge an IPC failure here.
+      if (delivered === true || delivered?.ok === true) return true;
+      return delivered?.permanent === true ? { statusCode: 410 } : false;
+    };
+    const unsubscribe = this.collector.subscribe({ ...subscription, deliver });
+    member.unsubscribe = () => {
+      member.interrupt?.();
+      unsubscribe();
+    };
+    group.members.add(member);
+    this.groups.set(key, group);
+    group.replay = true;
+    if (!group.pending) this.schedule(group, 0);
+    const leave = async () => {
+      member.unsubscribe();
+      group.members.delete(member);
+      if (group.members.size || this.groups.get(key) !== group) return;
+      clearTimeout(group.timer);
+      group.controller.abort();
+      this.groups.delete(key);
+      await group.pending?.catch(() => {});
+    };
+    return { leave, permitted };
+  }
+  schedule(group, delay) {
+    clearTimeout(group.timer);
+    group.timer = setTimeout(async () => {
+      group.timer = undefined;
+      let retryAfter = 0;
+      try {
+        group.pending = this.collector.poll(group.scope);
+        const result = await group.pending;
+        if (result.busy) retryAfter = 5000;
+        if (result.unacknowledged) this.runtime.ctx.logger?.warn?.('部分部门尚未收到 GitHub 通知，将在下次读取时重试。');
+      } catch {
+        retryAfter = 5000;
+        if (!this.closed && group.members.size) this.runtime.ctx.logger?.warn?.('暂时无法读取 GitHub 通知，将在下次读取时重试。');
+      } finally {
+        group.pending = undefined;
+        if (!this.closed && group.members.size) {
+          const interval = Math.min(...[...group.members].map(item => item.interval));
+          const wait = group.replay ? 0 : group.localOnly ? Math.max(0, (group.lastPoll ?? 0) + interval - Date.now()) : interval;
+          this.schedule(group, Math.max(wait, retryAfter));
+        }
+      }
+    }, delay).unref();
+  }
+  async read({ accountLogin, repoSlug, signal: leaseSignal }) {
+    const group = this.groups.get(JSON.stringify({ accountLogin, repoSlug }));
+    const active = [...group?.members ?? []].filter(member => member.permitted());
+    if (!active.length) return [];
+    const signal = AbortSignal.any([leaseSignal, group.controller.signal]);
+    const { db } = this.store;
+    const inbox = [{ streamKind: 'notifications', native: true }];
+    const batch = () => {
+      // Enqueue for offline subscribers too. The collector pages each
+      // recipient's durable inbox with listDueNotifications under its lease.
+      // A recipient's retry cursor never determines another's scan range.
+      db.prepare(`INSERT OR IGNORE INTO github_org_notifications(subscriberOrgId,streamKind,seq,receivedAt)
+        SELECT s.subscriberOrgId,s.streamKind,e.seq,? FROM github_notification_subscribers s
+        JOIN github_notification_events e USING(accountLogin,repoSlug)
+        WHERE s.accountLogin=? AND s.repoSlug=? AND e.updatedAt>=s.since AND e.seq>coalesce((
+          SELECT n.seq FROM github_org_notifications n JOIN github_notification_events prior USING(seq)
+          WHERE n.subscriberOrgId=s.subscriberOrgId AND n.streamKind=s.streamKind
+            AND prior.accountLogin=s.accountLogin AND prior.repoSlug=s.repoSlug ORDER BY n.seq DESC LIMIT 1),0)`)
+        .run(Date.now(), accountLogin, repoSlug);
+      return inbox;
+    };
+    const replay = group.replay;
+    group.replay = false;
+    group.localOnly = false;
+    signal.throwIfAborted();
+    if (replay) {
+      // Do not make a recovering child's pending deliveries depend on the
+      // availability of the upstream notification feed.
+      this.store.transaction(batch);
+      const pending = db.prepare(`SELECT 1 FROM github_org_notifications n JOIN github_notification_events e USING(seq)
+        WHERE n.subscriberOrgId=? AND n.streamKind='notifications' AND e.accountLogin=? AND e.repoSlug=?
+          AND n.status='pending' AND (n.nextRetryAt IS NULL OR n.nextRetryAt<=?) LIMIT 1`);
+      if (active.some(member => pending.get(member.subscriberOrgId, accountLogin, repoSlug, Date.now())) ||
+          Date.now() - (group.lastPoll ?? 0) < 60_000) {
+        group.localOnly = true;
+        return inbox;
+      }
+    }
+    const last = db.prepare('SELECT max(updatedAt) AS stamp FROM github_notification_events WHERE accountLogin=? AND repoSlug=?')
+      .get(accountLogin, repoSlug).stamp;
+    const since = last === null ? Math.min(...active.map(item => item.since)) : last - 5000;
+    const read = this.runtime.config.workspaceHub?.pollGithubNotifications ?? readGithubNotifications;
+    group.lastPoll = Date.now();
+    let rows;
+    try { rows = await read({ accountLogin, repoSlug, profile: active[0].profile, since, signal, api: this.api }); }
+    catch {
+      signal.throwIfAborted();
+      this.runtime.ctx.logger?.warn?.('暂时无法读取 GitHub 新通知，先重试本机已保存的通知。');
+      return inbox;
+    }
+    signal.throwIfAborted();
+    if (!group.members.has(active[0]) || !active[0].permitted()) return [];
+    return this.store.transaction(() => {
+      const save = db.prepare(`INSERT INTO github_notification_events
+        (accountLogin,repoSlug,notificationId,updatedAt,subjectType,subjectNumber) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(accountLogin,repoSlug,notificationId,updatedAt) DO NOTHING`);
+      for (const row of rows.toReversed()) {
+        const stamp = Date.parse(row.updated_at), type = row.subject?.type;
+        if (row.repository?.full_name?.toLowerCase() !== repoSlug || !Number.isFinite(stamp) ||
+            !/^[0-9]+$/.test(row.id) || !/^[a-z]+$/i.test(type ?? '')) throw new Error('GitHub 通知与仓库不符，请重新读取。');
+        const number = /\/(?:issues|pulls)\/(\d+)$/.exec(row.subject.url ?? '')?.[1];
+        save.run(accountLogin, repoSlug, String(row.id), stamp, type, number ? Number(number) : null);
+      }
+      return batch();
+    });
+  }
+  async close() {
+    this.closed = true;
+    const pending = [];
+    for (const group of this.groups.values()) {
+      clearTimeout(group.timer);
+      group.controller.abort();
+      for (const member of group.members) member.unsubscribe();
+      pending.push(group.pending);
+    }
+    this.groups.clear();
+    this.collector.close();
+    await Promise.allSettled(pending);
+  }
+}
+
 // The shared store owns revisions, leases and cleanup. Keep the host's extra
 // records in the same database so a restart never needs client-supplied paths,
 // Git commits, backup plans or a second copy of the project settings.
@@ -1829,14 +2764,23 @@ function openTaskStore(api, options, profilePrefix) {
     }
     projectId(key) { return key?.startsWith(profilePrefix) ? key.slice(profilePrefix.length) : key; }
     saveProjectAssets(assets) {
-      return super.saveProjectAssets({ ...assets, projectKey: this.projectKey(assets.projectKey) });
+      assets = normalizeAssetBranches(assets);
+      const fromRepository = assets.repositoryUrl || Array.isArray(assets.repositories);
+      this.repositories?.validateAssets(this.projectId(assets.projectKey), assets);
+      const result = super.saveProjectAssets({ ...(fromRepository && { sources: [] }), ...assets,
+        projectKey: this.projectKey(assets.projectKey) });
+      this.repositories?.syncProject(result.projectKey, result);
+      return result;
     }
     getProjectAssets(key) {
       const assets = super.getProjectAssets(this.projectKey(key));
-      return assets && { ...assets, projectKey: this.projectId(assets.projectKey) };
+      // Older settings may contain a full ref. A short-name comparison on
+      // reopen avoids updating the timestamp of an unchanged project.
+      return assets && { ...normalizeAssetBranches(assets), projectKey: this.projectId(assets.projectKey) };
     }
     deleteProjectAssets(key) {
       this.db.prepare('DELETE FROM project_assets WHERE projectKey=?').run(this.projectKey(key));
+      this.repositories?.syncProject(this.projectId(key), null);
     }
     registeredProjects() {
       return this.db.prepare('SELECT projectKey FROM project_assets WHERE projectKey GLOB ?')
@@ -1977,7 +2921,10 @@ function openTaskStore(api, options, profilePrefix) {
         }
       } else if (kind === 'git-tree') {
         const git = sources.filter(s => s.kind === 'git' && s.repoKey === (input.repoKey ?? input.projectKey));
-        if (git.length === 1) binding = { source: git[0] };
+        if (git.length === 1) {
+          const { mountId, repoId } = input.sourceBinding ?? {};
+          binding = { source: git[0], sourceKey: git[0].repoKey, ...(mountId && { mountId, repoId }) };
+        }
       }
       if (binding?.source.localPath) {
         const path = realpathSync(binding.source.localPath);
@@ -2008,6 +2955,22 @@ function openTaskStore(api, options, profilePrefix) {
       );
       CREATE INDEX IF NOT EXISTS workspace_history ON workspace_changes(workRef);
       CREATE TABLE IF NOT EXISTS workspace_operations (id TEXT PRIMARY KEY, expected TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS github_notification_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, accountLogin TEXT NOT NULL, repoSlug TEXT NOT NULL,
+        notificationId TEXT NOT NULL, updatedAt INTEGER NOT NULL, subjectType TEXT NOT NULL, subjectNumber INTEGER,
+        UNIQUE(accountLogin,repoSlug,notificationId,updatedAt)
+      );
+      CREATE TABLE IF NOT EXISTS github_org_notifications (
+        subscriberOrgId TEXT NOT NULL, streamKind TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES github_notification_events(seq),
+        receivedAt INTEGER NOT NULL, deliveredAt INTEGER, PRIMARY KEY(subscriberOrgId,streamKind,seq)
+      );
+      CREATE TABLE IF NOT EXISTS github_notification_subscribers (
+        subscriberOrgId TEXT NOT NULL, streamKind TEXT NOT NULL, accountLogin TEXT NOT NULL, repoSlug TEXT NOT NULL,
+        since INTEGER NOT NULL, PRIMARY KEY(subscriberOrgId,streamKind,accountLogin,repoSlug)
+      );
+      CREATE TABLE IF NOT EXISTS workspace_order_attestations (
+        id TEXT PRIMARY KEY, binding TEXT NOT NULL, proof TEXT NOT NULL
+      );
       -- The engine uses INSERT OR IGNORE before deleting an expired writer.
       -- Never discard another process's plan if that insert was skipped.
       CREATE TEMP TRIGGER keep_unarchived_write BEFORE DELETE ON main.hub_operations
@@ -2023,6 +2986,8 @@ function openTaskStore(api, options, profilePrefix) {
         outcome TEXT NOT NULL, expected TEXT
       );
     `);
+    if (!store.db.prepare('PRAGMA table_info(github_org_notifications)').all().some(row => row.name === 'deliveredAt'))
+      store.db.exec('ALTER TABLE github_org_notifications ADD COLUMN deliveredAt INTEGER');
     store.getActiveBlockingWork();
     return store;
   } catch (error) { store.close(); throw error; }
@@ -2036,8 +3001,21 @@ function workSources(store, workRef, repoKey) {
   const found = new Map();
   for (const scope of scopes) {
     const projectKey = scope.projectKey ?? scope.projectId;
-    const sources = scope.sources ?? (scope.source ? [scope.source] : scope.kind ? [scope] :
+    let sources = scope.sources ?? (scope.source ? [scope.source] : scope.kind ? [scope] :
       projectKey && store.getProjectAssets(projectKey)?.sources || []);
+    const registered = projectKey && store.repoRegistry?.listProjectRepositories(projectKey);
+    if (registered?.length) {
+      const matched = new Set();
+      const entries = registered.map(repo => {
+        const prior = sources.find(s => s.kind === 'git' && (s.alias === repo.alias ||
+          githubSlug(s.remoteUrl)?.toLowerCase() === repo.slug.toLowerCase() ||
+          s.localPath && s.localPath === repo.localCheckoutPath));
+        if (prior) matched.add(prior);
+        return { ...prior, kind: 'git', alias: repo.alias, repoKey: repo.repoId,
+          localPath: repo.localCheckoutPath ?? prior?.localPath, remoteUrl: repo.remoteUrl };
+      });
+      sources = [...sources.filter(s => !matched.has(s)), ...entries];
+    }
     const multiRepo = sources.filter(source => source.kind === 'git').length > 1;
     for (const source of sources) {
       if (scope.alias && scope.alias !== source.alias) continue;
@@ -2382,9 +3360,15 @@ class WorkspaceOperations {
     const { runtime, store } = this;
     const value = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value;
     const stale = new Set(store.registeredProjects());
-    for (const { id, assets } of value.projects) {
-      if (!assets) continue;
-      store.saveProjectAssets({ projectKey: id, ...normalizeProjectAssets(assets) });
+    for (const project of value.projects) {
+      const { id, assets } = project;
+      if (!assets) {
+        store.repositories.syncProject(id, null, project);
+        continue;
+      }
+      const normalized = { projectKey: id, ...normalizeProjectAssets(assets) };
+      if (!isDeepStrictEqual(normalized, store.getProjectAssets(id))) store.saveProjectAssets(normalized);
+      else store.repositories.syncProject(id, normalized, project);
       stale.delete(id);
     }
     for (const id of stale) store.deleteProjectAssets(id);
@@ -2749,12 +3733,15 @@ class WorkspaceOperations {
       item.localPath === source.localPath), kind, source.alias);
     const project = source.projectKey && store.getProjectAssets(source.projectKey);
     const configured = project?.sources.find(s => s.alias === source.alias && s.kind === kind);
+    const registeredRepo = kind === 'git' && store.repoRegistry?.getProjectRepository(revision.repoKey);
+    const matchingRepo = registeredRepo && registeredRepo.projectId === source.projectKey &&
+      registeredRepo.alias === source.alias && registeredRepo.localCheckoutPath === source.localPath;
     if ([source, allowed, configured].some(s => s?.writePolicy === 'readonly-link'))
       throw new UserError('这个来源只允许查看，不能修改原文件。', 403);
     const { path, identity } = binding.destination;
     if (!identity || directoryIdentity(path) !== identity ||
         !existsSync(source.localPath) || realpathSync(source.localPath) !== path ||
-        (project || binding.registered) && configured?.localPath !== source.localPath)
+        (project || binding.registered) && !matchingRepo && configured?.localPath !== source.localPath)
       throw new UserError('本机来源已改变，请核对目录后重新发布。', 409);
     let result;
     if (kind === 'git') {

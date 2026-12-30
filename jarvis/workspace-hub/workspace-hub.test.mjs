@@ -11,6 +11,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { WorkspaceAllocator } from '../process-runtime/slot-workspace-mount.mjs';
 import {
   SharedTaskStore, WarmSlotPool, allocateSlotRuntimeEnv, detectProjectSource, diffFolderRevision,
   ensureBareHub, getDiskFreeBytes, gitRun, inspectDirtyAndCommit, inspectGitWorktreeState, landRevision, normalizeNfcPath,
@@ -274,6 +275,295 @@ test('研发原位发布 r2 时测试与质审仍读取 r1，提交检查拦截�
   check.equal(read(restored.slotPath), 'v1\n');
   t.diagnostic(JSON.stringify({ ports: [dev, qa, review].map(x => x.portBase), changedFiles: diff.changedFiles,
     r1: r1.headSha.slice(0, 10), r2: r2.headSha.slice(0, 10) }));
+});
+
+for (const publish of [false, true]) {
+  test(`同一任务并行${publish ? '发布版本' : '只读验证'}时，另一目录能保存改动、归还并立即复用`, async t => {
+    const f = fixture(t), { store, pool, acquire, release, check } = f;
+    const cfg = await setup(f), { workRef, projectKey, hubDir } = cfg;
+    const first = await acquire({ ...cfg, role: publish ? 'dev' : 'qa' });
+    const sibling = await acquire({ ...cfg, role: 'quality' });
+    check.deepEqual([first.slotIndex, sibling.slotIndex], [0, 1]);
+    const revisions = [];
+    if (publish) {
+      put(first.slotPath, 'source.txt', 'delivery\n');
+      const change = await commit(first.slotPath, 'delivery');
+      revisions.push(await store.publishRevision({ ...change, workRef, repoKey: projectKey, kind: 'git-tree', stageOnly: true }));
+    }
+
+    // Hold the first verification open until the sibling has returned its
+    // directory and another borrower has checked out the same slot.
+    const entered = Promise.withResolvers(), proceed = Promise.withResolvers();
+    const promoted = [];
+    const record = role => db => {
+      check.ok(db.isTransaction);
+      promoted.push(role);
+    };
+    const pending = store.promoteWorkspaceRevisions(workRef, revisions, async () => {
+      entered.resolve();
+      await proceed.promise;
+    }, record('first'));
+    try {
+      await Promise.race([entered.promise, pending]);
+      const publishes = () => store.getActiveBlockingWork().filter(w => w.kind === 'publish').map(w => w.workRef);
+      check.deepEqual(publishes(), publish ? [workRef] : []);
+      put(sibling.slotPath, 'review.log', 'private review\n');
+      const saved = await pool.saveSlotWip(sibling.leaseId, 'refs/sj/wip/' + workRef + '/quality');
+      await store.promoteWorkspaceRevisions(workRef, [],
+        () => pool.verifySlotWip(sibling.leaseId, saved, sibling.fence), record('quality'));
+      await release(sibling, { saved });
+      const next = await acquire(cfg);
+      check.equal(next.slotId, sibling.slotId);
+      check.notEqual(next.leaseId, sibling.leaseId);
+      check.equal(existsSync(join(next.slotPath, 'review.log')), false);
+      check.equal(await git(hubDir, 'show', saved.wipRef + ':review.log'), 'private review');
+      check.deepEqual(publishes(), publish ? [workRef] : []);
+      check.deepEqual(promoted, ['quality']);
+      check.deepEqual(store.listRevisions(workRef), []);
+      await release(next);
+    } finally {
+      proceed.resolve();
+      await pending;
+    }
+    check.deepEqual(promoted, ['quality', 'first']);
+    check.deepEqual(store.listRevisions(workRef).map(r => r.headSha), revisions.map(r => r.headSha));
+    await release(first);
+    check.deepEqual(store.listRecoveryRequired(), []);
+    check.deepEqual(store.getActiveBlockingWork(), []);
+  });
+}
+
+test('运行中的程序阻止归还，空闲目录只受明确使用该目录的程序影响', async t => {
+  const f = fixture(t), { store, acquire, release, check } = f;
+  const cfg = await setup(f), { workRef } = cfg;
+  const slot = await acquire(cfg);
+  const bound = store.registerRuntimeRun({ workRef, leaseId: slot.leaseId, pid: process.pid });
+  try {
+    check.throws(() => store.beginSlotRemoval(slot.leaseId), /运行/);
+    check.throws(() => store.releaseLease(slot.leaseId), /运行/);
+    await check.rejects(release(slot, { killSubprocesses: false }), /运行/);
+  } finally { store.finishRuntimeRun(bound); }
+  await release(slot);
+
+  // A restored database can still point a live run at an idle directory.
+  const lingering = store.registerRuntimeRun({ workRef, pid: process.pid });
+  try {
+    store.db.prepare('UPDATE runtime_runs SET slotId=? WHERE runToken=?').run(slot.slotId, lingering);
+    check.throws(() => store.reserveSlot({ ...cfg, role: 'qa', maxSlots: 1, leaseMs: 60_000 }), { code: 'SLOT_POOL_BUSY' });
+  } finally { store.finishRuntimeRun(lingering); }
+
+  const unbound = store.registerRuntimeRun({ workRef: workRef.toLowerCase(), pid: process.pid });
+  try {
+    const next = await acquire(cfg);
+    check.equal(next.slotId, slot.slotId);
+    check.throws(() => store.beginSlotRemoval(next.leaseId, { checkpoint: true }), /运行/);
+    check.throws(() => store.releaseLease(next.leaseId), /运行/);
+    check.throws(() => store.releaseLease(next.leaseId, { failed: true }), /运行/);
+  } finally { store.finishRuntimeRun(unbound); }
+  check.deepEqual(store.listRecoveryRequired(), []);
+});
+
+test('R19-20 归还期间拒绝同一任务的新进程，移除前再次核对进程和挂载', async t => {
+  const f = fixture(t), { store, dataRoot, acquire, release, check } = f;
+  const slot = await acquire(await setup(f));
+  const { leaseId, slotId, workRef } = slot;
+  const peer = new SharedTaskStore({ dataRoot, tmutil: false });
+  const removing = () => peer.db.prepare('SELECT removing FROM slot_leases WHERE leaseId=?').get(leaseId)?.removing;
+  const blocked = { message: '任务还在运行，请等后台服务结束后再移除工作目录' };
+  try {
+    check.ok(store.beginSlotRemoval(leaseId));
+    check.throws(() => peer.registerRuntimeRun({ workRef: workRef.toLowerCase(), pid: process.pid }),
+      { message: '任务还在归还或移除工作目录，请稍后再启动进程' });
+    check.throws(() => peer.registerRuntimeRun({ workRef, leaseId, pid: process.pid }), /不匹配/);
+    check.equal(peer.db.prepare('SELECT count(*) AS n FROM runtime_runs').get().n, 0);
+    const other = peer.registerRuntimeRun({ workRef: 'JW-other', pid: process.pid });
+    check.ok(peer.finishRuntimeRun(other));
+
+    // Simulate an older writer that registered after the removal began.
+    for (const binding of [null, slotId]) {
+      peer.db.prepare(`INSERT INTO runtime_runs(runToken,workRef,slotId,pid,ports,startedAt)
+        VALUES ('late',?,?,?,'[]',?)`).run(workRef.toLowerCase(), binding, process.pid, Date.now());
+      try {
+        check.throws(() => store.endSlotRemoval(leaseId, true), blocked);
+        check.equal(removing(), 1);
+      } finally { peer.finishRuntimeRun('late'); }
+    }
+    check.ok(store.endSlotRemoval(leaseId, false));
+    // A checkpoint can start after unlinking, while the mount is still pinned.
+    peer.pinTicketLink('checkpoint', join(f.root, 'removed-link'), slot);
+    check.ok(store.beginSlotRemoval(leaseId, { checkpoint: true }));
+    check.throws(() => store.endSlotRemoval(leaseId, true), blocked);
+    check.equal(removing(), 1);
+    check.ok(store.endSlotRemoval(leaseId, false));
+    check.equal(removing(), 0);
+  } finally {
+    peer.db.prepare("DELETE FROM ticket_slot_links WHERE mountId='checkpoint'").run();
+    peer.close();
+    store.endSlotRemoval(leaseId, false);
+  }
+  await release(slot, { remove: true });
+  check.equal(store.endSlotRemoval(leaseId, true), false);
+  check.equal(store.db.prepare('SELECT 1 FROM slot_leases WHERE slotId=?').get(slotId), undefined);
+});
+
+test('R19-21 保存或归还被拒绝时保留原租约和其他调用者的移除状态', async t => {
+  const f = fixture(t), { store, pool, acquire, release, check } = f;
+  const slot = await acquire(await setup(f));
+  const { workRef, leaseId, slotId } = slot;
+  const wipRef = 'refs/sj/wip/' + workRef + '/retry';
+  put(slot.slotPath, 'review.log', 'keep this draft');
+  const quarantine = t.mock.method(pool, 'quarantineSlot');
+  const state = () => store.db.prepare(`SELECT leaseId,fence,status,removing,recoveryLeaseId
+    FROM slot_leases WHERE slotId=?`).get(slotId);
+  const expectBusy = async removing => {
+    const before = state();
+    check.equal(before.leaseId, leaseId);
+    check.equal(before.removing, removing);
+    for (const attempt of [() => pool.releaseSlot(leaseId), () => pool.saveSlotWip(leaseId, wipRef)]) {
+      await check.rejects(attempt(), /运行/);
+      check.equal(quarantine.mock.callCount(), 0);
+      check.deepEqual(state(), before);
+    }
+  };
+  for (const binding of [undefined, leaseId]) {
+    const token = store.registerRuntimeRun({ workRef, leaseId: binding, pid: process.pid });
+    try { await expectBusy(0); }
+    finally { store.finishRuntimeRun(token); }
+  }
+  check.ok(store.beginSlotRemoval(leaseId));
+  try { await expectBusy(1); }
+  finally { store.endSlotRemoval(leaseId, false); }
+  const link = join(f.root, 'mounted-repo');
+  mkdirSync(link);
+  store.pinTicketLink('mounted', link, slot);
+  try { await expectBusy(0); }
+  finally { store.db.prepare("DELETE FROM ticket_slot_links WHERE mountId='mounted'").run(); }
+
+  check.ok(store.isSlotActive(slot));
+  const saved = await pool.saveSlotWip(leaseId, wipRef);
+  check.equal(await git(slot.slotPath, 'show', saved.wipCommitSha + ':review.log'), 'keep this draft');
+  await release(slot, { saved });
+  check.equal(state().status, 'available');
+  check.equal(quarantine.mock.callCount(), 0);
+});
+
+test('R20-19 任务编号的重音和大小写写法不同也不能绕过进程占用检查', async t => {
+  const f = fixture(t), { store, acquire, release, check } = f;
+  const workRef = 'JW-café', decomposed = 'JW-cafe\u0301';
+  const slot = await acquire({ ...await setup(f), workRef });
+  const { leaseId } = slot;
+  check.ok(store.beginSlotRemoval(leaseId));
+  try {
+    for (const ref of [workRef, decomposed, 'jw-CAFÉ']) {
+      check.throws(() => store.registerRuntimeRun({ workRef: ref, pid: process.pid }), /还在归还或移除/);
+    }
+    // An older writer may have stored the decomposed spelling verbatim.
+    store.db.prepare(`INSERT INTO runtime_runs(runToken,workRef,pid,ports,startedAt)
+      VALUES ('legacy',?,?,'[]',?)`).run(decomposed, process.pid, Date.now());
+    try { check.throws(() => store.endSlotRemoval(leaseId, true), /还在运行/); }
+    finally { store.finishRuntimeRun('legacy'); }
+  } finally { check.ok(store.endSlotRemoval(leaseId, false)); }
+  const token = store.registerRuntimeRun({ workRef: decomposed, pid: process.pid });
+  try { check.throws(() => store.beginSlotRemoval(leaseId), { code: 'SLOT_BUSY' }); }
+  finally { store.finishRuntimeRun(token); }
+  await release(slot);
+  const normalize = store.db.prepare('SELECT ref_key(?) AS value');
+  for (const ref of [workRef, decomposed, 'jw-άλφα', 'jw-привет', 'JW-straße', 'jw-123', '任务-测试']) {
+    check.equal(normalize.get(ref).value, ref.normalize('NFC').toUpperCase());
+  }
+});
+
+test('R20-20 重试归还不会隔离仍有进程或正由其他调用者移除的工作目录', async t => {
+  const f = fixture(t), { store, pool, root, check } = f;
+  const mounts = new WorkspaceAllocator({ pool });
+  const ticketDir = join(root, 'ticket'), cfg = await setup(f);
+  const { leases: [lease] } = await mounts.mountTicketSlots({ ...cfg, ticketDir, ticketId: 'qa', instanceId: 'dept' });
+  const { leaseId } = lease;
+  const current = () => store.db.prepare('SELECT leaseId,status,removing,fence FROM slot_leases WHERE slotPath=?')
+    .get(lease.slotPath);
+  const quarantine = t.mock.method(pool, 'quarantineSlot');
+  const retry = async removing => {
+    const before = current();
+    check.equal(before.leaseId, leaseId);
+    check.equal(before.status, 'leased');
+    check.equal(before.removing, removing);
+    const calls = quarantine.mock.callCount();
+    for (let i = 0; i < 5; i++) {
+      await check.rejects(mounts.unmountTicketSlots(ticketDir), { code: 'SLOT_BUSY' });
+      check.equal(quarantine.mock.callCount(), calls);
+      check.deepEqual(current(), before);
+    }
+    check.equal(pool.quarantineSlot(leaseId), false);
+    check.deepEqual(current(), before);
+    check.throws(() => pool.close(), /仍在使用/);
+  };
+  const token = store.registerRuntimeRun({ workRef: cfg.workRef, pid: process.pid });
+  try {
+    try { await retry(0); }
+    finally { store.finishRuntimeRun(token); }
+    // The first attempt detached the ticket link. A separate caller can now
+    // own the removal fence until it explicitly gives the lease back.
+    check.ok(store.beginSlotRemoval(leaseId));
+    try { await retry(1); }
+    finally { check.ok(store.endSlotRemoval(leaseId, false)); }
+    check.equal((await mounts.unmountTicketSlots(ticketDir)).managed, true);
+    check.equal(current().status, 'available');
+    check.deepEqual(store.listRecoverySlots(), []);
+  } finally { await mounts.releaseInstance('dept'); }
+});
+
+test('R20-20 交付后的保存因进程占用反复等待，进程退出后仍能完成归还', async t => {
+  const f = fixture(t), { store, pool, root, check } = f;
+  const mounts = new WorkspaceAllocator({ pool });
+  const input = { ...await setup(f), ticketDir: join(root, 'ticket'), ticketId: 'qa',
+    instanceId: 'dept', assignmentId: 'review' };
+  const { leases: [lease] } = await mounts.mountTicketSlots(input);
+  try {
+    await check.rejects(pool.releaseSlot(lease.leaseId), { code: 'SLOT_BUSY' });
+    check.throws(() => store.releaseLease(lease.leaseId), { code: 'SLOT_BUSY' });
+    const candidate = await mounts.stageTicketWorkspacePublication(input);
+    const token = store.registerRuntimeRun({ workRef: input.workRef, pid: process.pid });
+    try {
+      for (let i = 0; i < 5; i++) {
+        await check.rejects(mounts.commitTicketWorkspacePublication(candidate), { code: 'SLOT_BUSY' });
+        check.ok(store.isSlotActive({ ...lease, workRef: input.workRef, projectKey: input.projectKey }));
+      }
+    } finally { store.finishRuntimeRun(token); }
+    check.equal((await mounts.commitTicketWorkspacePublication(candidate)).released, true);
+    check.deepEqual(store.listRecoverySlots(), []);
+  } finally { await mounts.releaseInstance('dept'); }
+});
+
+test('同一任务写回期间保护待确认、已过期和可回收目录，原使用者仍能重试保存', async t => {
+  const f = fixture(t), { store, pool, acquire, release, check } = f;
+  const cfg = await setup(f), { workRef } = cfg;
+  const recover = await acquire(cfg), stale = await acquire(cfg), idle = await acquire(cfg);
+  check.ok(pool.quarantineSlot(recover.leaseId));
+  await release(stale);
+  await release(idle);
+  const expired = store.reserveSlot({ ...cfg, role: 'qa', maxSlots: 3, leaseMs: 60_000 });
+  check.equal(expired.slotId, stale.slotId);
+  store.db.prepare('UPDATE slot_leases SET expiresAt=0,ownerStartedAt=1 WHERE leaseId=?').run(expired.leaseId);
+  const gc = () => store.runWatermarkGc({ minFreeBytes: Number.MAX_SAFE_INTEGER });
+  store.db.prepare('INSERT INTO hub_operations VALUES (?,?,?,?,?)')
+    .run('active', 'writeback', workRef.toLowerCase(), process.pid, Date.now());
+  try {
+    const active = store.getActiveBlockingWork();
+    check.ok(active.some(w => w.kind === 'writeback' && w.id === 'active' && w.ownerAlive));
+    check.ok(active.some(w => w.kind === 'slot' && w.id === expired.leaseId));
+    check.equal(store.acknowledgeRecoveredSlot(recover.slotPath), false);
+    const blocked = await gc();
+    check.deepEqual(blocked.queued, []);
+    check.deepEqual(blocked.skipped.sort(), [recover.slotId, expired.slotId, idle.slotId].sort());
+    const run = store.registerRuntimeRun({ workRef, pid: process.pid });
+    try { check.equal(store.retryQuarantinedSlot(recover.leaseId), false); }
+    finally { store.finishRuntimeRun(run); }
+    check.ok(store.retryQuarantinedSlot(recover.leaseId));
+    check.ok(pool.quarantineSlot(recover.leaseId));
+  } finally { store.db.prepare('DELETE FROM hub_operations WHERE id=?').run('active'); }
+  check.deepEqual(store.getActiveBlockingWork(), []);
+  check.ok(store.acknowledgeRecoveredSlot(recover.slotPath));
+  check.deepEqual((await gc()).queued.map(q => q.originalPath).sort(), [recover, stale, idle].map(s => s.slotPath).sort());
 });
 
 test('合并、补丁和独立分支均可撤回，主分支前进或用户继续编辑时保留原件', async t => {
@@ -4002,8 +4292,8 @@ test('旧版两态表的 frozen 一律迁为 pending，升级前收紧至 0440 �
     check.deepEqual(gc.events, []);
     check.deepEqual(gc.skipped, [item.id]);
     check.deepEqual(gc.deleted, []);
-    check.deepEqual(freezeRows(store, item.id), migrated);
     check.equal(row().purgePath, staged);
+    check.deepEqual(freezeRows(store, item.id), migrated);
     check.equal(statSync(a).mode, frozen);
     check.equal(statSync(b).mode, frozen);
     check.equal(text(a), 'verified');

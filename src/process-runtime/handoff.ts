@@ -1,12 +1,43 @@
-/** A launch shares one durable deadline across every producer, retry, checksum and cancellation. */
+/** Host-managed grants and the original authenticated transfer protocol share the same launch checks. */
 import { createHash } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
-import { artifactIdentity, type ArtifactDeadline, type ArtifactReference, type HandoffFile } from './artifact-contract.ts'
+import { artifactIdentity, ArtifactReferenceSchema, repositoryHandoffError, repositoryPayloadPath,
+  type ArtifactDeadline, type ArtifactReference, type HandoffFile } from './artifact-contract.ts'
 import type { ProcessHost } from './runtime.ts'
 import type { HandoffGroup, PullStorage, TaskFiles } from './task-files.ts'
 import { delegationScanVersion } from './delegation-ingress.ts'
+
+export interface MaterialConsumer {
+  receiver: string
+  ticketId: string
+  assignmentId: string
+}
+/** Bound by the host. Project, lineage, operation and destination never come from tool arguments. */
+export interface MaterialGrantAccess {
+  listFinalizedArtifacts(consumer: MaterialConsumer): readonly ArtifactReference[]
+  authorizeMaterialGrant(input: MaterialConsumer & { artifact: ArtifactReference; grantId?: string; writable?: boolean }): {
+    grantId: string; immutablePath: string; readOnlyPath: string; copyMs: 0
+  }
+  resumeCopy(input: MaterialConsumer & { artifacts: ArtifactReference[]; check(): void; signal?: AbortSignal; deadline?: number }): Promise<HandoffFile[]>
+}
+export type MaterialHost = ProcessHost & { materialGrants?: MaterialGrantAccess }
+
+export function resolveDirectMaterial(access: MaterialGrantAccess, consumer: MaterialConsumer, artifact: ArtifactReference,
+  options: { grantId?: string; writable?: boolean } = {}) {
+  if (repositoryPayloadPath(artifact.version.path)) throw new Error(repositoryHandoffError)
+  const { instanceId, ticketId, assignmentId, version } = artifact
+  const grant = access.authorizeMaterialGrant({ receiver: consumer.receiver, ticketId: consumer.ticketId,
+    assignmentId: consumer.assignmentId, artifact: ArtifactReferenceSchema.parse({ instanceId, ticketId, assignmentId, version }),
+    grantId: options.grantId, writable: options.writable === true })
+  if (!grant || typeof grant.grantId !== 'string' || !grant.grantId || grant.copyMs !== 0
+    || options.grantId !== undefined && grant.grantId !== options.grantId
+    || grant.immutablePath !== grant.readOnlyPath || !isAbsolute(grant.readOnlyPath))
+    throw new Error('这份资料的授权或原件位置无效，请重新核实。')
+  return grant
+}
 
 /** Per-transfer memo of the decoded ticket only. Live capability, lifecycle,
  * grant, path and byte checks must still run on every call. */
@@ -34,26 +65,37 @@ export function manifestDigest(artifacts: ArtifactReference[]): string {
   return digest.digest('hex')
 }
 
-/** The supervising effect owns the timer. A reconnect can consume only the balance of the first attempt. */
-export function handoffWindow(store: Store, ticketId: string, assignmentId: string, manifest: string, check: () => void, pullId?: string) {
+/** Legacy transfer leases and pulls keep their original deadline. Only a writable
+ * copy with fresh grants can start a new attempt against durable .part files. */
+export function handoffWindow(store: Store, ticketId: string, assignmentId: string, manifest: string, check: () => void,
+  pullId?: string, mode: 'persistent' | 'authorized-copy' = 'persistent') {
   const key = windows(JSON.stringify(pullId ? [ticketId, 'pull', pullId] : [ticketId, assignmentId]))
   const origin = performance.now()
+  const fresh = mode === 'authorized-copy' && !pullId
   const window = store.atomic(() => {
     const raw = store.get(key), old = raw && transferWindow.parse(raw)
     if (old && (old.manifest !== manifest || (!pullId && old.assignmentId !== assignmentId) || old.ticketId !== ticketId))
       throw new Error('The original handoff manifest changed during recovery')
-    const value = transferWindow.parse(old ? { ...old, assignmentId, attempts: old.attempts + 1 }
-      : { version: 1, ticketId, assignmentId, manifest, started: Date.now(), total: 600000, elapsed: 0, cleanup: 10000, attempts: 1 })
+    const value = transferWindow.parse({ version: 1, ticketId, assignmentId, manifest, total: 600000, cleanup: 10000,
+      started: old && !fresh ? old.started : Date.now(), elapsed: old && !fresh ? old.elapsed : 0, attempts: (old?.attempts ?? 0) + 1 })
     store.set(key, value)
     return value
   })
-  const prior = Math.max(window.elapsed, Date.now() - window.started)
+  const current = () => {
+    const latest = store.get(key)
+    if (latest?.attempts !== window.attempts || latest.manifest !== manifest) throw new Error('Artifact handoff attempt was superseded')
+  }
+  const prior = fresh ? 0 : Math.max(window.elapsed, Date.now() - window.started)
   const elapsed = () => Math.ceil(Math.max(prior + performance.now() - origin, Date.now() - window.started))
   const controller = new AbortController()
   const budget: ArtifactDeadline = {
     signal: controller.signal,
     remaining(cleanup = false) {
-      if (!cleanup) { controller.signal.throwIfAborted(); check() }
+      if (!cleanup) {
+        controller.signal.throwIfAborted()
+        if (fresh) current()
+        check()
+      }
       const left = window.total - elapsed() - (cleanup ? 0 : window.cleanup)
       if (left < 1 || Date.now() < window.started) throw new Error('Artifact handoff deadline exhausted or clock changed')
       return left
@@ -66,16 +108,26 @@ export function handoffWindow(store: Store, ticketId: string, assignmentId: stri
   timer.unref()
   return { budget, finish() {
     clearInterval(timer)
-    const latest = store.get(key)
-    if (latest?.attempts !== window.attempts || latest.manifest !== manifest) throw new Error('Artifact handoff attempt was superseded')
-    store.set(key, { ...window, elapsed: elapsed() })
+    store.atomic(() => {
+      current()
+      store.set(key, { ...window, elapsed: elapsed() })
+    })
   } }
 }
 
-export async function receiveHandoff(store: Store, files: TaskFiles, host: ProcessHost, receiver: string,
-  ticketId: string, assignmentId: string, artifacts: ArtifactReference[], check: () => void, authorized: () => ArtifactReference[],
+export async function receiveHandoff(store: Store, files: TaskFiles, host: MaterialHost, receiver: string,
+  ticketId: string, assignmentId: string, artifacts: ArtifactReference[], checkCurrent: () => void, authorized: () => ArtifactReference[],
   register: (verify: () => void) => void,
   pull?: PullStorage & { activate(): Promise<void>; confirm(): Promise<void>; transferred(bytes: number): void }) {
+  const check = () => {
+    // The runtime returns the current ticket on success. A deferred check cannot guard a synchronous publication.
+    const result: unknown = checkCurrent()
+    if (result === false) throw new Error('当前任务已暂停或授权已失效，未交接文件。')
+    if (result && typeof result === 'object' && 'then' in result && typeof result.then === 'function') {
+      void Promise.resolve(result).catch(() => {})
+      throw new Error('尚未确认当前任务的授权，未交接文件。')
+    }
+  }
   if (!artifacts.length) {
     register(() => {
       check()
@@ -84,6 +136,46 @@ export async function receiveHandoff(store: Store, files: TaskFiles, host: Proce
     return []
   }
   const manifest = manifestDigest(artifacts)
+  const access = host.materialGrants
+  if (access !== undefined) {
+    // Read-only pulls are resolved in MaterialFetch. Never downgrade a denied grant to a producer read.
+    if (pull) throw new Error('只读资料请直接从已授权的版本读取。')
+    const consumer = { receiver, ticketId, assignmentId }
+    const confirm = () => {
+      check()
+      if (host.materialGrants !== access || manifestDigest(authorized()) !== manifest)
+        throw new Error('本次交接的资料或授权已变更，请重新核实。')
+    }
+    confirm()
+    const grantIds = artifacts.map(item => resolveDirectMaterial(access, consumer, item, { writable: true }).grantId)
+    const { budget, finish } = handoffWindow(store, ticketId, assignmentId, manifest, confirm, undefined, 'authorized-copy')
+    let delivered: HandoffFile[]
+    try {
+      const deadline = Date.now() + budget.remaining()
+      delivered = await access.resumeCopy({ ...consumer, artifacts, check: () => { budget.remaining() },
+        signal: budget.signal, deadline })
+      budget.remaining()
+    } finally { finish() }
+    const batch = delivered[0]?.path.split('/')[1]
+    const verify = () => {
+      confirm()
+      if (!batch || !/^[a-f0-9]{64}$/.test(batch) || manifestDigest(delivered) !== manifest || delivered.some(file => {
+        const group = file.path.split('/')[2]
+        return !group || !/^[a-f0-9]{64}$/.test(group) || file.path !== ['.handoff', batch, group, file.version.path].join('/')
+      }))
+        throw new Error('交接的文件与已授权的版本不一致，请重新核实。')
+      for (const [i, file] of delivered.entries())
+        resolveDirectMaterial(access, consumer, file, { grantId: grantIds[i], writable: true })
+      confirm()
+    }
+    verify()
+    register(() => {
+      verify()
+      files.assertMaterialized(ticketId, delivered, check)
+      verify()
+    })
+    return delivered
+  }
   const { budget, finish } = handoffWindow(store, ticketId, assignmentId, manifest, check, pull?.stamp.id)
   const confirm = () => {
     budget.remaining()

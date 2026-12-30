@@ -143,6 +143,71 @@
   const subtabHost = el('div', 'ph-subtab-bar');
   const mainBodyHost = el('div', 'ph-main-body');
   rootEl.replaceChildren(subtabHost, mainBodyHost);
+  const teamStatus = el('div', 'ph-section-sub');
+  teamStatus.setAttribute('role', 'status');
+  let teamProgress, teamTimer, suspendedProject;
+
+  function renderTeamProvisionProgress(progress) {
+    teamProgress = progress;
+    clearTimeout(teamTimer);
+    teamStatus.remove();
+    if (!uiState.active || !progress?.projectId) return;
+    const label = {
+      complete: '项目和团队已保存',
+      'rolling-back': '正在撤回本次创建',
+      'rolled-back': '创建未完成，本次更改已撤回',
+      'rollback-failed': '还有更改未撤回，请先核对项目和部门',
+      interrupted: '创建中断，请核实进度后再继续',
+    }[progress.state] || progress.label || '正在核对项目和团队';
+    teamStatus.textContent = (progress.projectName ? '「' + progress.projectName + '」' : '') +
+      label + ' · 已完成 ' + progress.completed + ' / ' + progress.total + ' 步';
+    subtabHost.after(teamStatus);
+    if (['interrupted', 'rollback-failed'].includes(progress.state)) {
+      const undo = el('button', 'ph-btn ph-btn-xs', '撤回未完成的创建');
+      undo.type = 'button';
+      undo.addEventListener('click', async () => {
+        if (!window.confirm('要撤回这次创建吗？新建的项目会移入回收站，尚未使用的新部门将从组织列表中移除。')) return;
+        undo.disabled = true;
+        try {
+          const result = await client().api('/api/system', 'PUT', { rollbackTeam: progress.requestId });
+          if (result?.state !== 'rolled-back') throw new Error('还未确认撤回结果，请刷新后再次核实。');
+          if (teamProgress === progress) renderTeamProvisionProgress(result);
+          void pmBridge().refresh({ force: true });
+        } catch (error) {
+          showToast(error.message || '未能撤回，请检查项目和部门的最新状态。');
+        } finally { undo.disabled = false; }
+      });
+      teamStatus.append(' ', undo);
+    }
+    if (['complete', 'rolled-back'].includes(progress.state)) {
+      teamTimer = setTimeout(() => renderTeamProvisionProgress(null), 5000);
+    } else if (['running', 'rolling-back'].includes(progress.state)) {
+      teamTimer = setTimeout(async () => {
+        let snapshot;
+        try { snapshot = await client().api('/api/system?view=topology'); } catch {}
+        if (!uiState.active || teamProgress !== progress) return;
+        const current = snapshot?.teamProvisions?.find(p => p.requestId === progress.requestId);
+        renderTeamProvisionProgress(current || progress);
+        if (!current) teamStatus.textContent = '暂时无法核对团队创建进度，正在重新连接…';
+        if (current?.state === 'complete') void pmBridge()?.refresh({ force: true });
+      }, 1200);
+    }
+  }
+  document.addEventListener('jarvis:team-progress', event => {
+    if (event.detail?.projectId) renderTeamProvisionProgress(event.detail);
+  });
+
+  async function loadTeamProvisionProgress() {
+    if (teamProgress) return renderTeamProvisionProgress(teamProgress);
+    if (!window.jarvisCopyUI || !getWorkspace()) return;
+    let view;
+    try { view = await client().api('/api/system?view=topology'); }
+    catch { return; }
+    if (!teamProgress && uiState.active) {
+      renderTeamProvisionProgress(view?.teamProvisions?.find(p =>
+        p.projectId && !['complete', 'rolled-back'].includes(p.state)));
+    }
+  }
 
   const batchBarEl = el('div', 'ph-batch-bar');
   batchBarEl.id = 'ph-batch-bar';
@@ -592,7 +657,9 @@
     trashBtn.id = 'ph-trash-btn';
     trashBtn.addEventListener('click', () => {
       uiState.trashModalOpen = true;
+      workspaceTrash = [];
       renderTrashModal();
+      void refreshWorkspaceTrash();
     });
 
     acts.append(capBtn, newProjBtn, trashBtn);
@@ -2915,6 +2982,104 @@
     setTimeout(() => document.getElementById('ph-pm-name')?.focus(), 15);
   }
 
+  // The copy dialog needs the authorized unit list and repository follow-ups
+  // for its last step. Join its existing topology polls for this draft only.
+  // Keep these details out of the progress data visible on ordinary reads.
+  function teamDialogClient(helpers, project) {
+    const original = helpers.apiClient;
+    let pending;
+    function detach() {
+      if (helpers.apiClient === forDialog) helpers.apiClient = original;
+      document.removeEventListener('jarvis:composition-discard', detach);
+      pending?.finish(false);
+    }
+    function forDialog() {
+      const transport = original.call(helpers);
+      if (!transport) return transport;
+      return Object.assign(Object.create(transport), {
+        async api(...args) {
+          const [path, method, body] = args;
+          const result = await transport.api(...args);
+          if (helpers.apiClient !== forDialog) return result;
+          if (pending && path === '/api/system?view=topology') {
+            const row = result?.teamProvisions?.find(p => p.provisionId === pending.id && p.projectId === project.id);
+            if (row?.status === 'ready' || row?.status === 'failed') pending.finish(row.status === 'ready');
+          }
+          if (path !== '/api/system' || method !== 'PUT' || body?.teamProject !== project ||
+              result?.status !== 'warming_up' || result.provisionId !== body.copy?.requestId) return result;
+          await new Promise((resolve, reject) => {
+            const finish = ready => {
+              clearTimeout(timer);
+              pending = null;
+              if (ready) resolve();
+              else reject(new Error('项目和团队还没有准备好，请核对进度。'));
+            };
+            const timer = setTimeout(() => finish(false), 180_000);
+            pending = { id: result.provisionId, finish };
+          });
+          if (helpers.apiClient !== forDialog) throw new Error('请重新打开页面核对团队创建进度。');
+          // Same preview and request ID retrieve the completed, verified
+          // result. Never repeat an interrupted or unconfirmed request.
+          return transport.api(...args);
+        },
+      });
+    }
+    helpers.apiClient = forDialog;
+    document.addEventListener('jarvis:composition-discard', detach);
+    return detach;
+  }
+
+  // Preserve the entire project draft in memory while the existing copy
+  // dialog reviews every name, repository, replacement and permission.
+  async function openTeamSetup(draft, payload) {
+    const helpers = window.jarvisCompositionHelpers;
+    const copy = window.jarvisCopyUI;
+    if (!helpers || !copy || helpers.isEditorDirty() || helpers.isBusy()) {
+      showToast('请先保存组织设置，等当前操作结束后再试。');
+      return;
+    }
+    await helpers.refreshService();
+    if (!uiState.active || uiState.projectModal !== draft) return;
+    if (!helpers.connected() || helpers.settingsPending() || !Array.isArray(helpers.getSnapshot()?.teamProvisions)) {
+      showToast('还不能同时创建项目和团队，请检查服务连接和版本。');
+      return;
+    }
+    const route = location.hash;
+    const sourceId = draft.teamSource;
+    uiState.projectModal = null;
+    if (isDirty()) {
+      uiState.projectModal = draft;
+      showToast('请先保存其他未完成的编辑，再创建团队。');
+      return;
+    }
+    suspendedProject = draft;
+    renderProjectModal();
+    let detach;
+    const returnToProject = saved => {
+      detach?.();
+      if (saved) {
+        suspendedProject = null;
+        void pmBridge().refresh({ force: true });
+      }
+      location.hash = saved ? '#projects/p/' + encodeURIComponent(payload.id) : route;
+    };
+    window.addEventListener('hashchange', async () => {
+      if (location.hash !== helpers.organizationBase || helpers.page.hidden) {
+        if (uiState.active) {
+          uiState.projectModal = suspendedProject;
+          suspendedProject = null;
+          renderProjectModal();
+        }
+        return;
+      }
+      detach = teamDialogClient(helpers, payload);
+      let opened;
+      try { opened = await copy.openCopyDialog(sourceId, { teamProject: payload, returnToProject }); }
+      finally { if (!opened) returnToProject(false); }
+    }, { once: true });
+    location.hash = helpers.organizationBase;
+  }
+
   function renderProjectModal() {
     if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
     if (!uiState.active || !uiState.projectModal) {
@@ -2974,7 +3139,7 @@
     modeSel.value = draft.mode;
     modeSel.addEventListener('change', () => {
       draft.mode = modeSel.value;
-      if (draft.mode === 'external') draft.defaultOrgId = '';
+      if (draft.mode === 'external') { draft.defaultOrgId = ''; draft.teamSource = ''; }
       renderProjectModal();
     });
 
@@ -2983,11 +3148,23 @@
     orgSel.id = 'ph-pm-org';
     orgSel.append(new Option('不指定（由贾维斯自动分配）', ''));
     for (const org of stateSnap.organizations) orgSel.append(new Option(org.name, org.id));
+    if (!draft.editingId && getWorkspace() && window.jarvisCopyUI) {
+      const group = el('optgroup');
+      group.label = '复制已有团队，作为新项目的负责部门';
+      for (const org of stateSnap.organizations) {
+        if (org.id !== 'root') group.append(new Option('复制「' + org.name + '」', 'copy:' + org.id));
+      }
+      if (group.childElementCount) orgSel.append(group);
+    }
     if (draft.defaultOrgId && !stateSnap.organizations.some(o => o.id === draft.defaultOrgId)) {
       orgSel.append(new Option(draft.defaultOrgId, draft.defaultOrgId));
     }
-    orgSel.value = draft.defaultOrgId;
-    orgSel.addEventListener('change', () => { draft.defaultOrgId = orgSel.value; });
+    orgSel.value = draft.teamSource ? 'copy:' + draft.teamSource : draft.defaultOrgId;
+    orgSel.addEventListener('change', () => {
+      draft.teamSource = orgSel.value.startsWith('copy:') ? orgSel.value.slice(5) : '';
+      draft.defaultOrgId = draft.teamSource ? '' : orgSel.value;
+      saveBtn.textContent = draft.teamSource ? '下一步，核对新团队' : '保存项目';
+    });
 
     grid.append(mkField('ph-pm-mode', '跟进方式', modeSel));
     if (draft.mode === 'sj') grid.append(mkField('ph-pm-org', '默认负责部门', orgSel));
@@ -3064,7 +3241,7 @@
     cancelBtn.type = 'button';
     cancelBtn.id = 'ph-pm-cancel';
     cancelBtn.addEventListener('click', () => { uiState.projectModal = null; renderProjectModal(); });
-    const saveBtn = el('button', 'ph-btn ph-btn-primary', '保存项目');
+    const saveBtn = el('button', 'ph-btn ph-btn-primary', draft.teamSource ? '下一步，核对新团队' : '保存项目');
     saveBtn.type = 'submit';
     saveBtn.id = 'ph-pm-save';
     saveBtn.disabled = isBusy();
@@ -3090,6 +3267,14 @@
         upstreamDeps: draft.upstreamDeps,
         ...editor?.payload(),
       };
+      if (draft.teamSource && !draft.editingId) {
+        if (saveBtn.disabled) return;
+        saveBtn.disabled = true;
+        try { await openTeamSetup(draft, { ...payload, revision: snapshot().revision }); }
+        catch { showToast('未能打开团队设置，请检查连接后再试。'); }
+        finally { saveBtn.disabled = false; }
+        return;
+      }
       const res = await runMutation('/api/projects-matters/projects', payload, draft.editingId ? `已更新项目：${name}` : `已新建项目：${name}`, draft.original);
       if (!res.ok) return;
       if (!draft.editingId) {
@@ -3199,7 +3384,7 @@
     if (uiState.projectModal?._init) {
       const pm = uiState.projectModal;
       const i = pm._init;
-      if (pm.editor?.dirty() || pm.name !== i.name || pm.mode !== i.mode || pm.defaultOrgId !== i.defaultOrgId
+      if (pm.teamSource || pm.editor?.dirty() || pm.name !== i.name || pm.mode !== i.mode || pm.defaultOrgId !== i.defaultOrgId
         || pm.goal !== i.goal || pm.groupsText !== i.groupsText || pm.guardrails !== i.guardrails
         || JSON.stringify(pm.upstreamDeps) !== JSON.stringify(i.upstreamDeps)) {
         return true;
@@ -3265,7 +3450,77 @@
     setTimeout(() => stayBtn.focus(), 10);
   }
 
+  let workspaceTrash = [], trashRequest = 0, purgingWorkspaces = false, trashExpiryTimer;
+  const restoringWorkspaces = new Set();
+  async function refreshWorkspaceTrash() {
+    const request = ++trashRequest;
+    if (!getWorkspace() || !client()?.api) return;
+    try {
+      const snapshot = await client().api('/api/system?view=topology');
+      if (request !== trashRequest || !uiState.trashModalOpen || !Array.isArray(snapshot?.workspaceTrash)) return;
+      workspaceTrash = snapshot.workspaceTrash;
+      renderTrashModal();
+    } catch {
+      if (request === trashRequest && uiState.trashModalOpen) showToast('工作目录暂时无法查看，请稍后重新打开回收站。');
+    }
+  }
+
+  async function purgeExpiredWorkspaceTrash() {
+    if (purgingWorkspaces || restoringWorkspaces.size || !uiState.trashModalOpen) return;
+    if (!window.confirm('要永久删除所有已过保护期的旧目录和压缩包吗？删除后无法还原。保护期内的文件会保留。')) return;
+    purgingWorkspaces = true;
+    renderTrashModal();
+    try {
+      const result = await client().api('/api/system', 'PUT', { purgeExpiredWorkspaceTrash: true, confirmedPurge: true });
+      if (!Array.isArray(result?.deleted) || !Array.isArray(result.skipped)) throw new Error();
+      const removed = new Set(result.deleted);
+      workspaceTrash = workspaceTrash.filter(item => !removed.has(item.id));
+      showToast('已清理 ' + removed.size + ' 项。' +
+        (result.skipped.length ? '还有 ' + result.skipped.length + ' 项未清理，请检查文件是否有改动或仍在使用。' : ''));
+    } catch {
+      showToast('未能确认清理结果，请重新打开回收站查看。');
+    } finally {
+      purgingWorkspaces = false;
+      if (uiState.trashModalOpen) {
+        renderTrashModal();
+        await refreshWorkspaceTrash();
+      }
+    }
+  }
+
+  function workspaceTrashRow(entry, now) {
+    const row = el('div', 'ph-trash-row');
+    const info = el('div', 'ph-trash-info');
+    const label = entry.kind === 'legacy-archive' ? '旧仓库压缩包' : '仓库副本';
+    info.append(el('span', 'ph-trash-title', label + ' · ' + entry.workRef),
+      el('div', 'ph-trash-meta', entry.expiresAt <= now
+        ? '已过保护期，清理后无法还原。' : '已移到回收站，尚未释放空间。' + formatClock(entry.expiresAt) + ' 后可确认清理。'));
+    const restore = el('button', 'ph-btn ph-btn-xs ph-btn-primary', '还原工作目录');
+    restore.type = 'button';
+    restore.dataset.restoreWorkspace = entry.id;
+    restore.disabled = purgingWorkspaces || restoringWorkspaces.has(entry.id);
+    restore.addEventListener('click', async () => {
+      if (purgingWorkspaces || restoringWorkspaces.has(entry.id)) return;
+      restoringWorkspaces.add(entry.id);
+      renderTrashModal();
+      try {
+        const result = await client().api('/api/system', 'PUT', { restoreWorkspace: entry.id });
+        if (result?.restoredWorkspace !== entry.id) throw new Error();
+        workspaceTrash = workspaceTrash.filter(item => item.id !== entry.id);
+        showToast(label + '已还原到原位置。');
+      } catch {
+        showToast('未能确认还原结果，请检查原位置是否已有文件，再重新打开回收站。');
+      } finally {
+        restoringWorkspaces.delete(entry.id);
+        if (uiState.trashModalOpen) renderTrashModal();
+      }
+    });
+    row.append(info, restore);
+    return row;
+  }
+
   function renderTrashModal() {
+    clearTimeout(trashExpiryTimer);
     if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
     if (!uiState.trashModalOpen) {
       trashBackdropEl.hidden = true;
@@ -3282,7 +3537,7 @@
     modal.setAttribute('aria-labelledby', 'ph-trash-title');
 
     const head = el('div', 'ph-modal-head');
-    const title = el('h3', 'ph-modal-title', '回收站 · 可随时还原已删除项');
+    const title = el('h3', 'ph-modal-title', workspaceTrash.length ? '回收站' : '回收站 · 可随时还原已删除项');
     title.id = 'ph-trash-title';
     const closeBtn = el('button', 'ph-btn ph-btn-sm', '关闭');
     closeBtn.type = 'button';
@@ -3294,7 +3549,25 @@
     head.append(title, closeBtn);
 
     const body = el('div', 'ph-modal-body');
-    if (!trash.length) {
+    if (workspaceTrash.length) {
+      const now = Date.now();
+      const list = el('div', 'ph-trash-list');
+      list.append(...workspaceTrash.map(entry => workspaceTrashRow(entry, now)));
+      body.append(list);
+      if (workspaceTrash.some(entry => entry.expiresAt <= now)) {
+        const purge = el('button', 'ph-btn ph-btn-danger-ghost',
+          purgingWorkspaces ? '正在清理旧目录…' : '清理已过保护期的旧目录');
+        purge.type = 'button';
+        purge.id = 'ph-purge-expired-workspace-trash';
+        purge.disabled = purgingWorkspaces || restoringWorkspaces.size > 0;
+        purge.addEventListener('click', purgeExpiredWorkspaceTrash);
+        body.append(purge);
+      }
+      const next = workspaceTrash.reduce((min, item) =>
+        item.expiresAt > now ? Math.min(min, item.expiresAt) : min, Infinity);
+      if (Number.isFinite(next)) trashExpiryTimer = setTimeout(renderTrashModal, Math.min(next - now, 2_147_483_647));
+    }
+    if (!trash.length && !workspaceTrash.length) {
       const empty = el('div', 'ph-empty-state', '回收站为空。被删除的项目或事项会先暂存于此，需要时可一键还原。');
       empty.id = 'ph-trash-empty-state';
       body.append(empty);
@@ -3358,7 +3631,7 @@
 
     const foot = el('div', 'ph-modal-foot');
     if (trash.length) {
-      const emptyBtn = el('button', 'ph-btn ph-btn-danger-ghost', '清空回收站');
+      const emptyBtn = el('button', 'ph-btn ph-btn-danger-ghost', workspaceTrash.length ? '清除已删除的项目和事项' : '清空回收站');
       emptyBtn.type = 'button';
       emptyBtn.id = 'ph-trash-empty';
       emptyBtn.style.marginRight = 'auto';
@@ -3468,6 +3741,12 @@
     showToast,
     enter(route, returnOrgRoute) {
       uiState.active = true;
+      if (suspendedProject) {
+        uiState.projectModal = suspendedProject;
+        suspendedProject = null;
+        renderProjectModal();
+      }
+      void loadTeamProvisionProgress();
       uiState.unsavedModal = null;
       renderUnsavedModal();
       const orgLink = document.getElementById('projects-organization');
@@ -3515,6 +3794,7 @@
     },
     leave() {
       uiState.active = false;
+      clearTimeout(teamTimer);
       uiState.captureModal = null;
       uiState.projectModal = null;
       uiState.unsavedModal = null;

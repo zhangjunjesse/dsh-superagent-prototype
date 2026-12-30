@@ -5,6 +5,8 @@ import { latestAssignment, liveTicket, type Assignment, type ResultReview, type 
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 import type { Assignments, WorkerReport } from './assignments.ts'
+import { evaluateStage, requireStageAcceptance } from './stage.ts'
+import { completionPolicy, hasPendingWork, reviewFollows, stageContext } from './completion-policy.ts'
 
 /** A trusted executor may replace only this exact stale transport or failure report. */
 export type ResultReportRecovery = { state: 'blocked' | 'failed'; summary: string; at: string }
@@ -47,7 +49,9 @@ export function reviewContext(options: EngineOptions, ticket: Ticket, assignment
     return { ...material, trigger: options.repo.triggers.get(input.triggerId) }
   })
   const material = { inputs, mandate: ticket.mandate,
-    execution: ticket.execution, follows: ticket.follows, policy: options.policy().version,
+    execution: ticket.execution, follows: reviewFollows(ticket), policy: options.policy().version,
+    acceptanceSpec: ticket.acceptanceSpec, completionPolicy: ticket.completionPolicy, joinBarrier: ticket.joinBarrier,
+    pullRevision: ticket.pullRevision, pullGrants: ticket.pullGrants,
     authority: options.resultReview?.context?.(ticket, assignment) }
   // Providers may embed a delegated binding inside other grants. Preserve every unmarked grant in either view.
   const json = purpose === 'execution' ? JSON.stringify(material) : JSON.stringify(material, (_key, value) => matchingValue(value, purpose))
@@ -58,6 +62,18 @@ export function matchesReviewReport(assignment: Assignment, review: ResultReview
   const report = assignment.report
   return assignment.state === 'running' && !!report && (report.state === 'waiting' || report.state === 'blocked' || report.state === 'failed')
     && report.summary === review.summary && report.at <= review.at
+}
+
+/** Reuse the authorized continuation and completed-producer rework checks. The reviewer cannot select a recipient. */
+export function dynamicVerificationDecision(ticket: Ticket): Extract<ResultReviewDecision, { kind: 'continue' }> | undefined {
+  const result = evaluateStage(ticket)
+  if (!result?.dynamicReviewRequest) return
+  const { qaTarget, qaReportRef, dynamicReviewRequest } = result
+  if (!qaTarget || qaTarget === 'local') throw new Error('找不到获授权的独立测试部门。')
+  const detail = '质量审核要求复现指定操作，请逐项提供实际结果和证据。'
+  return { kind: 'continue', targetInstanceId: qaTarget, summary: detail,
+    instructions: detail + '\n' + JSON.stringify(dynamicReviewRequest),
+    ...(qaReportRef && { rework: [{ instanceId: qaTarget, evidenceRef: qaReportRef, reason: 'acceptance_gap', detail }] }) }
 }
 
 /** Holds executor evidence until the owner judges the original goal; decisions and continuation commit atomically. */
@@ -79,6 +95,7 @@ export class ResultReviews extends EnginePart {
     return { ticket, assignment }
   }
   private reportAcceptance(ticket: Ticket, assignment: Assignment, judgement: string): Ticket {
+    requireStageAcceptance(ticket)
     const summary = this.options.resultReview?.acceptedSummary?.(ticket, assignment, judgement) ?? judgement
     return this.assignments.report(ticket.id, { state: 'ready', summary, question: null }, null)
   }
@@ -92,7 +109,9 @@ export class ResultReviews extends EnginePart {
       && assignment.report.at === recovery.at
     // The same blocker can be handed off after its human question becomes obsolete.
     const clearsAttention = !!ticket.attention && (report?.question === null || report?.state === 'ready')
+    const scoped = ticket.acceptanceSpec || ticket.joinBarrier || ticket.completionPolicy
     if (!clearsAttention && previous?.evidenceRef === evidenceRef && previous.contextRef === contextRef && previous.summary === summary
+      && (!scoped || previous.stageContext === stageContext(ticket))
       && (previous.decision || this.matchesReport(assignment, previous))) {
       // Recovered transport does not revoke an already committed judgement about this exact evidence and request.
       if (recovering && previous.decision?.kind === 'accept' && !ticket.delivery && !ticket.attention && !ticket.undelivered.length)
@@ -111,6 +130,7 @@ export class ResultReviews extends EnginePart {
     ;({ ticket, assignment } = this.current(ticketId, assignmentId))
     const review: ResultReview = { id, evidenceRef, contextRef, summary, at: this.now() }
     assignment.resultReviews = [...assignment.resultReviews ?? [], review]
+    if (scoped) review.stageContext = stageContext(ticket)
     this.repo.tickets.save(ticket)
     this.options.resultReview?.request(ticket, assignment, review)
     return review
@@ -134,6 +154,13 @@ export class ResultReviews extends EnginePart {
     if (!this.dispatch.revalidate(ticket.mandate)) throw new UserError('mandateRevoked')
     if (!decision.summary.trim() || decision.kind === 'continue' && !decision.instructions.trim()) throw new Error('Result review requires its judgement and remaining work')
     if (decision.kind === 'accept' && ticket.undelivered.length) throw new Error('Unconsumed task inputs prevent completion; arrange the remaining work')
+    if (decision.kind === 'accept') {
+      if ((ticket.acceptanceSpec || ticket.joinBarrier) && hasPendingWork(ticket))
+        throw new Error('还有未处理的消息或工作，请核对后再验收。')
+      requireStageAcceptance(ticket)
+      if (ticket.completionPolicy !== undefined && !completionPolicy.checkRequirements(ticket))
+        throw new Error('还有交付要求没有满足，请核对所有拉取请求和验证结果。')
+    }
     this.options.resultReview?.authorize?.(ticket, assignment, decision)
     review.decision = { ...decision, at: this.now() }
     this.repo.tickets.save(ticket)

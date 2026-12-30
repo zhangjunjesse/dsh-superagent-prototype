@@ -16,11 +16,32 @@ import {
   containsGitRepository, ensureBareHub, gitDiffNoIndex, gitRoot, gitRun, inspectGitWorktreeState, pinRevisionRef, syncRemoteRepo,
 } from './bare-hub.mjs';
 import { changedFolderFiles, undoWriteback, writebackThreeWay } from './folder-overlay.mjs';
+import { MaterialGrantStore, intersectMaterialVisibility } from './material-grant-store.mjs';
 
 export { containsGitRepository };
 
 const DAY = 86_400_000;
 const GiB = 1024 ** 3;
+// This is not a valid organization id. A Worker RPC can only act as its
+// authenticated instance, never as the conversation reading its own result.
+const browserReader = '@conversation';
+
+// A bundle may cover several sources. Sharing on just one of them does not
+// make unclassified siblings public to their project.
+function bundleVisibility(tiers) {
+  return intersectMaterialVisibility(...tiers,
+    tiers.includes(undefined) && tiers.includes('project_shared') ? 'matter_lineage' : undefined);
+}
+
+function assetVisibility(asset, inherited) {
+  const tier = intersectMaterialVisibility(inherited, asset?.materialVisibility, asset?.metadata?.materialVisibility);
+  const sources = asset?.sources ?? (asset?.source ? [asset.source] : []);
+  if (!sources.length) return tier;
+  const tiers = sources.map(source => intersectMaterialVisibility(tier,
+    source?.materialVisibility, source?.metadata?.materialVisibility));
+  return bundleVisibility(tiers);
+}
+
 const frozenModesTable = `
   CREATE TABLE IF NOT EXISTS trash_frozen_modes (
     trashId TEXT NOT NULL REFERENCES trash_queue(id) ON DELETE CASCADE,
@@ -66,6 +87,63 @@ const schema = `
     removing INTEGER NOT NULL DEFAULT 0, directoryId TEXT,
     UNIQUE(projectKey,slotIndex)
   );
+  CREATE TABLE IF NOT EXISTS slot_waiters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, projectKey TEXT NOT NULL, pid INTEGER NOT NULL,
+    ownerStartedAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS slot_fifo ON slot_waiters(projectKey,id);
+  CREATE TABLE IF NOT EXISTS slot_preparations (
+    leaseId TEXT NOT NULL, commitSha TEXT NOT NULL, prepareDigest TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed')),
+    startedAt INTEGER NOT NULL, completedAt INTEGER,
+    PRIMARY KEY(leaseId,commitSha,prepareDigest)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS slot_checkpoints (
+    projectKey TEXT NOT NULL, workRef TEXT NOT NULL, wipRef TEXT NOT NULL,
+    initialSha TEXT NOT NULL, wipCommitSha TEXT NOT NULL,
+    PRIMARY KEY(projectKey,wipRef)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS slot_checkpoint_intents (
+    projectKey TEXT NOT NULL, wipRef TEXT NOT NULL, leaseId TEXT NOT NULL,
+    workRef TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(projectKey,wipRef)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS slot_file_baselines (
+    leaseId TEXT PRIMARY KEY, manifest TEXT NOT NULL
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS ticket_workspaces (
+    ticketDir TEXT PRIMARY KEY, instanceId TEXT NOT NULL, ticketId TEXT NOT NULL, workRef TEXT NOT NULL,
+    mountId TEXT UNIQUE, ownerPid INTEGER, ownerStartedAt INTEGER, checkpoint TEXT, UNIQUE(instanceId,ticketId,workRef)
+  );
+  CREATE TABLE IF NOT EXISTS ticket_suspend_journal (
+    mountId TEXT PRIMARY KEY, ticketDir TEXT UNIQUE NOT NULL REFERENCES ticket_workspaces(ticketDir),
+    wipRef TEXT NOT NULL, leases TEXT NOT NULL, checkpoints TEXT NOT NULL DEFAULT '[]'
+  );
+  CREATE TABLE IF NOT EXISTS candidate_publication (
+    candidateId TEXT PRIMARY KEY, mountId TEXT NOT NULL, ticketDir TEXT NOT NULL REFERENCES ticket_workspaces(ticketDir),
+    instanceId TEXT NOT NULL, ticketId TEXT NOT NULL, assignmentId TEXT NOT NULL, workRef TEXT NOT NULL,
+    coordinates TEXT NOT NULL, checkpoints TEXT NOT NULL, revisions TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('staged','committed'))
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS one_staged_publication ON candidate_publication(mountId) WHERE state='staged';
+  CREATE TABLE IF NOT EXISTS work_repo_grants (
+    workRef TEXT NOT NULL, repoId TEXT NOT NULL, originId TEXT NOT NULL,
+    userOriginGrant TEXT NOT NULL CHECK(userOriginGrant IN ('read-verify','branch-write','release-merge')),
+    PRIMARY KEY(workRef,repoId)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS ticket_birth_grants (
+    instanceId TEXT NOT NULL, ticketId TEXT NOT NULL, repoId TEXT NOT NULL, workRef TEXT NOT NULL,
+    birthRepoGrant TEXT NOT NULL CHECK(birthRepoGrant IN ('read-verify','branch-write','release-merge')),
+    PRIMARY KEY(instanceId,ticketId,repoId),
+    FOREIGN KEY(workRef,repoId) REFERENCES work_repo_grants(workRef,repoId)
+  ) WITHOUT ROWID;
+  CREATE TRIGGER IF NOT EXISTS immutable_ticket_birth_grant BEFORE UPDATE ON ticket_birth_grants
+    BEGIN SELECT RAISE(ABORT, '不能更改工单创建时的仓库权限'); END;
+  CREATE TRIGGER IF NOT EXISTS immutable_work_repo_grant BEFORE UPDATE ON work_repo_grants
+    BEGIN SELECT RAISE(ABORT, '不能更改交办时的仓库权限'); END;
+  CREATE TABLE IF NOT EXISTS ticket_slot_links (
+    linkPath TEXT PRIMARY KEY, mountId TEXT NOT NULL, leaseId TEXT NOT NULL, fence INTEGER NOT NULL, slotId TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS mounted_slots ON ticket_slot_links(slotId);
   CREATE TABLE IF NOT EXISTS runtime_runs (
     runToken TEXT PRIMARY KEY, workRef TEXT NOT NULL, slotId TEXT REFERENCES slot_leases(slotId),
     pid INTEGER NOT NULL, pgid INTEGER, ports TEXT NOT NULL, startedAt INTEGER NOT NULL
@@ -104,12 +182,92 @@ const additions = {
     changedFiles: "TEXT NOT NULL DEFAULT '[]'", changedFileCount: 'INTEGER NOT NULL DEFAULT 0',
     summary: 'TEXT', taskBaseSha: 'TEXT', parentRevSha: 'TEXT', sourceBinding: 'TEXT',
   },
+  slot_checkpoints: { ignoredTree: 'TEXT', submodulesJson: 'TEXT', repoId: 'TEXT' },
+  work_repo_grants: { remoteGrant: 'TEXT' },
+  ticket_workspaces: { checkpointMountId: 'TEXT' },
+  ticket_suspend_journal: { releasing: 'INTEGER NOT NULL DEFAULT 0' },
+  ticket_birth_grants: { remoteGrant: 'TEXT' },
   slot_leases: {
+    recoveryLeaseId: 'TEXT',
     status: "TEXT NOT NULL DEFAULT 'available' CHECK(status IN ('available','leased','recovery-required'))",
-    ownerStartedAt: 'INTEGER', initialSha: 'TEXT', recoveryReason: 'TEXT',
+    ownerStartedAt: 'INTEGER', initialSha: 'TEXT', recoveryReason: 'TEXT', fence: 'INTEGER NOT NULL DEFAULT 0',
   },
 };
 const startedAt = Math.trunc(performance.timeOrigin);
+
+// A mount can own several successive snapshots. Neither its id nor the
+// repository name alone identifies which draft was actually delivered.
+function unpublishedCheckpoints(saved, published) {
+  return saved.filter(item => !published.some(version =>
+    version.repoId === item.repoId && version.projectKey === item.projectKey &&
+    version.wipRef === item.wipRef && version.wipCommitSha === item.wipCommitSha));
+}
+
+// A read-only coordinate describes the input commit, even if the reviewer
+// wrote files locally. Only the Git tree actually delivered can replace WIP.
+export function deliveredCheckpoints(snapshots, codeCoordinates) {
+  const coordinate = item => codeCoordinates.find(c => c.repoId === item.repoId && c.headSha &&
+    (!c.alias || c.alias === item.alias));
+  if (!snapshots.every(coordinate)) return [];
+  return snapshots.filter(item => {
+    const delivered = coordinate(item);
+    return ['branch-write', 'release-merge'].includes(item.repoAccessRole) &&
+      !!item.treeSha && delivered.treeSha === item.treeSha &&
+      (delivered.headSha === item.wipCommitSha || delivered.headSha === item.headSha);
+  });
+}
+
+const remoteRoles = ['read-verify', 'branch-write', 'release-merge'];
+const branchActions = ['git_push', 'gh_pr_create', 'gh_pr_edit', 'gh_pr_comment', 'gh_pr_ready', 'gh_pr_close'];
+const releaseActions = [...branchActions, 'git_tag', 'gh_pr_merge', 'gh_release', 'prod_deploy'];
+
+// Only authenticated callers may supply a grant. Project defaults and local
+// edit tools are ceilings, never a source of remote authority.
+export function remoteGrantScope(value) {
+  const input = typeof value === 'string' ? { role: value } : value ?? {};
+  const role = input.role ?? input.repoAccessRole ?? 'read-verify';
+  if (!remoteRoles.includes(role)) throw new Error('请核对仓库的远程操作权限。');
+  if (role === 'read-verify') return { role, allowPush: false, allowedActions: [], draftOnly: false };
+  if (['allowPush', 'draftOnly', 'draft'].some(key => input[key] !== undefined && typeof input[key] !== 'boolean'))
+    throw new Error('请核对允许的仓库操作。');
+  const draftOnly = input.draftOnly === true || input.draft === true;
+  const headBranch = input.headBranch ?? input.head ?? input.boundPrBranch;
+  const baseBranch = input.baseBranch ?? input.base;
+  for (const branch of [headBranch, baseBranch]) {
+    if (branch !== undefined && (typeof branch !== 'string' || !branch || branch.trim() !== branch ||
+        /[\s~^:?*\\\[]|\.\.|@\{|^[-/]|[/.]$/.test(branch))) throw new Error('请核对授权的仓库分支。');
+  }
+  if (draftOnly && (!headBranch || !baseBranch)) throw new Error('请指定草稿合并请求的来源分支和目标分支。');
+  if (input.allowedActions !== undefined && !Array.isArray(input.allowedActions)) throw new Error('请核对允许的仓库操作。');
+  const actions = role === 'release-merge' ? releaseActions : branchActions;
+  const allowedActions = actions.filter(action => (input.allowedActions === undefined
+    ? action !== 'prod_deploy' : input.allowedActions.includes(action)) &&
+    (!draftOnly || ['git_push', 'gh_pr_create', 'gh_pr_edit', 'gh_pr_comment', 'gh_pr_close'].includes(action)) &&
+    (!['git_push', 'git_tag'].includes(action) || input.allowPush !== false));
+  return { role, allowPush: allowedActions.includes('git_push'), allowedActions, draftOnly,
+    ...(headBranch && { headBranch }), ...(baseBranch && { baseBranch }) };
+}
+
+export function restrictRemoteGrant(...bounds) {
+  // A bare role limits an explicit order but cannot itself authorize deployment.
+  // Keep explicit action lists (including empty lists) authoritative on every pass.
+  const deploy = bounds.some(value => Array.isArray(value?.allowedActions) && value.allowedActions.includes('prod_deploy'));
+  const scopes = bounds.filter(value => value != null).map(value => {
+    if (!deploy || value.allowedActions !== undefined) return remoteGrantScope(value);
+    return remoteGrantScope({ ...(typeof value === 'string' ? { role: value } : value), allowedActions: releaseActions });
+  });
+  if (!scopes.length) return remoteGrantScope();
+  const role = remoteRoles[Math.min(...scopes.map(grant => remoteRoles.indexOf(grant.role)))];
+  if (role === 'read-verify') return remoteGrantScope();
+  const branch = key => {
+    const names = new Set(scopes.map(grant => grant[key]).filter(Boolean));
+    if (names.size > 1) throw new Error('仓库分支与最初授权不符，请核对后重试。');
+    return [...names][0];
+  };
+  return remoteGrantScope({ role, headBranch: branch('headBranch'), baseBranch: branch('baseBranch'),
+    draftOnly: scopes.some(grant => grant.draftOnly),
+    allowedActions: scopes[0].allowedActions.filter(action => scopes.every(grant => grant.allowedActions.includes(action))) });
+}
 const refKey = value => normalizeNfcPath(value).toUpperCase();
 
 function migrateTrashJournals(db) {
@@ -683,10 +841,10 @@ function emptyRuntime(dir) {
 
 // Git can collapse an ignored subtree into one !! record. Check types with
 // lstat, never accept a link in place of a cache or an environment file.
-function rebuildable(slot, path) {
+export function rebuildable(slot, path) {
   const file = join(slot, path);
   const info = lstatSync(file);
-  if (path === 'node_modules' || path === '.venv') return info.isDirectory();
+  if (['node_modules', '.venv', 'venv', '.pnpm-store'].includes(basename(path))) return info.isDirectory();
   if (path === '.sj-runtime') return info.isDirectory() && emptyRuntime(file);
   if (path === '.yarn') {
     return info.isDirectory() && readdirSync(file, { withFileTypes: true }).every(entry =>
@@ -798,7 +956,43 @@ function installed(command) {
   return false;
 }
 
+function migrateMaterialVersions(db) {
+  // The grant store owns the immutable rows. The workspace reclaimer also
+  // needs their snapshot identity, including rows finalized before upgrade.
+  const columns = new Set(db.prepare('PRAGMA table_xinfo(artifact_versions)').all().map(row => row.name));
+  for (const [name, expression] of [
+    ['snapshotPath', 'TEXT GENERATED ALWAYS AS (immutablePath) VIRTUAL'],
+    ['size', "INTEGER GENERATED ALWAYS AS (json_extract(artifact,'$.version.size')) VIRTUAL"],
+    ['sha256', "TEXT GENERATED ALWAYS AS (json_extract(artifact,'$.version.sha256')) VIRTUAL"],
+  ]) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE artifact_versions ADD COLUMN ${name} ${expression}`);
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS material_work_bindings (
+      instanceId TEXT NOT NULL, ticketId TEXT NOT NULL, assignmentId TEXT NOT NULL,
+      workRef TEXT NOT NULL, PRIMARY KEY(instanceId,ticketId,assignmentId)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS material_bindings_by_work ON material_work_bindings(workRef);
+    CREATE TABLE IF NOT EXISTS material_bound_projects (
+      workRef TEXT PRIMARY KEY, projectKey TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS material_bindings_by_project ON material_bound_projects(projectKey,workRef);
+    CREATE INDEX IF NOT EXISTS artifact_snapshot_by_ticket ON artifact_versions(ticketId,workRef);
+    CREATE TRIGGER IF NOT EXISTS check_artifact_binding BEFORE INSERT ON artifact_versions
+      WHEN json_extract(NEW.artifact,'$.instanceId') IS NOT NEW.instanceId
+        OR json_extract(NEW.artifact,'$.ticketId') IS NOT NEW.ticketId
+        OR json_extract(NEW.artifact,'$.assignmentId') IS NOT NEW.assignmentId
+        OR json_extract(NEW.artifact,'$.version.bundle') IS NOT NEW.bundle
+        OR json_extract(NEW.artifact,'$.version.path') IS NOT NEW.path
+      BEGIN SELECT RAISE(ABORT,'成果文件与提交记录不一致，请重新核实。'); END;
+  `);
+}
+
 export class SharedTaskStore {
+  #report;
+  #consumer;
+  #browser;
+
   constructor(options = {}) {
     if (typeof options === 'string') options = { dataRoot: options };
     const root = resolve(options.dataRoot || process.env.SUPERJARVIS_DATA_DIR || join(homedir(), '.superjarvis'));
@@ -816,13 +1010,238 @@ export class SharedTaskStore {
     }
     this.db = new DatabaseSync(join(this.dataRoot, 'hub.sqlite'));
     try {
+      this.db.function('ref_key', { deterministic: true }, value => typeof value === 'string' ? refKey(value) : '');
       this.db.exec(schema);
       this.transaction(migrate);
+      this.#browser = options.browserStore;
+      this.#consumer = options.resolveConsumer;
+      this.materialGrants = new MaterialGrantStore({
+        dataRoot: this.dataRoot, db: this.db, hostKey: options.hostKey,
+        resolveProducer: options.resolveProducer ?? (binding => this.#reportProducer(binding)),
+        resolveVisibility: workRef => this.materialVisibility(workRef),
+        checkWorkProfile: ref => this.checkWorkProfile?.(ref),
+        resolveScope: binding => {
+          const workRef = this.materialWorkRef(binding);
+          return workRef && this.materialScope(workRef);
+        },
+        resolveConsumer: binding => binding.receiver === browserReader
+          ? this.#browserAccess(binding.ticketId, binding.assignmentId)?.authority : this.#consumer?.(binding),
+        resolveBrowser: artifact => {
+          const { instanceId, ticketId, assignmentId, version: { bundle, path } } = artifact;
+          const row = this.resolveFinalizedArtifact({ instanceId, ticketId, assignmentId, bundle, path });
+          return this.#browserAccess(row.originWorkRef)?.binding;
+        },
+        // A pinned or explicitly constrained assignment still requires a
+        // valid host attestation, even if its resolver is no longer present.
+        resolveConstraints: options.resolveConstraints ?? (options.hostKey ? undefined : () => null),
+      });
+      this.transaction(migrateMaterialVersions);
     }
-    catch (error) { this.db.close(); throw error; }
+    catch (error) { this.close(); throw error; }
   }
 
-  close() { this.db.close(); }
+  close() {
+    this.#consumer = undefined;
+    this.#browser = undefined;
+    try { this.materialGrants?.close(); }
+    finally { this.db.close(); }
+  }
+
+  // The child cannot choose the recipient, work or project via a tool argument.
+  // Keep the authenticated origin even for assignments with no Git checkout.
+  bindMaterialWork({ instanceId, ticketId, assignmentId, workRef }) {
+    this.checkWorkProfile?.(workRef, true);
+    this.db.prepare(`INSERT INTO material_work_bindings(instanceId,ticketId,assignmentId,workRef)
+      VALUES(?,?,?,?) ON CONFLICT(instanceId,ticketId,assignmentId) DO NOTHING`)
+      .run(instanceId, ticketId, assignmentId, key(workRef));
+    if (this.materialWorkRef({ instanceId, ticketId, assignmentId }) !== workRef)
+      throw new Error('这次派工已关联其他任务，请核对成果来源。');
+    // Binding is called after verifying the incoming assignment, including
+    // handoffs without a repository. A repeat cannot restore a revoked grant.
+    if (this.#consumer) this.issueBoundMaterialGrants({ instanceId, ticketId, assignmentId });
+  }
+
+  materialWorkRef({ instanceId, ticketId, assignmentId }) {
+    const row = this.db.prepare(`SELECT workRef FROM material_work_bindings
+      WHERE instanceId=? AND ticketId=? AND assignmentId=?`).get(instanceId, ticketId, assignmentId);
+    if (row) this.checkWorkProfile?.(row.workRef);
+    return row?.workRef;
+  }
+
+  bindMaterialConsumer(resolveConsumer) {
+    if (typeof resolveConsumer !== 'function') throw new TypeError('无法核实材料的接收人。');
+    this.#consumer = resolveConsumer;
+  }
+
+  bindMaterialBrowser(store) { this.#browser = store; }
+
+  #browserAccess(workRef, expected) {
+    const store = this.#browser;
+    if (!store?.sessionBinding || !store.mattersForWork) return;
+    const active = store.sessionBinding();
+    if (active?.status !== 'ready' || !active.conversationId || !active.dshSessionId) return;
+    const scope = this.materialScope(workRef);
+    const links = store.mattersForWork(workRef, active.conversationId);
+    if (!links.includes(scope.matterId)) return;
+    const { value } = store.setting('projects-matters');
+    const matter = value.matters.find(item => item.id === scope.matterId);
+    if (matter?.conversationId !== active.conversationId || matter.projectId !== scope.projectKey) return;
+    const assignmentId = createHash('sha256').update(JSON.stringify([active.conversationId, scope.projectKey,
+      scope.matterId, matter.createdAt])).digest('hex');
+    if (expected !== undefined && assignmentId !== expected) return;
+    return { binding: { receiver: browserReader, ticketId: workRef, assignmentId },
+      authority: { ...scope, canRead: true, canCopy: false, authorityRevision: 0 } };
+  }
+
+  materialScope(workRef) {
+    const scopes = this.getWorkAssets(workRef).scopes.map(row => ({ ...row, projectKey: row.projectKey ?? row.projectId }));
+    // Never widen an unbound or multi-project report to an arbitrary project.
+    const local = 'work:' + createHash('sha256').update(workRef).digest('hex');
+    const unique = field => {
+      const value = scopes[0]?.[field];
+      return value && scopes.every(scope => scope[field] === value) ? value : local;
+    };
+    // A workspace without a mounted repository may still belong to a single
+    // authenticated matter. Never pick an arbitrary member of a batch.
+    if ((!scopes.length || scopes.every(row => !row.matterId)) && this.#browser?.mattersForWork) {
+      const ids = this.#browser.mattersForWork(workRef);
+      const matches = project => !scopes.length || scopes.every(row => row.projectKey === project);
+      if (ids.length === 1) {
+        const { value } = this.#browser.setting('projects-matters');
+        const matter = value.matters.find(item => item.id === ids[0]);
+        if (matter?.projectId && matches(matter.projectId)) return { projectKey: matter.projectId, matterId: matter.id, workRef };
+      } else if (ids.length === 0 && this.#browser.resolveMaterialConstraints) {
+        const active = this.materialGrants.attestedWorkScope(workRef);
+        if (active && matches(active.projectKey)) return active;
+      }
+    }
+    return { projectKey: unique('projectKey'), matterId: unique('matterId'), workRef };
+  }
+
+  materialVisibility(workRef, report = {}) {
+    const { projectKey, matterId } = this.materialScope(workRef);
+    const { scopes } = this.getWorkAssets(workRef);
+    const { value } = this.#browser?.setting?.('projects-matters') ?? {};
+    const project = value?.projects?.find(row => row.id === projectKey);
+    const matter = value?.matters?.find(row => row.id === matterId && row.projectId === projectKey);
+    const assets = projectKey.startsWith('work:') ? undefined : this.getProjectAssets(projectKey);
+    const inherited = intersectMaterialVisibility(report.visibility, report.materialVisibility,
+      report.metadata?.materialVisibility, project?.materialVisibility, project?.metadata?.materialVisibility,
+      matter?.materialVisibility, assetVisibility(project?.assets), assetVisibility(assets));
+    const tiers = scopes.map(item => assetVisibility(item, assetVisibility(item.assets, inherited)));
+    return tiers.length ? bundleVisibility(tiers) : inherited;
+  }
+
+  issueBoundMaterialGrants({ instanceId, ticketId, assignmentId }, options) {
+    const workRef = this.materialWorkRef({ instanceId, ticketId, assignmentId });
+    if (!workRef || !this.#consumer) return [];
+    const binding = { receiver: instanceId, ticketId, assignmentId };
+    const { projectKey } = this.materialScope(workRef);
+    // This index only narrows the search at publication. Each grant still resolves
+    // the live consumer's exact project, scope, revision and authority.
+    this.db.prepare(`INSERT INTO material_bound_projects(workRef,projectKey) VALUES(?,?)
+      ON CONFLICT(workRef) DO UPDATE SET projectKey=excluded.projectKey WHERE projectKey<>excluded.projectKey`)
+      .run(workRef, projectKey);
+    try { return this.materialGrants.issueBoundMaterialGrants(binding, { ...options, workRef }); }
+    catch (error) { if (error.code === 'MATERIAL_DENIED') return []; throw error; }
+  }
+
+  #grantReport(workRef, artifacts) {
+    // Only notify assignments bound by this host. Each recipient's authority
+    // is resolved independently, including its predecessor lineage and operation.
+    if (!artifacts.length) return artifacts;
+    const recipients = this.db.prepare(`SELECT instanceId,ticketId,assignmentId FROM material_work_bindings
+      WHERE workRef=? OR workRef IN (SELECT workRef FROM material_bound_projects WHERE projectKey=?)`)
+      .all(workRef, this.materialScope(workRef).projectKey);
+    for (const binding of recipients) {
+      try { this.issueBoundMaterialGrants(binding, { artifacts }); }
+      catch (error) {
+        // A stopped or inaccessible recipient cannot suppress publication for
+        // the remaining consumers. Its next dispatch will recheck all versions.
+        if (error.code?.startsWith('ERR_SQLITE')) throw error;
+      }
+    }
+    const browser = this.#browserAccess(workRef);
+    if (browser) this.materialGrants.issueBoundMaterialGrants(browser.binding, { artifacts });
+    return artifacts;
+  }
+
+  #reportProducer({ instanceId, ticketId, assignmentId }) {
+    const report = this.#report;
+    if (!report || instanceId !== report.instanceId || ticketId !== report.ticketId || assignmentId !== report.assignmentId)
+      throw new Error('无法确认成果来自哪个任务，请重新核实。');
+    const { stateDir, workRef, constraintsRequired } = report;
+    const visibility = this.materialVisibility(workRef, report);
+    const scope = this.materialScope(workRef);
+    if (report.projectKey !== undefined && report.projectKey !== scope.projectKey ||
+        report.matterId !== undefined && report.matterId !== scope.matterId)
+      throw new Error('任务与成果来源不一致。');
+    return { ...scope, stateDir, visibility, constraintsRequired };
+  }
+
+  // Synchronous host callback, only after TaskFiles has published the committed
+  // report index. MaterialGrantStore rechecks both the owner DB and index
+  // inside its own transaction after hashing the immutable snapshots.
+  finalizeReportedArtifacts(report) {
+    const { instanceId, ticketId, assignmentId, stateDir, constraintsRequired } = report;
+    const file = join(stateDir, 'task-files.json');
+    if (!existsSync(file)) return [];
+    const index = JSON.parse(readFileSync(file, 'utf8'));
+    if (index.version !== 1 || !index.tasks) throw new Error('无法读取成果清单，请检查后重试。');
+    const task = Object.hasOwn(index.tasks, ticketId) && index.tasks[ticketId];
+    if (!task?.currentBundle || task.currentBundle.assignmentId !== assignmentId || task.artifacts.length === 0) return [];
+    // An offline export is for the user only. Never issue an internal grant
+    // for that bundle or silently change its digest by dropping a file.
+    if (task.versions?.some(row => row.assignmentId === assignmentId &&
+      row.version?.bundle === task.currentBundle.bundle && row.externalSourceExport)) return [];
+    if (this.#report) throw new Error('还有一份成果正在保存，请稍后重试。');
+    const bound = this.materialWorkRef(report);
+    if (bound && report.workRef && bound !== report.workRef) throw new Error('任务与成果来源不一致。');
+    // Publication recovery and the successful tool reply can both observe
+    // this commit. A whole bundle was inserted in one transaction. Replaying
+    // that notification must not rehash files or depend on a still-live owner.
+    const existing = this.db.prepare(`SELECT artifact FROM artifact_versions
+      WHERE instanceId=? AND ticketId=? AND assignmentId=? AND workRef=? AND bundle=? ORDER BY rowid`)
+      .all(instanceId, ticketId, assignmentId, bound ?? report.workRef, task.currentBundle.bundle);
+    if (existing.length) {
+      if (existing.length !== task.artifacts.length) throw new Error('已保存的成果与本次清单不一致。');
+      return this.#grantReport(bound ?? report.workRef, existing.map(row => JSON.parse(row.artifact)));
+    }
+    this.#report = { ...report, workRef: bound ?? report.workRef };
+    try {
+      const artifacts = this.materialGrants.finalizeArtifacts({ instanceId, ticketId, assignmentId, constraintsRequired });
+      return this.#grantReport(this.#report.workRef, artifacts);
+    }
+    finally { this.#report = undefined; }
+  }
+
+  finalizeArtifacts(input) { return this.materialGrants.finalizeArtifacts(input); }
+  issueMaterialGrant(input) { return this.materialGrants.issueMaterialGrant(input); }
+  revokeMaterialGrant(grantId) { return this.materialGrants.revokeMaterialGrant(grantId); }
+  authorizeMaterialGrant(input) { return this.materialGrants.authorizeMaterialGrant(input); }
+  listFinalizedArtifacts(binding) { return this.materialGrants.listFinalizedArtifacts(binding); }
+  resolveArtifactVersion(input) { return this.materialGrants.resolveArtifactVersion(input); }
+  resolveFinalizedArtifact(input) { return this.materialGrants.resolveFinalizedArtifact(input); }
+  verificationOutputs(input) { return this.materialGrants.verificationOutputs(input); }
+  materialPolicy(input) { return this.materialGrants.materialPolicy(input); }
+  verifyHostAttestedConstraints(input) { return this.materialGrants.verifyHostAttestedConstraints(input); }
+
+  // The registry normalizes a guessed HEAD to main during the upsert. A
+  // refresh of identical settings must not invalidate an in-flight GitHub
+  // read. Compare the normalized values, including NULLs and case-only edits.
+  // Scope the trigger to this connection and the synchronous owner refresh.
+  refreshRepositoryOwners(refresh) {
+    if (!this.repoRegistry) return refresh();
+    const fields = this.db.prepare("PRAGMA main.table_info('project_repositories')").all()
+      .filter(({ name }) => name !== 'updatedAt').map(({ name }) => '"' + name.replaceAll('"', '""') + '"');
+    const unchanged = fields.map(field => 'OLD.' + field + ' COLLATE BINARY IS NEW.' + field).join(' AND ');
+    this.db.exec(`CREATE TEMP TRIGGER preserve_unchanged_repo_stamp
+      BEFORE UPDATE OF updatedAt ON main.project_repositories
+      WHEN OLD.defaultBranchSource='guessed' AND ${unchanged}
+      BEGIN SELECT RAISE(IGNORE); END`);
+    try { return refresh(); }
+    finally { this.db.exec('DROP TRIGGER temp.preserve_unchanged_repo_stamp'); }
+  }
 
   // No async callbacks here. All filesystem/Git preparation precedes the short SQL transaction.
   transaction(fn) {
@@ -842,7 +1261,8 @@ export class SharedTaskStore {
     if (!Array.isArray(sources)) throw new TypeError('请提供项目来源列表');
     this.transaction(db => db.prepare(`INSERT INTO project_assets VALUES (?,?,?,?)
       ON CONFLICT(projectKey) DO UPDATE SET assetsJson=excluded.assetsJson,
-      sourcesJson=excluded.sourcesJson,updatedAt=excluded.updatedAt`)
+      sourcesJson=excluded.sourcesJson,updatedAt=excluded.updatedAt
+      WHERE assetsJson IS NOT excluded.assetsJson OR sourcesJson IS NOT excluded.sourcesJson`)
       .run(key(projectKey), JSON.stringify(assets), JSON.stringify(sources), Date.now()));
     return this.getProjectAssets(projectKey);
   }
@@ -920,7 +1340,7 @@ export class SharedTaskStore {
         const url = remoteUrl || source.url;
         if (!url) return { ...source, pkgManager: pkg };
         if (!source.projectKey) {
-          const ref = branch ? 'refs/heads/' + branch : 'HEAD';
+          const ref = branch ? 'refs/heads/' + branch.replace(/^refs\/heads\//, '') : 'HEAD';
           try {
             const listed = await gitRun(this.dataRoot, ['ls-remote', '--exit-code', '--', url, ref], { timeoutMs });
             const headSha = listed.split('\n').find(line => line.endsWith('\t' + ref))?.split('\t')[0];
@@ -975,7 +1395,7 @@ export class SharedTaskStore {
 
   async #nextOrdinal(workRef, task) {
     // A restored database may lag both snapshots and Git's packed or loose refs.
-    let last = this.db.prepare('SELECT coalesce(max(ordinal),0) AS n FROM revisions WHERE upper(workRef)=?')
+    let last = this.db.prepare('SELECT coalesce(max(ordinal),0) AS n FROM revisions WHERE ref_key(workRef)=?')
       .get(refKey(workRef)).n;
     const include = name => {
       if (/^r\d+$/i.test(name)) last = Math.max(last, Number(name.slice(1)));
@@ -1008,6 +1428,46 @@ export class SharedTaskStore {
       } finally { rmSync(temp, { force: true }); }
     });
     return file;
+  }
+
+  // Staged Git trees already have private checkpoint refs. Allocate public
+  // version names only on promotion, under the same lock as direct publishers.
+  // No await occurs between the final fence check and the SQLite commit.
+  async promoteWorkspaceRevisions(workRef, revisions, verify, promote) {
+    const task = this.#task(workRef);
+    // Read-only reviews have no public refs or version numbers to serialize.
+    if (revisions.length === 0) {
+      await verify();
+      return this.transaction(db => promote(db));
+    }
+    return this.#track('publish', workRef, () => withFileLock(join(task, 'publish.lock'), async () => {
+      const rows = [];
+      let ordinal = await this.#nextOrdinal(workRef, task);
+      for (const revision of revisions) {
+        const { repoKey, headSha, baseSha, treeSha } = revision;
+        if (revision.workRef !== workRef || revision.kind !== 'git-tree') throw new Error('无法确认仓库版本。');
+        const hub = this.#hub(repoKey);
+        const tree = (await gitRun(hub, ['rev-parse', headSha + '^{tree}'])).trim();
+        if (tree !== treeSha) throw new Error('仓库版本已改变，请重新提交。');
+        if (this.db.prepare('SELECT 1 FROM revisions WHERE workRef=? AND repoKey=? AND baseSha=? AND headSha=?')
+          .get(workRef, repoKey, baseSha, headSha)) continue;
+        const revName = 'r' + ordinal;
+        await pinRevisionRef(hub, workRef, revName, headSha);
+        rows.push({ ...revision, ordinal, revName });
+        ordinal++;
+      }
+      await verify();
+      this.transaction(db => {
+        const insert = db.prepare(`INSERT INTO revisions
+          (workRef,revName,ordinal,kind,repoKey,baseSha,headSha,treeSha,docsJson,mediaJson,createdAt,
+           changedFiles,changedFileCount,taskBaseSha,parentRevSha,sourceBinding)
+          VALUES (?,?,?,'git-tree',?,?,?,?,'[]','[]',?,?,?,?,?,?)`);
+        for (const row of rows) insert.run(workRef, row.revName, row.ordinal, row.repoKey, row.baseSha, row.headSha,
+          row.treeSha, Date.now(), JSON.stringify(row.changedFiles), row.changedFiles.length, row.taskBaseSha,
+          row.parentRevSha, JSON.stringify(row.sourceBinding));
+        return promote(db);
+      });
+    }));
   }
 
   async publishRevision(input) {
@@ -1052,6 +1512,8 @@ export class SharedTaskStore {
           .split('\0').filter(Boolean).map(normalizeNfcPath);
         treeSha = (await gitRun(hub, ['rev-parse', headSha + '^{tree}'])).trim();
         if (input.treeSha && treeSha !== input.treeSha) throw new Error('交付内容与指定的提交不一致');
+        if (input.stageOnly === true) return { workRef, kind, repoKey, baseSha, headSha, treeSha, changedFiles,
+          taskBaseSha, parentRevSha, sourceBinding };
         await pinRevisionRef(hub, workRef, revName, headSha);
       } else {
         const source = resolve(input.filePath ?? input.snapshotDir ?? input.sourcePath);
@@ -1123,6 +1585,9 @@ export class SharedTaskStore {
     this.transaction(db => {
       const slot = leaseId && db.prepare('SELECT slotId,workRef FROM slot_leases WHERE leaseId=? AND removing=0').get(leaseId);
       if (leaseId && (!slot || refKey(slot.workRef) !== refKey(workRef))) throw new Error('任务与工作目录不匹配');
+      if (!leaseId && db.prepare('SELECT 1 FROM slot_leases WHERE ref_key(workRef)=? AND removing=1 LIMIT 1').get(refKey(workRef))) {
+        throw new Error('任务还在归还或移除工作目录，请稍后再启动进程');
+      }
       const blocks = db.prepare('SELECT slotId,portBase FROM slot_leases WHERE portBase IS NOT NULL').all();
       if (blocks.some(b => b.slotId !== slot?.slotId && ports.some(p => p >= b.portBase && p < b.portBase + 100))) {
         throw new Error('端口已分给其他工作目录');
@@ -1188,8 +1653,52 @@ export class SharedTaskStore {
     return true;
   }
 
-  reserveSlot({ projectKey, workRef, role, maxSlots, leaseMs, commitSha = null }) {
+  // The queue is shared by all organization processes using this database.
+  // Never let an unqueued caller steal a slot from an earlier waiter.
+  #purgeWaiters(projectKey) {
+    this.db.prepare('DELETE FROM slot_waiters WHERE expiresAt <= ?').run(Date.now());
+    const owners = this.db.prepare(`SELECT DISTINCT w.pid,w.ownerStartedAt,p.ownerStartedAt AS currentStart
+      FROM slot_waiters w LEFT JOIN process_owners p ON p.pid=w.pid WHERE w.projectKey=?`).all(projectKey);
+    const remove = this.db.prepare('DELETE FROM slot_waiters WHERE projectKey=? AND pid=? AND ownerStartedAt=?');
+    for (const { pid, ownerStartedAt, currentStart } of owners) {
+      if (currentStart !== ownerStartedAt || pid <= 0 || !alive(pid)) remove.run(projectKey, pid, ownerStartedAt);
+    }
+  }
+
+  #queueHead(projectKey) {
+    this.#purgeWaiters(projectKey);
+    return this.db.prepare('SELECT id FROM slot_waiters WHERE projectKey=? ORDER BY id LIMIT 1').get(projectKey)?.id;
+  }
+
+  queueSlot(projectKey, expiresAt, capacity) {
     projectKey = key(projectKey);
+    const waiter = this.transaction(db => {
+      this.#purgeWaiters(projectKey);
+      const count = db.prepare('SELECT count(*) AS n FROM slot_waiters WHERE projectKey=?').get(projectKey).n;
+      if (count >= capacity) return null;
+      const id = db.prepare('INSERT INTO slot_waiters(projectKey,pid,ownerStartedAt,expiresAt) VALUES (?,?,?,?)')
+        .run(projectKey, process.pid, startedAt, expiresAt).lastInsertRowid;
+      return { id, position: count + 1 };
+    });
+    // Even a full queue must commit expiry of stale waiters.
+    if (!waiter) throw Object.assign(new Error('等待工作目录的任务太多，请稍后再试'), { code: 'SLOT_QUEUE_FULL' });
+    return waiter;
+  }
+
+  cancelSlotWait(id) {
+    this.db.prepare('DELETE FROM slot_waiters WHERE id=? AND pid=? AND ownerStartedAt=?').run(id, process.pid, startedAt);
+  }
+
+  slotWaitPosition(projectKey, id) {
+    projectKey = key(projectKey);
+    this.#purgeWaiters(projectKey);
+    return this.db.prepare('SELECT count(*) AS n FROM slot_waiters WHERE projectKey=? AND id<=?').get(projectKey, id).n;
+  }
+
+  reserveSlot({ projectKey, workRef, role, maxSlots, leaseMs, commitSha = null, waiterId }) {
+    projectKey = key(projectKey);
+    const full = () => Object.assign(new Error('所有工作目录都在使用中，请稍后再试'), { code: 'SLOT_POOL_BUSY' });
+    if (this.#queueHead(projectKey) !== waiterId) throw full();
     const hub = this.#hub(projectKey);
     if (!directoryId(hub) || normalizeNfcPath(basename(realpathSync.native(hub))) !== projectKey + '.git') {
       throw new Error('找不到本项目的独立仓库，请核对编号的大小写');
@@ -1199,7 +1708,11 @@ export class SharedTaskStore {
     this.#reapExpired();
     this.#discoverSlots(projectKey);
     const list = this.db.prepare('SELECT * FROM slot_leases WHERE projectKey=? ORDER BY slotIndex');
-    const idle = rows => rows.find(r => r.status === 'available' && !r.leaseId && !r.removing && !this.#busy(r));
+    const idle = rows => {
+      if (this.#queueHead(projectKey) !== waiterId || rows.filter(r => r.leaseId).length >= maxSlots) throw full();
+      // An idle slot's workRef belongs to its previous borrower.
+      return rows.find(r => r.status === 'available' && r.leaseId == null && !r.removing && !this.#hasSlotRuns(r.slotId));
+    };
     // Run Git without holding the database writer lock. Recheck ownership
     // inside the transaction and bind the verified HEAD to this reservation.
     for (;;) {
@@ -1216,9 +1729,10 @@ export class SharedTaskStore {
         const healthy = rows.filter(r => r.status !== 'recovery-required');
         let slotIndex = cached?.slotIndex ?? 0;
         if (!cached) while (rows.some(r => r.slotIndex === slotIndex)) slotIndex++;
-        if (!cached && healthy.length >= maxSlots) throw new Error('所有工作目录都在使用中，请稍后再试');
+        if (!cached && healthy.length >= maxSlots) throw full();
         const slotPath = join(poolDir, 'slot-' + slotIndex);
         if (!cached && this.#recordUnknown(projectKey, slotIndex, slotPath)) return;
+        if (waiterId) this.cancelSlotWait(waiterId);
         return this.#leaseSlot({ projectKey, slotIndex, slotPath, workRef, role, leaseMs, initialSha: state?.head ?? commitSha });
       });
       if (lease) return { ...lease, previousHead: state?.head ?? null };
@@ -1236,15 +1750,312 @@ export class SharedTaskStore {
     let portBase = 12000;
     while (used.has(portBase)) portBase += 100;
     if (portBase > 64900) throw new Error('没有可用的端口，请先停止闲置服务');
-    db.prepare(`INSERT INTO slot_leases (slotId,projectKey,slotIndex,slotPath,leaseId,workRef,role,pid,
-      heartbeatAt,expiresAt,portBase,lastUsedAt,status,ownerStartedAt,initialSha)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'leased',?,?)
+    const { fence } = db.prepare(`INSERT INTO slot_leases (slotId,projectKey,slotIndex,slotPath,leaseId,workRef,role,pid,
+      heartbeatAt,expiresAt,portBase,lastUsedAt,status,ownerStartedAt,initialSha,fence)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'leased',?,?,1)
       ON CONFLICT(slotId) DO UPDATE SET leaseId=excluded.leaseId,workRef=excluded.workRef,role=excluded.role,
       pid=excluded.pid,heartbeatAt=excluded.heartbeatAt,expiresAt=excluded.expiresAt,portBase=excluded.portBase,
-      status=excluded.status,ownerStartedAt=excluded.ownerStartedAt,initialSha=excluded.initialSha,
-      lastUsedAt=excluded.lastUsedAt`).run(slotId, projectKey, slotIndex, slotPath, leaseId, key(workRef), role,
+      status=excluded.status,ownerStartedAt=excluded.ownerStartedAt,initialSha=excluded.initialSha,recoveryLeaseId=NULL,
+      lastUsedAt=excluded.lastUsedAt,fence=slot_leases.fence+1 RETURNING fence`).get(slotId, projectKey, slotIndex, slotPath, leaseId, key(workRef), role,
         process.pid, now, now + leaseMs, portBase, now, startedAt, initialSha);
-    return { slotId, slotPath, leaseId, slotIndex, portBase };
+    return { slotId, slotPath, leaseId, slotIndex, portBase, fence };
+  }
+
+  // The work ceiling comes from the original authenticated order. A child
+  // ticket can only narrow it. Neither an assignment retry nor a new process
+  // may replace the first snapshot with the latest organization policy.
+  workRepoGrant(workRef, repoId, originId) {
+    const row = this.db.prepare('SELECT originId,userOriginGrant,remoteGrant FROM work_repo_grants WHERE workRef=? AND repoId=?')
+      .get(workRef, repoId);
+    if (!row) return;
+    if (row.originId !== originId) throw new Error('无法确认最初交办的任务，请核对工单。');
+    // A pre-migration role may have been inferred from the work type alone.
+    if (!row.remoteGrant) return remoteGrantScope();
+    return restrictRemoteGrant(row.userOriginGrant, JSON.parse(row.remoteGrant));
+  }
+
+  recordWorkRepoGrant({ workRef, repoId, originId, userOriginGrant, remoteGrant }) {
+    const grant = restrictRemoteGrant(userOriginGrant, remoteGrant);
+    this.db.prepare(`INSERT INTO work_repo_grants(workRef,repoId,originId,userOriginGrant,remoteGrant) VALUES (?,?,?,?,?)
+      ON CONFLICT(workRef,repoId) DO NOTHING`).run(workRef, repoId, originId, grant.role, JSON.stringify(grant));
+    return this.workRepoGrant(workRef, repoId, originId).role;
+  }
+
+  snapshotRepoGrants({ instanceId, ticketId, repoId, workRef, originId, userOriginGrant, remoteGrant, birthRepoGrant = 'read-verify' }) {
+    return this.transaction(db => {
+      this.recordWorkRepoGrant({ workRef, repoId, originId, userOriginGrant, remoteGrant });
+      const original = this.workRepoGrant(workRef, repoId, originId);
+      const birth = restrictRemoteGrant(original, birthRepoGrant, remoteGrant, userOriginGrant);
+      db.prepare(`INSERT INTO ticket_birth_grants(instanceId,ticketId,repoId,workRef,birthRepoGrant,remoteGrant) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(instanceId,ticketId,repoId) DO NOTHING`).run(instanceId, ticketId, repoId, workRef, birth.role, JSON.stringify(birth));
+      const ticket = db.prepare('SELECT workRef,birthRepoGrant,remoteGrant FROM ticket_birth_grants WHERE instanceId=? AND ticketId=? AND repoId=?')
+        .get(instanceId, ticketId, repoId);
+      if (ticket.workRef !== workRef) throw new Error('仓库权限与原工单不符，请重新核对。');
+      const snapshot = ticket.remoteGrant ? restrictRemoteGrant(ticket.birthRepoGrant, JSON.parse(ticket.remoteGrant)) : remoteGrantScope();
+      return { userOriginGrant: original.role, birthRepoGrant: snapshot.role,
+        remoteGrant: restrictRemoteGrant(original, snapshot, remoteGrant, userOriginGrant) };
+    });
+  }
+
+  // A committed report can be read-only and carry no Git revisions. Only
+  // retire snapshots when the durable handoff covers the entire mount. An
+  // incomplete set cannot reconstruct siblings on the next checkout.
+  #deliveredCheckpoints(candidateId, mountId) {
+    if (!candidateId) return [];
+    const row = this.db.prepare(`SELECT c.checkpoints,h.coordinates FROM candidate_publication c
+      JOIN workspace_code_handoffs h USING(workRef,instanceId,ticketId,assignmentId)
+      WHERE c.candidateId=? AND c.mountId=? AND c.state='committed' AND h.coordinates=c.coordinates`)
+      .get(candidateId, mountId);
+    if (!row) return [];
+    const snapshots = JSON.parse(row.checkpoints);
+    const { codeCoordinates } = JSON.parse(row.coordinates);
+    return deliveredCheckpoints(snapshots, codeCoordinates);
+  }
+
+  // Called inside the promotion transaction. A lost host may have left both
+  // physical links and SQLite pins. Never unpin a different mount or take a
+  // checkout away from a process that can still write to it.
+  retirePublicationMount(candidate, checkpoints, detach, keepCheckpoint) {
+    const { ticketDir, instanceId, ticketId, workRef, mountId } = candidate;
+    const db = this.db;
+    if (!db.isTransaction) throw new Error('请在保存仓库版本时归还工作目录。');
+    const current = db.prepare(`SELECT * FROM ticket_workspaces WHERE ticketDir=?
+      AND instanceId=? AND ticketId=? AND workRef=?`).get(ticketDir, instanceId, ticketId, workRef);
+    if (!current) throw new Error('找不到交付时的工单，请核对后重试。');
+    const orphaned = [];
+    if (current.mountId && current.mountId !== mountId) return orphaned;
+    // A suspension in progress must first finish its own checkpoint. Its
+    // journal and pins may be the only way to recover a newer draft.
+    if (current.mountId && db.prepare('SELECT 1 FROM ticket_suspend_journal WHERE mountId=?').get(mountId))
+      return orphaned;
+    const previous = current.checkpointMountId === mountId ? JSON.parse(current.checkpoint ?? '[]') : [];
+    const delivered = this.#deliveredCheckpoints(candidate.candidateId, mountId);
+    // Older hosts removed the journal before scrubbing. Keep the candidate's
+    // lease identity but use the last saved bytes of this exact mount.
+    const after = db.prepare(`SELECT wipRef,wipCommitSha FROM slot_checkpoints WHERE workRef=?
+      AND projectKey=? AND initialSha=? AND repoId=? AND wipRef=?`);
+    const latest = current.mountId ? checkpoints.map(item => {
+      const saved = previous.find(row => row.repoId === item.repoId && row.projectKey === item.projectKey &&
+        row.alias === item.alias && row.commitSha === item.commitSha) ??
+        after.get(workRef, item.projectKey, item.commitSha, item.repoId, 'refs/sj/wip/' + workRef + '/after-' + candidate.candidateId);
+      if (!saved) return item;
+      return { ...item, wipRef: saved.wipRef, wipCommitSha: saved.wipCommitSha };
+    }) : previous;
+    const remaining = keepCheckpoint ? latest : unpublishedCheckpoints(latest, delivered);
+    if (current.mountId) {
+      const owner = db.prepare('SELECT ownerStartedAt FROM process_owners WHERE pid=?').get(current.ownerPid);
+      if (current.ownerPid && alive(current.ownerPid) && (!owner || owner.ownerStartedAt === current.ownerStartedAt))
+        throw new Error('另一轮工作仍在使用这个目录，请稍后再试。');
+      const links = new Map();
+      for (const pin of db.prepare('SELECT * FROM ticket_slot_links WHERE mountId=?').all(mountId)) {
+        const item = checkpoints.find(row => row.leaseId === pin.leaseId && row.fence === pin.fence);
+        const slot = db.prepare('SELECT * FROM slot_leases WHERE slotId=?').get(pin.slotId);
+        if (!item || !slot || slot.fence !== item.fence || slot.workRef !== workRef ||
+            slot.projectKey !== item.projectKey || slot.initialSha !== item.commitSha ||
+            (slot.leaseId ?? slot.recoveryLeaseId) !== item.leaseId ||
+            ![join(ticketDir, 'repo'), join(ticketDir, 'repos', item.alias)].includes(pin.linkPath))
+          throw new Error('原来的仓库目录已改变，已保留文件，请核对后重试。');
+        links.set(pin.linkPath, slot.slotPath);
+      }
+      // Reserve surviving checkouts for verification after the publication
+      // transaction. They may have changed since staging. No Worker can use
+      // these leases, even if the original lease expiry is still in the future.
+      for (const checkpoint of latest) {
+        const { leaseId, fence, projectKey, commitSha } = checkpoint;
+        const slot = db.prepare(`SELECT * FROM slot_leases WHERE (leaseId=? OR recoveryLeaseId=?)
+          AND fence=? AND projectKey=? AND initialSha=? AND workRef=?`)
+          .get(leaseId, leaseId, fence, projectKey, commitSha, workRef);
+        if (!slot) continue;
+        const incarnation = db.prepare('SELECT ownerStartedAt FROM process_owners WHERE pid=?').get(slot.pid);
+        if (slot.pid && alive(slot.pid) && (!incarnation || incarnation.ownerStartedAt === slot.ownerStartedAt))
+          throw new Error('原工作目录仍在使用中，请稍后再试。');
+        if (slot.leaseId) this.#requireRecovery(slot, '服务中断，正在核对已保存的文件。');
+        db.prepare(`UPDATE slot_leases SET pid=?,ownerStartedAt=? WHERE slotId=? AND recoveryLeaseId=?`)
+          .run(process.pid, startedAt, slot.slotId, leaseId);
+        orphaned.push(checkpoint);
+      }
+      detach(links);
+      db.prepare('DELETE FROM ticket_slot_links WHERE mountId=?').run(mountId);
+      const retained = remaining.length ? JSON.stringify(remaining) : null;
+      db.prepare(`UPDATE ticket_workspaces SET mountId=NULL,ownerPid=NULL,ownerStartedAt=NULL,
+        checkpoint=?,checkpointMountId=? WHERE ticketDir=? AND mountId=?`)
+        .run(retained, retained ? mountId : null, ticketDir, mountId);
+    }
+    if (!keepCheckpoint && !current.mountId && previous.length !== remaining.length)
+      db.prepare(`UPDATE ticket_workspaces SET checkpoint=?,checkpointMountId=?
+        WHERE ticketDir=? AND checkpointMountId=? AND mountId IS NULL`)
+        .run(remaining.length ? JSON.stringify(remaining) : null, remaining.length ? mountId : null, ticketDir, mountId);
+    return orphaned;
+  }
+
+  // Pool-only checkpoints have no ticket binding. Pin the authorized repo
+  // alongside the candidate or suspension, never from a worker manifest.
+  bindTicketCheckpoints(workRef, checkpoints) {
+    const bind = this.db.prepare(`UPDATE slot_checkpoints SET repoId=?
+      WHERE projectKey=? AND workRef=? AND wipRef=? AND wipCommitSha=? AND (repoId IS NULL OR repoId=?)`);
+    for (const item of checkpoints) {
+      const result = bind.run(item.repoId, item.projectKey, workRef, item.wipRef, item.wipCommitSha, item.repoId);
+      if (!result.changes) throw new Error('仓库与保存的改动不符，请检查后重试。');
+    }
+  }
+
+  // Scrubbing still needs the archived index and submodule map. Remove a
+  // checkpoint only after release and only for its committed repo binding.
+  retirePublishedCheckpoints(candidateId) {
+    this.transaction(db => {
+      const candidate = db.prepare("SELECT * FROM candidate_publication WHERE candidateId=? AND state='committed'").get(candidateId);
+      if (!candidate) return;
+      const current = db.prepare('SELECT mountId,checkpoint FROM ticket_workspaces WHERE ticketDir=?').get(candidate.ticketDir);
+      if (!current || current.mountId === candidate.mountId) return;
+      const saved = JSON.parse(current.checkpoint ?? '[]');
+      const remove = db.prepare(`DELETE FROM slot_checkpoints
+        WHERE repoId=? AND projectKey=? AND workRef=? AND wipRef=? AND wipCommitSha=?
+        AND NOT EXISTS (SELECT 1 FROM slot_leases WHERE leaseId=? OR recoveryLeaseId=?)`);
+      for (const item of this.#deliveredCheckpoints(candidateId, candidate.mountId)) {
+        if (saved.some(row => row.repoId === item.repoId && row.wipRef === item.wipRef)) continue;
+        remove.run(item.repoId, item.projectKey, candidate.workRef, item.wipRef, item.wipCommitSha, item.leaseId, item.leaseId);
+      }
+    });
+  }
+
+  reserveTicketDirectory({ ticketDir, instanceId, ticketId, workRef, mountId }) {
+    const prior = this.db.prepare('SELECT * FROM ticket_workspaces WHERE ticketDir=?').get(ticketDir);
+    if (prior) {
+      const owner = this.db.prepare('SELECT ownerStartedAt FROM process_owners WHERE pid=?').get(prior.ownerPid);
+      const live = prior.mountId && prior.ownerPid && alive(prior.ownerPid) && (!owner || owner.ownerStartedAt === prior.ownerStartedAt);
+      if (prior.instanceId !== instanceId || prior.ticketId !== ticketId || prior.workRef !== workRef || live ||
+          this.db.prepare('SELECT 1 FROM ticket_slot_links WHERE mountId=?').get(prior.mountId) ||
+          this.db.prepare('SELECT 1 FROM ticket_suspend_journal WHERE ticketDir=?').get(ticketDir))
+        throw new Error('这个目录仍属于另一轮工作，请先检查尚未归还的仓库。');
+    }
+    this.db.prepare(`INSERT INTO ticket_workspaces(ticketDir,instanceId,ticketId,workRef,mountId,ownerPid,ownerStartedAt)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(ticketDir) DO UPDATE SET mountId=excluded.mountId,
+      ownerPid=excluded.ownerPid,ownerStartedAt=excluded.ownerStartedAt`)
+      .run(ticketDir, instanceId, ticketId, workRef, mountId, process.pid, startedAt);
+    return prior;
+  }
+
+  // The journal contains only host-selected bindings. Keep the link pins
+  // until the entire set is durable, including across process restarts.
+  beginTicketSuspend(ticketDir, mountId, wipRef, leases) {
+    const result = this.db.prepare(`INSERT INTO ticket_suspend_journal(mountId,ticketDir,wipRef,leases)
+      SELECT mountId,ticketDir,?,? FROM ticket_workspaces WHERE ticketDir=? AND mountId=?
+        AND ownerPid=? AND ownerStartedAt=?`)
+      .run(wipRef, JSON.stringify(leases), ticketDir, mountId, process.pid, startedAt);
+    if (!result.changes) throw new Error('工作目录已改变，无法保存改动。');
+  }
+
+  claimTicketSuspend({ ticketDir, ticketId, instanceId, workRef }, repos, expectedMountId) {
+    return this.transaction(db => {
+      const row = db.prepare(`SELECT w.*,j.leases,j.wipRef,j.checkpoints,j.releasing FROM ticket_suspend_journal j
+        JOIN ticket_workspaces w USING(ticketDir,mountId) WHERE j.ticketDir=?`).get(ticketDir);
+      if (!row || expectedMountId && row.mountId !== expectedMountId) return;
+      const owner = db.prepare('SELECT ownerStartedAt FROM process_owners WHERE pid=?').get(row.ownerPid);
+      if (row.instanceId !== instanceId || row.ticketId !== ticketId || row.workRef !== workRef ||
+          row.ownerPid && alive(row.ownerPid) && (!owner || owner.ownerStartedAt === row.ownerStartedAt))
+        throw new Error('另一轮工作仍在保存仓库，请稍后再试。');
+      const leases = JSON.parse(row.leases);
+      if (leases.length !== repos.length || leases.some(lease => !repos.some(repo => repo.repoId === lease.repoId &&
+          repo.projectKey === lease.projectKey && repo.alias === lease.alias)))
+        throw new Error('仓库与暂停时不同，已保留原文件。');
+      const links = new Map();
+      const saved = new Map(JSON.parse(row.checkpoints).map(item => [item.leaseId, item]));
+      const released = new Set();
+      const checkpoints = [];
+      for (const lease of leases) {
+        if (row.releasing) {
+          const { leaseId, repoId, projectKey, alias, commitSha } = lease;
+          const snapshot = saved.get(leaseId);
+          if (!snapshot || !db.prepare(`SELECT 1 FROM slot_checkpoints WHERE projectKey=? AND repoId=?
+              AND workRef=? AND initialSha=? AND wipRef=? AND wipCommitSha=?`)
+            .get(projectKey, repoId, workRef, commitSha, snapshot.wipRef, snapshot.wipCommitSha))
+            throw new Error('无法核对归还前保存的改动，已保留原文件。');
+          checkpoints.push({ projectKey, commitSha, repoId, alias,
+            wipRef: snapshot.wipRef, wipCommitSha: snapshot.wipCommitSha });
+          // A sibling may have completed its release before the host exited.
+          // Never reclaim a checkout by path after its old lease is gone.
+          if (!db.prepare(`SELECT 1 FROM slot_leases WHERE leaseId=? OR
+              (status='recovery-required' AND recoveryLeaseId=?)`).get(leaseId, leaseId)) {
+            released.add(leaseId);
+            continue;
+          }
+        }
+        const slot = db.prepare(`SELECT * FROM slot_leases WHERE slotPath=? AND fence=? AND projectKey=? AND workRef=?
+          AND ((status='leased' AND leaseId=?) OR (status='recovery-required' AND recoveryLeaseId=?))`)
+          .get(lease.slotPath, lease.fence, lease.projectKey, workRef, lease.leaseId, lease.leaseId);
+        if (!slot?.directoryId || slot.initialSha !== lease.commitSha ||
+            worktreeId(slot, this.#hub(slot.projectKey)) !== slot.directoryId)
+          throw new Error('无法确认暂停时的仓库目录，已保留原文件。');
+        const pins = db.prepare(`SELECT linkPath FROM ticket_slot_links
+          WHERE mountId=? AND slotId=? AND leaseId=? AND fence=?`).all(row.mountId, slot.slotId, lease.leaseId, lease.fence);
+        if (row.releasing ? this.#mounted(slot) : !pins.length)
+          throw new Error('仓库与原工单的对应关系已改变，请检查原文件。');
+        // Scrubbing can finish immediately before the lease update.
+        if (row.releasing && slot.removing && slot.leaseId && !this.#busy(slot) &&
+            !this.#inspectSlot(slot, slot.initialSha).reason) {
+          this.#release(lease.leaseId);
+          released.add(lease.leaseId);
+          continue;
+        }
+        for (const pin of pins) links.set(pin.linkPath, slot.slotPath);
+        // No active Worker can use a recovery reservation, even if it retained
+        // the old fence. It exists only to finish the interrupted checkpoint.
+        db.prepare(`UPDATE slot_leases SET status='leased',leaseId=?,pid=?,ownerStartedAt=?,expiresAt=0,
+          recoveryLeaseId=NULL,recoveryReason=NULL,removing=0 WHERE slotId=?`)
+          .run(lease.leaseId, process.pid, startedAt, slot.slotId);
+      }
+      db.prepare('UPDATE ticket_workspaces SET ownerPid=?,ownerStartedAt=? WHERE mountId=?')
+        .run(process.pid, startedAt, row.mountId);
+      return { ticketId, instanceId, workRef, leases, links, mountId: row.mountId, wipRef: row.wipRef,
+        saved, released, checkpoints: row.releasing ? checkpoints : undefined };
+    });
+  }
+
+  recordTicketCheckpoint(mountId, checkpoints) {
+    const changed = this.db.prepare(`UPDATE ticket_suspend_journal SET checkpoints=? WHERE mountId=?
+      AND EXISTS (SELECT 1 FROM ticket_workspaces WHERE mountId=? AND ownerPid=? AND ownerStartedAt=?)`)
+      .run(JSON.stringify(checkpoints), mountId, mountId, process.pid, startedAt);
+    if (!changed.changes) throw new Error('无法确认暂停记录，请检查原文件。');
+  }
+
+  finishTicketCheckpoint(ticketDir, mountId, checkpoints, candidateId) {
+    this.transaction(db => {
+      const journal = db.prepare('SELECT * FROM ticket_suspend_journal WHERE mountId=?').get(mountId);
+      if (journal && (JSON.parse(journal.leases).length !== checkpoints.length ||
+          JSON.parse(journal.checkpoints).length !== checkpoints.length))
+        throw new Error('还有仓库改动没有保存完。');
+      const workspace = db.prepare('SELECT workRef FROM ticket_workspaces WHERE ticketDir=? AND mountId=?').get(ticketDir, mountId);
+      if (!workspace) throw new Error('工单的工作目录已改变，无法确认保存结果。');
+      this.bindTicketCheckpoints(workspace.workRef, checkpoints);
+      const remaining = unpublishedCheckpoints(checkpoints, this.#deliveredCheckpoints(candidateId, mountId));
+      const changed = db.prepare(`UPDATE ticket_workspaces SET checkpoint=?,checkpointMountId=? WHERE ticketDir=? AND mountId=?
+        AND ownerPid=? AND ownerStartedAt=?`).run(remaining.length ? JSON.stringify(remaining) : null,
+          remaining.length ? mountId : null, ticketDir, mountId, process.pid, startedAt);
+      if (!changed.changes) throw new Error('工单的工作目录已改变，无法确认保存结果。');
+      db.prepare('DELETE FROM ticket_slot_links WHERE mountId=?').run(mountId);
+      // Keep the per-lease refs until every checkout has finished scrubbing.
+      db.prepare('UPDATE ticket_suspend_journal SET releasing=1 WHERE mountId=?').run(mountId);
+    });
+  }
+
+  pinTicketLink(mountId, linkPath, lease) {
+    const result = this.db.prepare(`INSERT INTO ticket_slot_links(linkPath,mountId,leaseId,fence,slotId)
+      SELECT ?,?,leaseId,fence,slotId FROM slot_leases WHERE leaseId=? AND fence=? AND slotPath=?
+      AND status='leased' AND removing=0 AND pid=? AND ownerStartedAt=?`)
+      .run(linkPath, mountId, lease.leaseId, lease.fence, lease.slotPath, process.pid, startedAt);
+    if (!result.changes) throw new Error('工作目录已归还，请重新申请。');
+  }
+
+  #mounted(row) {
+    return !!this.db.prepare('SELECT 1 FROM ticket_slot_links WHERE slotId=?').get(row.slotId);
+  }
+
+  isSlotActive({ leaseId, slotPath, fence, workRef, projectKey }) {
+    if (!leaseId || !slotPath || !Number.isSafeInteger(fence) || !workRef || !projectKey) return false;
+    const row = this.db.prepare(`SELECT * FROM slot_leases WHERE leaseId=? AND fence=? AND slotPath=?
+      AND workRef=? AND projectKey=? AND removing=0 AND status='leased' AND expiresAt>?`)
+      .get(leaseId, fence, slotPath, workRef, projectKey, Date.now());
+    return !!row?.directoryId && row.directoryId === worktreeId(row, this.#hub(row.projectKey));
   }
 
   // Called immediately after a successful worktree add, never on discovering
@@ -1280,15 +2091,21 @@ export class SharedTaskStore {
       .run(now, now + leaseMs, leaseId, process.pid, startedAt).changes === 1;
   }
 
+  // An unbound run can occupy any current lease for its task. A task-level
+  // hub operation owns no checkout, but still protects recovery and GC.
+  #hasSlotRuns(slotId, workRef) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM runtime_runs
+      WHERE slotId=? OR (slotId IS NULL AND ref_key(workRef)=?) LIMIT 1`)
+      .get(slotId, workRef == null ? null : refKey(workRef)));
+  }
+
   #busy(slot) {
     return slot.status === 'recovery-required' || this.#inUse(slot);
   }
 
   #inUse(slot) {
-    return Boolean(this.db.prepare(`
-      SELECT 1 FROM runtime_runs WHERE slotId=? OR (slotId IS NULL AND upper(workRef)=?)
-      UNION ALL SELECT 1 FROM hub_operations WHERE upper(workRef)=? LIMIT 1`)
-      .get(slot.slotId, refKey(slot.workRef ?? ''), refKey(slot.workRef ?? '')));
+    return this.#hasSlotRuns(slot.slotId, slot.workRef) ||
+      Boolean(this.db.prepare('SELECT 1 FROM hub_operations WHERE ref_key(workRef)=? LIMIT 1').get(refKey(slot.workRef ?? '')));
   }
 
   #release(leaseId) {
@@ -1321,7 +2138,7 @@ export class SharedTaskStore {
       if (expectedHead) {
         if (head !== expectedHead) return { reason: '检查期间提交有变化，请先核对' };
       } else if (head !== row.initialSha && !this.db.prepare(`SELECT 1 FROM revisions
-          WHERE upper(workRef)=? AND repoKey=? AND headSha=?`).get(refKey(row.workRef ?? ''), row.projectKey, head)) {
+          WHERE ref_key(workRef)=? AND repoKey=? AND headSha=?`).get(refKey(row.workRef ?? ''), row.projectKey, head)) {
         return { reason: '无法确认当前提交已经发布，请先检查工作目录' };
       }
       return { head, registeredSubmodules };
@@ -1331,9 +2148,33 @@ export class SharedTaskStore {
   }
 
   #requireRecovery(row, reason) {
-    this.db.prepare(`UPDATE slot_leases SET status='recovery-required',recoveryReason=?,leaseId=NULL,
-      expiresAt=NULL,portBase=NULL,removing=0 WHERE slotId=? AND status=? AND leaseId IS ? AND lastUsedAt=?
+    this.db.prepare(`UPDATE slot_leases SET status='recovery-required',recoveryReason=?,recoveryLeaseId=leaseId,leaseId=NULL,
+      heartbeatAt=NULL,expiresAt=NULL,portBase=NULL,removing=0 WHERE slotId=? AND status=? AND leaseId IS ? AND lastUsedAt=?
       AND directoryId IS ?`).run(reason, row.slotId, row.status, row.leaseId, row.lastUsedAt, row.directoryId);
+  }
+
+  quarantineSlot(leaseId, reason, { allowRemoving = false } = {}) {
+    return this.transaction(db => {
+      const row = db.prepare("SELECT * FROM slot_leases WHERE leaseId=? AND pid=? AND ownerStartedAt=? AND status='leased'")
+        .get(leaseId, process.pid, startedAt);
+      if (!row || (!allowRemoving && (row.removing || this.#hasSlotRuns(row.slotId, row.workRef)))) return false;
+      this.#requireRecovery(row, reason);
+      return true;
+    });
+  }
+
+  // A failed explicit save may be retried only by its original owner. This
+  // temporary reservation is for saving/releasing, never for Worker access.
+  retryQuarantinedSlot(leaseId) {
+    return this.transaction(db => {
+      const row = db.prepare(`SELECT * FROM slot_leases WHERE recoveryLeaseId=? AND pid=? AND ownerStartedAt=?
+        AND status='recovery-required' AND leaseId IS NULL`).get(leaseId, process.pid, startedAt);
+      if (!row || this.#mounted(row) || this.#hasSlotRuns(row.slotId, row.workRef) || !row.directoryId ||
+          worktreeId(row, this.#hub(row.projectKey)) !== row.directoryId) return false;
+      db.prepare(`UPDATE slot_leases SET leaseId=recoveryLeaseId,recoveryLeaseId=NULL,status='leased',
+        recoveryReason=NULL,expiresAt=0 WHERE slotId=?`).run(row.slotId);
+      return true;
+    });
   }
 
   acknowledgeRecoveredSlotById(slotId) {
@@ -1364,6 +2205,14 @@ export class SharedTaskStore {
     return this.transaction(db => {
       const current = lookup.get(path);
       if (!current || !this.#sameSlot(row, current) || this.#inUse(current)) return false;
+      if (this.#mounted(current)) {
+        if (db.prepare(`SELECT 1 FROM ticket_slot_links JOIN ticket_suspend_journal USING(mountId) WHERE slotId=?`).get(current.slotId))
+          throw Object.assign(new Error('这项任务还有仓库改动没有保存完，请先恢复任务。'), { status: 409 });
+        const links = db.prepare('SELECT linkPath FROM ticket_slot_links WHERE slotId=?').all(current.slotId);
+        if (links.some(({ linkPath }) => lstatSync(linkPath, { throwIfNoEntry: false })))
+          throw Object.assign(new Error('请先移除旧工单中的仓库链接，再确认恢复。'), { status: 409 });
+        db.prepare('DELETE FROM ticket_slot_links WHERE slotId=?').run(current.slotId);
+      }
       if (present) {
         if (worktreeId(current, this.#hub(current.projectKey)) !== current.directoryId) return false;
         db.prepare(`UPDATE slot_leases SET status='available',recoveryReason=NULL,pid=NULL,ownerStartedAt=NULL,
@@ -1411,36 +2260,58 @@ export class SharedTaskStore {
         const current = this.db.prepare("SELECT * FROM slot_leases WHERE leaseId=? AND status='leased' AND expiresAt<=?")
           .get(row.leaseId, Date.now());
         if (!current || current.heartbeatAt !== row.heartbeatAt || this.#busy(current)) return;
+        if (this.#mounted(current)) {
+          this.#requireRecovery(current, '旧工单仍有仓库链接，请先移除链接并检查原文件。');
+          return;
+        }
         if (!reason) return this.#release(row.leaseId);
         this.#requireRecovery(current, reason);
       });
     }
   }
 
-  beginSlotRemoval(leaseId) {
+  beginSlotRemoval(leaseId, { checkpoint = false } = {}) {
     return this.transaction(db => {
       const row = db.prepare('SELECT * FROM slot_leases WHERE leaseId=?').get(leaseId);
       if (!row) return null;
-      if (row.removing || this.#busy(row)) throw new Error('工作目录还在使用或移除中');
+      const links = db.prepare('SELECT linkPath,leaseId,fence FROM ticket_slot_links WHERE slotId=?').all(row.slotId);
+      if (row.removing || row.status === 'recovery-required' || this.#hasSlotRuns(row.slotId, row.workRef) ||
+          links.some(link => !checkpoint || link.leaseId !== leaseId || link.fence !== row.fence ||
+            lstatSync(link.linkPath, { throwIfNoEntry: false })))
+        throw Object.assign(new Error('任务还在运行或工作目录还在移除中'), { code: 'SLOT_BUSY' });
       db.prepare('UPDATE slot_leases SET removing=1 WHERE leaseId=?').run(leaseId);
       return row;
     });
   }
 
   endSlotRemoval(leaseId, success) {
-    return this.db.prepare(success ? 'DELETE FROM slot_leases WHERE leaseId=? AND removing=1' :
-      'UPDATE slot_leases SET removing=0 WHERE leaseId=? AND removing=1').run(leaseId).changes === 1;
+    return this.transaction(db => {
+      if (!success) {
+        return db.prepare('UPDATE slot_leases SET removing=0 WHERE leaseId=? AND removing=1').run(leaseId).changes === 1;
+      }
+      const row = db.prepare('SELECT slotId,workRef FROM slot_leases WHERE leaseId=? AND removing=1').get(leaseId);
+      if (!row) return false;
+      if (this.#hasSlotRuns(row.slotId, row.workRef) || this.#mounted(row)) {
+        throw new Error('任务还在运行，请等后台服务结束后再移除工作目录');
+      }
+      return db.prepare('DELETE FROM slot_leases WHERE leaseId=? AND removing=1').run(leaseId).changes === 1;
+    });
   }
 
-  releaseLease(leaseId, { failed = false } = {}) {
+  releaseLease(leaseId, { failed = false, releasing = false, recoveryReason } = {}) {
     return this.transaction(db => {
       const row = db.prepare('SELECT * FROM slot_leases WHERE leaseId=?').get(leaseId);
       if (!row) return false;
-      if (row.removing || (!failed && this.#busy(row)) ||
-        db.prepare('SELECT 1 FROM runtime_runs WHERE slotId=?').get(row.slotId)) {
-        throw new Error('任务还在运行，请等发布、写回或后台服务结束');
+      // Failed preparation can still quarantine a directory while an unbound
+      // run exists. Quarantine neither removes the directory nor lends it out.
+      const quarantine = failed && recoveryReason;
+      if (!!row.removing !== releasing || this.#mounted(row) || row.status === 'recovery-required' ||
+          this.#hasSlotRuns(row.slotId, quarantine ? null : row.workRef)) {
+        throw Object.assign(new Error('任务还在运行，请先停止使用这个工作目录的程序'), { code: 'SLOT_BUSY' });
       }
-      if (failed && !row.directoryId) {
+      if (quarantine) {
+        this.#requireRecovery(row, recoveryReason);
+      } else if (failed && !row.directoryId) {
         if (lstatSync(row.slotPath, { throwIfNoEntry: false })) this.#requireRecovery(row, '工作目录创建中断，请先检查原文件');
         else db.prepare('DELETE FROM slot_leases WHERE leaseId=?').run(leaseId);
       } else this.#release(leaseId);
@@ -1476,6 +2347,7 @@ export class SharedTaskStore {
             return false;
           }
         } else if (this.#protectedRefs().has(refKey(workRef)) || containsGitRepository(path)) return false;
+        if (db.prepare('SELECT 1 FROM artifact_versions WHERE instr(immutablePath,?)=1 LIMIT 1').get(path + sep)) return false;
         if (directoryId(path) !== identity || lstatSync(trashPath, { throwIfNoEntry: false })) return false;
         renameSync(path, trashPath);
         // A process may die after any chmod. Persist inode-bound permissions

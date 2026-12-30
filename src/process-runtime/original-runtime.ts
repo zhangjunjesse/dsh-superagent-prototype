@@ -6,10 +6,21 @@ import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { workerDecisionHistory } from '../app/worker-decisions.ts'
-import { Runtime } from '../app/runtime.ts'
+import { readProjectProfile, resolveProjectProfile } from '../app/project-profile.ts'
+import type { PromptContext } from '../app/prompts.ts'
+import { selectedRoleSkills } from '../app/skill-files.ts'
+import { RepoRoleSchema, type RoleContext, type RepoRole, type ChannelProfile } from './role-guidance.ts'
+import { Runtime, type RuntimeOptions } from '../app/runtime.ts'
 import { replyCapability } from '../app/cards.ts'
 import { tool } from '../app/tools/tool.ts'
+import { pullBindingWriter, WorkspacePublicationRequired, type StagedReport } from '../app/tools/executor.ts'
 import { retryRelay } from '../core/router-recovery.ts'
+import { PullRegistry, type PullGrant } from '../core/pull-registry.ts'
+import { deriveAcceptance, dispatchRequirements } from '../core/dispatch.ts'
+import { reportOnly } from '../core/completion-policy.ts'
+import type { CandidateBinding, CurrentRemoteState } from '../core/acceptance-spec.ts'
+import type { VerificationTarget } from '../core/stage.ts'
+import { internalTaskRiskInput } from './deterministic-admission.ts'
 import { key, latestAssignment, liveTicket, reviewGrantSet, reviewRecovering, type Assignment, type ResultRework, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import type { RuntimeNativePorts } from '../app/runtime-ports.ts'
 import type { Machine } from '../deployment.ts'
@@ -20,8 +31,10 @@ import { SettingsSchema } from '../policy.ts'
 import { GatewayLedger } from '../jarvis-gateway/ledger.ts'
 import { GatewayService } from '../jarvis-gateway/service.ts'
 import { GatewayPump } from '../jarvis-gateway/pump.ts'
-import { jarvisKind, SourceBackend } from '../jarvis-gateway/source.ts'
+import { jarvisKind, OfflineSourceExports, SourceBackend, WorkspaceOriginReceipt } from '../jarvis-gateway/source.ts'
+import { delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
 import * as github from '../sources/github.ts'
+import { hasOpenPull, pollSecondaryPulls, type PullContext } from '../sources/github-pull.ts'
 import * as feishu from '../sources/feishu.ts'
 import { delegationScanVersion, InboundDelegations, type DelegationLimit, type PreparationHost } from './delegation-ingress.ts'
 import { localLinks, localLinkText, reviewView } from './delegation-history.ts'
@@ -37,16 +50,16 @@ import { ResearchDraftSearches } from './research-draft-worker.ts'
 import { handoffTicket, receiveHandoff } from './handoff.ts'
 import { GithubSourceFact } from './github-source-inspection.ts'
 import { TaskMaterialBundleSchema, TaskMaterialRequirementSchema, taskRequirementsForTarget, type TaskMaterialBindingInput, type TaskMaterialBundle } from './task-materials.ts'
-import { TaskFiles, type ArtifactInput } from './task-files.ts'
-import { ArtifactReferenceSchema, artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
+import { TaskFiles, requiresMaterialProof, verifyHostAttestedConstraints, type ArtifactInput } from './task-files.ts'
+import { ArtifactReferenceSchema, artifactIdentity, repositoryHandoffError, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
 import { CapabilityDrain, type CapabilityHold } from './capability-drain.ts'
 import type { ProcessHost, ProcessRuntimeConfig } from './runtime.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { DepartmentWaits } from './department-waits.ts'
 import { ExplicitRetries } from './explicit-retries.ts'
-import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import { BusinessVerification } from './business-verification.ts'
+import { fingerprint, type UserContext } from '../jarvis-gateway/contracts.ts'
+import { BusinessVerification, type VerificationHost } from './business-verification.ts'
 import { approvedModelStep, delegatedModelPlans, modelVerificationTool, VerificationSelection } from './model-verification.ts'
 import { isPullTicket, pinPull, pullOrigin, pullRule } from './pull-policy.ts'
 import { MaterialFetch } from './material-fetch.ts'
@@ -59,19 +72,43 @@ import { GithubDraftBranchesSchema, GithubDraftReceiptSchema, githubDraftOperati
 
 /** Search needs both its own native capability and the same exact-file authorization as read.
  * Sessions deliberately rejects directory grants. Pass it one canonical file at a time. */
-function withMaterialSearch(native: RuntimeNativePorts): RuntimeNativePorts {
+function withMaterialSearch(native: RuntimeNativePorts,
+  workspace?: (ticketId: string, assignmentId: string, operation: 'resume' | 'ready') => Promise<void>): RuntimeNativePorts {
   const { sessions } = native
   return { ...native, bindStore: native.bindStore?.bind(native), sessions: { ...sessions,
-    install: callbacks => sessions.install({ ...callbacks, authorize(id, op, tool, file, assignment) {
-      if (op !== 'tool' || (tool !== 'glob' && tool !== 'grep') || file?.materialPath === undefined)
-        return callbacks.authorize(id, op, tool, file, assignment)
-      const search = { assignmentId: file.assignmentId, nativeFileAccess: file.nativeFileAccess }
-      return Promise.resolve(callbacks.authorize(id, op, tool, search, assignment)).then(async () => {
-        const permission = await callbacks.authorize(id, op, 'read', file, assignment)
-        await callbacks.authorize(id, op, tool, search, assignment)
-        return permission
-      })
-    } }),
+    install: callbacks => sessions.install({ ...callbacks,
+      async tool(id, name, args, signal, assignment, nativeFile) {
+        // Keep the native assignment fence. Only the validated report
+        // transaction may request publication of the mounted checkout.
+        const report = args as { state?: unknown; missing_department?: unknown } | null
+        if (workspace && name === 'orchestrator_report' && report?.state === 'ready' && !report.missing_department) {
+          signal.throwIfAborted()
+          await callbacks.authorize(id, 'tool', name, undefined, assignment)
+          const owner = callbacks.operationPolicy(id)
+          if (!owner.ticketId || !owner.assignmentId || owner.assignmentId !== assignment)
+            throw new Error('工单已更换执行人，请刷新后重试。')
+        }
+        return callbacks.tool(id, name, args, signal, assignment, nativeFile)
+      },
+      authorize(id, op, tool, file, assignment) {
+        if (workspace && op === 'request') {
+          return Promise.resolve(callbacks.authorize(id, op, tool, file, assignment)).then(async permission => {
+            const owner = callbacks.operationPolicy(id)
+            if (owner.role === 'worker' && owner.ticketId && owner.assignmentId)
+              await workspace(owner.ticketId, owner.assignmentId, 'resume')
+            return permission
+          })
+        }
+        if (op !== 'tool' || (tool !== 'glob' && tool !== 'grep') || file?.materialPath === undefined)
+          return callbacks.authorize(id, op, tool, file, assignment)
+        const search = { assignmentId: file.assignmentId, nativeFileAccess: file.nativeFileAccess }
+        return Promise.resolve(callbacks.authorize(id, op, tool, search, assignment)).then(async () => {
+          const permission = await callbacks.authorize(id, op, 'read', file, assignment)
+          await callbacks.authorize(id, op, tool, search, assignment)
+          return permission
+        })
+      },
+    }),
   } }
 }
 
@@ -93,8 +130,52 @@ export const OriginalAdoptionSchema = z.object({
   legacyDefaults: z.object({ engine: EngineConfigSchema, source: z.object({ reference: z.string().min(1), revision: z.number().int().nonnegative().optional(), sha256: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict() }).strict().optional(),
 }).strict()
 export type OriginalAdoption = z.infer<typeof OriginalAdoptionSchema>
+interface WorkspaceWire {
+  peer?: github.GithubNotificationPeer & {
+    call(method: 'readRepositoryPull', input: object, timeoutMs: number, signal?: AbortSignal): Promise<unknown>
+  }
+  call(method: 'prepareTicketWorkspace' | 'releaseTicketWorkspace', value: object, signal?: AbortSignal, timeoutMs?: number): Promise<unknown>
+}
+
+/** Give both PR reports and the GitHub poller the same process-private reader.
+ * Only repository IDs and PR data cross IPC. Credentials stay with the host. */
+class OrganizationRuntime extends Runtime {
+  pullPeer?: WorkspaceWire['peer']
+  override context(kind: Parameters<Runtime['context']>[0]): PullContext {
+    const source: PullContext = super.context(kind)
+    if (kind.kind !== github.githubKind.kind) return source
+    source.pullRegistry = PullRegistry.owner(this.store.tickets)
+    source.recordPullBinding = pullBindingWriter(this.store.tickets)
+    const peer = this.pullPeer
+    if (peer) source.readRepositoryPull = async ({ signal, ...identity }) => {
+      signal?.throwIfAborted()
+      const result = await peer.call('readRepositoryPull', identity, 30_000, signal)
+      signal?.throwIfAborted()
+      return result
+    }
+    return source
+  }
+}
+type ReleaseCheck = { ticketId: string; assignmentId: string; reviewId: string; action: 'merge' | 'deploy'
+  target: Pick<VerificationTarget, 'repoId' | 'prNumber'> }
+type TicketPolicy = Pick<NonNullable<Trigger['dispatch']>, 'completionPolicy' | 'joinBarrier' | 'projectProfile'>
+  & { pullGrants?: readonly PullGrant[] }
+/** Material providers belong to the trusted host. The process supplies its own verified instance identity. */
+export interface ProcessMaterialHost extends Omit<VerificationHost, 'instanceId'>,
+  Pick<ConstructorParameters<typeof DelegationExecutor>[0], 'supplyAction' | 'missingMaterial'> {
+  /** Synchronous lookups on the original authenticated request, never on a model's labels. */
+  resolveMatterProject?(matterId: string): string | { projectId: string } | null | undefined
+  materialScope?(workRef: string): { projectKey: string; matterId: string; workRef: string } | null | undefined
+  ticketPolicy?(input: { instanceId: string; originInstanceId: string; originTriggerId: string; workRef?: string
+    ticketId: string; decisionId: string; assignmentId: string; acceptanceSpecDigest?: string }): TicketPolicy | null | undefined
+  registerReleaseCheck?(check: (input: ReleaseCheck) => Promise<CandidateBinding>): void
+}
+
 export interface ProcessRuntimeOptions {
-  native: RuntimeNativePorts; managementOnly?: boolean; adoption?: OriginalAdoption;
+  routerOwnerActive?(): boolean;
+  /** The owner reads the committed organization tree, separately from model-visible task data. */
+  roleContextFor?(channel: ChannelProfile, role: RepoRole, available: ReadonlySet<string>): RoleContext | undefined
+  native: RuntimeNativePorts & { wire?: WorkspaceWire }; managementOnly?: boolean; adoption?: OriginalAdoption;
   /** Restarts only this business owner after the original settings service schedules it. */
   restart?(): void;
   /** Installed from durable host coordination before original Sources or effects can admit work. */
@@ -106,6 +187,26 @@ export interface ProcessRuntimeOptions {
 }
 const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1), z.literal(2)]), tools: z.array(WorkerToolSchema), skills: WorkerSkillsSchema }).strict()
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
+// The protocol is pinned in the same transaction as the ticket. A later upgrade, a changed
+// project selection or a follow-up message cannot enroll a historical ticket retroactively.
+const workspaceBindings = family<{ triggerId: string; decisionId: string; prepared?: string }>('process-runtime:workspace-v1:')
+const exportBindings = family<{ confirmed?: boolean; triggerId: string; decisionId: string; runId: string; files: z.infer<typeof OfflineSourceExports> }>('process-runtime:offline-exports:')
+type PublicationProof = { ticketId: string; decisionId: string; workRef?: string; candidateId?: string;
+  keepMounted?: boolean;
+  state: 'active' | 'suspended' | 'staged' | 'published' }
+const workspacePublications = family<PublicationProof>('process-runtime:workspace-publication:')
+const workspaceRecoveryErrors = family<{ ticketId: string; detail: string }>('process-runtime:workspace-recovery-error:')
+const RepoScope = z.object({ projectId: z.string().min(1), repoId: z.string().min(1), repoRole: RepoRoleSchema })
+const WorkspaceResult = z.object({ managed: z.boolean(), project: z.boolean().optional(),
+  projectRevision: z.object({ kind: z.literal('git-tree'),
+    sourceBinding: z.object({ projectId: z.string().min(1), repoId: z.string().min(1) }),
+    baseSha: z.string(), headSha: z.string(), taskBaseSha: z.string().optional(),
+    changedFileCount: z.number().int().nonnegative(), changedFiles: z.array(z.string()) }).optional(),
+  repoScopes: z.array(RepoScope).optional(),
+  repositories: z.array(z.string().min(1)).optional(), workRef: z.string().min(1).optional(),
+  taskBranches: z.array(z.string().min(1)).optional(), candidateId: z.string().uuid().optional(),
+  taskBranchBindings: z.array(z.object({ repoId: z.string().min(1), repository: z.string().min(1).optional(),
+    branch: z.string().min(1), login: z.string().trim().min(1).optional() })).optional() })
 type ResearchFailure = ResearchRejection & {
   sourceDigest: string; testDigest: string; failedComparison?: string; pendingOperation?: string; appliedIdentity?: string
   pendingReady?: { operation: string; summary: string; artifacts: ArtifactInput[]; reportAt?: string; deliveredAt?: string }
@@ -178,6 +279,7 @@ export class OriginalProcess {
   readonly inbound: InboundDelegations
   readonly delegated: DelegationExecutor
   readonly materialFetch: MaterialFetch
+  private readonly materialGrants: ProcessHost['materialGrants']
   readonly taskFiles: TaskFiles
   readonly capabilityDrain: CapabilityDrain
   readonly departments: DepartmentWaits
@@ -195,6 +297,440 @@ export class OriginalProcess {
   private noDepartmentWaits?: { revision: string; tickets: Set<string> }
   private readonly localCleanup = new Map<string, { context: string; settled: boolean; work: Promise<boolean> }>()
   private readonly researchDrafts: ResearchDraftSearches
+
+  /** Select workspace scope only from the admitted original command or its verified machine delegation. */
+  private workspaceOrigin(ticket: Ticket | undefined, trigger: Trigger) {
+    let context: UserContext | undefined, workRef: string | undefined
+    let originInstanceId = this.config.instanceId, originTriggerId = trigger.id
+    if (trigger.source === 'jarvis') {
+      const record = trigger.dispatch && this.ledger.command(trigger.dispatch.commandId)
+      if (!record || record.transport === 'rejected' || record.command.triggerId !== trigger.id
+        || record.command.workRef !== trigger.meta.workRef) throw new Error('无法确认工单最初关联的项目。')
+      context = record.command.origin.userContext
+      workRef = record.command.workRef
+    } else if (trigger.source === 'delegation') {
+      const basis = ticket?.mandate.basis
+      const authority = this.inbound.authorize(trigger)
+      if (!authority || authority.delegationId !== trigger.meta.delegationId ||
+        ticket && (basis?.via !== 'delegation' || authority.delegationId !== basis.delegation.delegationId
+          || !this.inbound.revalidate(ticket.mandate))) throw new Error('上级已更改或取消这次委派。')
+      const source = delegationTaskContext(trigger)?.source
+      if (source?.kind !== 'jarvis' || !source.origin) return
+      // The child contract deliberately has no workRef. Its authenticated root owner resolves
+      // it from the original trigger in that owner's gateway ledger.
+      originInstanceId = delegationTaskConstraints(trigger)[0]?.parentInstanceId ?? authority.parentInstanceId
+      originTriggerId = source.triggerId
+      context = source.userContext
+    } else return
+    const projectIds = new Set<string>(), matterIds = new Set<string>()
+    for (const tag of context?.tags ?? []) {
+      if (tag.kind === 'project' && tag.id?.startsWith('proj:')) projectIds.add(tag.id.slice(5))
+      if (tag.kind === 'matter' && tag.id?.startsWith('matter:')) matterIds.add(tag.id.slice(7))
+    }
+    if (context?.requirements) matterIds.add(context.requirements.matterId)
+    for (const item of context?.requirementsBatch ?? []) matterIds.add(item.matterId)
+    return { originInstanceId, originTriggerId, workRef, projectIds: [...projectIds], matterIds: [...matterIds] }
+  }
+
+  /** Only the original command can supply the initial requirements. */
+  private ticketPolicy(ticket: Ticket, trigger?: Trigger) {
+    if (!trigger || !this.host.ticketPolicy) return
+    const origin = this.workspaceOrigin(ticket, trigger)
+    if (!origin) return
+    const policy = this.host.ticketPolicy({ ...origin, instanceId: this.config.instanceId, ticketId: ticket.id,
+      decisionId: ticket.decisionId, assignmentId: latestAssignment(ticket)!.id,
+      acceptanceSpecDigest: (ticket.acceptanceSpec ?? deriveAcceptance(ticket, trigger))?.acceptanceSpecDigest })
+    if (!policy) return
+    const { completionPolicy, joinBarrier, projectProfile } = policy
+    const fixed = dispatchRequirements({ operation: 'new', commandId: trigger.id, payloadHash: fingerprint(policy),
+      expectedInitialRecipients: [], completionPolicy, joinBarrier, projectProfile })
+    return { fixed, pullGrants: policy.pullGrants }
+  }
+
+  // The same native channel tracks staging, promotion and cleanup through
+  // lifecycle drains. The host derives the organization from the IPC owner.
+  private readonly publishing = new Map<string, Promise<void>>()
+  private readonly promoting = new Map<string, Promise<void>>()
+  private readonly requestedWorkspaces = new Set<string>()
+  // Only an acknowledged live mount supplies repository roles. After a restart, preparation
+  // must establish a new mount before a previous assignment can see its project manual again.
+  private readonly promptMounts = new Map<string, { ticketId: string; decisionId: string; scopes: z.infer<typeof RepoScope>[]
+    projectRevision?: z.infer<typeof WorkspaceResult>['projectRevision'] }>()
+
+  /** Only a verified original request can connect matter tags to a project. A
+   * work-local fallback key from the hub never names a project. */
+  private promptProjects(ticket: Ticket | undefined, original: Trigger | undefined, scopes: readonly z.infer<typeof RepoScope>[]) {
+    const projects = new Set(scopes.map(scope => scope.projectId))
+    for (const profile of [ticket?.projectProfile, original?.dispatch?.projectProfile])
+      if (profile?.projectId) projects.add(profile.projectId)
+    const origin = original && this.workspaceOrigin(ticket, original)
+    if (!origin) return projects
+    for (const id of origin.projectIds) if (id) projects.add(id)
+    const unresolved = new Set(origin.matterIds)
+    for (const matterId of origin.matterIds) {
+      const result = this.host.resolveMatterProject?.(matterId)
+      const id = typeof result === 'string' ? result : result?.projectId
+      if (typeof id !== 'string' || !id || id.startsWith('work:')) continue
+      projects.add(id)
+      unresolved.delete(matterId)
+    }
+    if (unresolved.size && origin.workRef) {
+      const scope = this.host.materialScope?.(origin.workRef)
+      if (scope?.workRef === origin.workRef && unresolved.has(scope.matterId) &&
+          typeof scope.projectKey === 'string' && scope.projectKey && !scope.projectKey.startsWith('work:')) {
+        projects.add(scope.projectKey)
+        unresolved.delete(scope.matterId)
+      }
+    }
+    // A partly resolved batch alone cannot establish the project of the remaining matters.
+    if (unresolved.size && !scopes.length && !ticket?.projectProfile && !original?.dispatch?.projectProfile && !origin.projectIds.length)
+      return new Set<string>()
+    return projects
+  }
+
+  private taskPromptContext(input: Parameters<NonNullable<RuntimeOptions['promptContext']>>[0]): PromptContext {
+    const { ticket, trigger, role, version } = input
+    const source = trigger?.source
+    const channelProfile: ChannelProfile = source === 'delegation' || ticket?.mandate.basis.via === 'delegation'
+      ? 'internal_delegation' : source === 'github' || source === 'feishu' ? source : 'standalone'
+    const assignment = ticket && latestAssignment(ticket)
+    const mount = assignment && this.promptMounts.get(assignment.id)
+    const scopes = mount && ticket && liveTicket(ticket) && mount.ticketId === ticket.id &&
+      mount.decisionId === ticket.decisionId && assignment && this.requestedWorkspaces.has(assignment.id)
+      ? mount.scopes : []
+    const roles = selectedRoleSkills(input.selectedSkills ?? this.config.workerSkills ?? [])
+    const requirements = roles.has('sj-requirements')
+    const readonly = role === 'orchestrator' || requirements || roles.has('sj-qa-verifier') || roles.has('sj-quality-reviewer')
+    const writable = ticket && this.workerCapabilities(ticket).tools.some(tool => tool === 'write' || tool === 'edit')
+    // A shared instruction must fit every repository. A mixed set never transfers one repo's
+    // write rights to the others. Only a unique binding can select a project runbook.
+    let repoRole: RepoRole = 'none'
+    if (scopes.length) {
+      const first = scopes[0]!.repoRole
+      repoRole = scopes.some(scope => scope.repoRole === 'none') ? 'none'
+        : scopes.every(scope => scope.repoRole === first) ? first : 'read-verify'
+    } else if (ticket && !this.runtime.store.get(workspaceBindings(ticket.id)) && source === 'github'
+        && this.runtime.configured() && this.runtime.deployment.github) {
+      repoRole = writable ? 'branch-write' : 'read-verify'
+    }
+    if (repoRole !== 'none' && (readonly || repoRole === 'branch-write' && !writable)) repoRole = 'read-verify'
+    let roleSkill: PromptContext['roleSkill']
+    if (role === 'orchestrator') {
+      if (roles.has('sj-coordinator')) roleSkill = 'sj-coordinator'
+      else if (requirements) roleSkill = 'sj-requirements'
+    } else if (requirements) roleSkill = 'sj-requirements'
+    else if (repoRole === 'read-verify') {
+      const qa = roles.has('sj-qa-verifier'), audit = roles.has('sj-quality-reviewer')
+      if (qa !== audit) roleSkill = qa ? 'sj-qa-verifier' : 'sj-quality-reviewer'
+    } else if (repoRole === 'branch-write' && roles.has('sj-developer')) roleSkill = 'sj-developer'
+    else if (repoRole === 'release-merge' && roles.has('sj-release-ops')) roleSkill = 'sj-release-ops'
+    else if (roles.has('sj-coordinator') && roles.size === 1) roleSkill = 'sj-coordinator'
+    const roleContext = this.options.roleContextFor?.(channelProfile, repoRole, this.readyTargets)
+    const context: PromptContext = { channelProfile, repoRole, roleContext, topologyRevision: roleContext?.topologyRevision, roleSkill }
+    if (role === 'worker' && (!scopes.length || repoRole === 'none')) return context
+    const original = ticket ? this.runtime.store.triggers.get(ticket.origin.triggerId) : trigger
+    const projects = this.promptProjects(ticket, original, scopes)
+    if (projects.size > 1) return { ...context, projectScope: 'multiple-projects' }
+    const [projectId] = projects
+    if (!projectId) return context
+    // Git coordinates identify repositories, never projects or release rights.
+    const repos = new Set(scopes.map(scope => scope.repoId))
+    for (const target of ticket?.joinBarrier ?? []) repos.add(target.repoId)
+    for (const candidate of assignment?.verificationCandidates ?? []) repos.add(candidate.repoId)
+    const materials = original && delegationTaskContext(original)?.materialRequirements
+    for (const requirement of materials ?? [])
+      for (const coordinate of requirement.codeCoordinates ?? []) repos.add(coordinate.repoId)
+    const pinned = ticket?.projectProfile ?? original?.dispatch?.projectProfile
+    const multiple = repos.size > 1
+    const repoId = multiple ? undefined : [...repos][0] ?? pinned?.repoId
+    const assigned = (role === 'orchestrator' || multiple) && (!repoId || !pinned?.repoId || pinned.repoId === repoId)
+      ? pinned : undefined
+    const binding = { projectId, promptRevision: version.revision }
+    const saved = this.runtime.store.get('project-profile:' + projectId + ':' + version.revision) !== undefined
+      ? readProjectProfile(this.runtime.store, this.config.instanceId, binding) : undefined
+    // Repository-specific rules never cross repositories. A project-wide rule can
+    // inform routing but cannot select a worker's release manual.
+    const matches = multiple || (role === 'worker' ? saved?.repoId === repoId : !repoId || !saved?.repoId || saved.repoId === repoId)
+    const profile = matches ? saved : undefined
+    const checks = [...new Set([profile?.verificationMethod, assigned?.verificationMethod].filter(Boolean))]
+    const combined = { ...profile, ...assigned, projectId, repoId: repoId ?? profile?.repoId,
+      runbooks: [...(profile?.runbooks ?? []), ...(assigned?.runbooks ?? [])],
+      ...(checks.length && { verificationMethod: checks.join(' ') }) }
+    if (multiple) {
+      // A repository's comparison, asset list and branch do not describe its peers.
+      context.projectScope = 'multiple-repositories'
+      const { projectName, verificationMethod, testCommand, environment, runbooks, runbook } = combined
+      context.projectProfile = resolveProjectProfile({ projectId, projectName, verificationMethod, testCommand, environment, runbooks, runbook })
+    } else context.projectProfile = resolveProjectProfile(combined, scopes.length === 1 ? mount?.projectRevision : undefined)
+    return context
+  }
+
+  private async workspacePublication(ticket: Ticket, assignmentId: string, publication: 'stage' | 'commit' | 'discard',
+    proof: PublicationProof) {
+    const wire = this.options.native.wire
+    if (!wire || !ticket.execution?.directory || !proof.workRef || proof.ticketId !== ticket.id ||
+        proof.decisionId !== ticket.decisionId) throw new Error('无法核实要交付的仓库和工单。')
+    const result = WorkspaceResult.parse(await wire.call('releaseTicketWorkspace', {
+      ticketId: ticket.id, ticketDir: ticket.execution.directory, assignmentId, workRef: proof.workRef,
+      publication, candidateId: proof.candidateId,
+      ...(publication === 'commit' && proof.keepMounted && { keepMounted: true }),
+    }, undefined, 900_000))
+    if (!result.managed || publication === 'stage' && !result.candidateId) throw new Error('无法确认这次仓库操作，请重试。')
+    return result
+  }
+
+  private promoteWorkspace(ticket: Ticket, assignmentId: string): Promise<void> {
+    const pending = this.promoting.get(assignmentId)
+    if (pending) return pending
+    const key = workspacePublications(assignmentId), { store, executor } = this.runtime
+    const proof = store.get(key)
+    if (proof?.state !== 'staged' || !proof.candidateId) throw new Error('找不到这次交付的仓库版本。')
+    const work = (async () => {
+      // A preview belongs to the live session. Replaying a durable proof on
+      // startup must not pin a lease for a job from a previous process.
+      const current = store.tickets.get(ticket.id)
+      const keepMounted = !!proof.keepMounted && this.requestedWorkspaces.has(assignmentId)
+        && !!current && liveTicket(current) && latestAssignment(current)?.id === assignmentId
+      await this.workspacePublication(ticket, assignmentId, 'commit', { ...proof, keepMounted })
+      if (!isDeepStrictEqual(store.get(key), proof)) throw new Error('工单已变化，请核对仓库版本。')
+      store.atomic(() => {
+        store.set(key, { ...proof, state: 'published', keepMounted })
+        store.delete(workspaceRecoveryErrors(assignmentId))
+      })
+      if (keepMounted) executor.watchPublishedWorkspace(ticket.id, assignmentId)
+      else {
+        this.requestedWorkspaces.delete(assignmentId)
+        executor.forgetPublishedWorkspace(ticket.id, assignmentId)
+      }
+    })().finally(() => { this.promoting.delete(assignmentId) })
+    this.promoting.set(assignmentId, work)
+    return work
+  }
+
+  private async stageWorkspace(ticket: Ticket, retain: () => boolean): Promise<StagedReport['publication']> {
+    const assignment = latestAssignment(ticket)
+    if (!assignment) return
+    const { store } = this.runtime, id = assignment.id, key = workspacePublications(id)
+    const proof = store.get(key)
+    if (!proof || proof.state === 'published' && !proof.keepMounted) return
+    if (this.publishing.has(id)) throw new Error('正在保存这次提交，请稍后再试。')
+    if (proof.state === 'staged') { await this.promoteWorkspace(ticket, id); return }
+    if (proof.state !== 'active' && proof.state !== 'published') throw new Error('仓库已经暂停，请恢复工单后再提交。')
+    const gate = Promise.withResolvers<void>()
+    this.publishing.set(id, gate.promise)
+    const finish = () => { this.publishing.delete(id); gate.resolve() }
+    try {
+      const { candidateId } = await this.workspacePublication(ticket, id, 'stage', proof)
+      const staged: PublicationProof = { ...proof, state: 'staged', candidateId }
+      return {
+        authorize: () => {
+          if (!store.db.isTransaction || !isDeepStrictEqual(store.get(key), proof)) throw new Error('工单的仓库已经更改，请重新检查。')
+          store.set(key, { ...staged, keepMounted: retain() })
+        },
+        commit: async () => {
+          try { await this.promoteWorkspace(ticket, id) }
+          finally { finish() }
+        },
+        discard: async () => {
+          try { await this.workspacePublication(ticket, id, 'discard', staged) }
+          finally { finish() }
+        },
+      }
+    } catch (cause) {
+      finish()
+      throw new Error('未能保存仓库版本，工单仍未完成。请检查仓库后重试。', { cause })
+    }
+  }
+
+  /** A later download grant applies only to this original user work and
+   * assignment. Keep the immutable Trigger intact for dispatch replay. */
+  private async refreshExportBinding(ticket: Ticket) {
+    const peer = this.options.native.wire?.peer
+    if (!peer || process.env.SUPERJARVIS_WORKSPACE_ORIGIN !== '1') return
+    const store = this.runtime.store, assignment = latestAssignment(ticket)
+    const trigger = store.triggers.get(ticket.origin.triggerId)
+    if (!assignment || !trigger?.human || trigger.source !== 'jarvis' || trigger.dispatch?.operation !== 'new') return
+    const request = { triggerId: trigger.id, ticketId: ticket.id, assignmentId: assignment.id }
+    const receipt = WorkspaceOriginReceipt.parse(await peer.call('workspace.recordOrigin', request, 30_000))
+    if (!receipt.exportBinding) {
+      const prior = store.get(exportBindings(ticket.id))
+      if (prior?.confirmed && prior.runId === assignment.id) store.set(exportBindings(ticket.id), { ...prior, files: [] })
+      return
+    }
+    const live = store.tickets.get(ticket.id)
+    if (!isDeepStrictEqual(request, receipt.exportBinding) || !live || !liveTicket(live) ||
+        live.decisionId !== ticket.decisionId || latestAssignment(live)?.id !== assignment.id ||
+        live.origin.triggerId !== trigger.id || !receipt.offlineSourceExports) throw new Error('工单已改变，请重新确认导出文件。')
+    store.set(exportBindings(ticket.id), { triggerId: trigger.id, decisionId: ticket.decisionId, runId: assignment.id,
+      confirmed: true, files: receipt.offlineSourceExports })
+  }
+
+  private async stageReport(ticket: Ticket, artifacts: ArtifactInput[], receipt: ResearchReceipt | undefined,
+    ready: boolean, openPull = false): Promise<StagedReport> {
+    const snapshot = this.inbound.researchSource(ticket)
+    const applied = receipt?.autoRepair && this.runtime.store.get(researchFailures(receipt.assignmentId))?.[0]
+    if (artifacts.length) await this.refreshExportBinding(ticket)
+    const scan = () => this.taskFiles.stageRegistration({ ticketId: ticket.id, artifacts,
+      research: snapshot, expectedDigest: receipt?.candidateDigest, identity: applied ? applied.appliedIdentity : undefined })
+    const files = artifacts.length ? await scan().catch(async (error: unknown) => {
+      // The owner may have approved the file while TaskFiles was hashing it.
+      if (!(error instanceof Error) || error.message !== repositoryHandoffError) throw error
+      const key = exportBindings(ticket.id), previous = this.runtime.store.get(key)
+      await this.refreshExportBinding(ticket)
+      if (isDeepStrictEqual(previous, this.runtime.store.get(key))) throw error
+      return scan()
+    }) : undefined
+    try {
+      let keepMounted = false
+      const publication = ready ? await this.stageWorkspace(ticket, () => keepMounted) : undefined
+      return { files, publication, beforeCommit: async () => {
+        if (publication && openPull) keepMounted = await this.runtime.executor.hasActiveHandoffJobs(ticket.id)
+        // TaskFiles rechecks this binding synchronously inside commit().
+        if (files) await this.refreshExportBinding(ticket)
+      } }
+    }
+    catch (error) {
+      try { files?.discard() }
+      catch (cause) { throw new AggregateError([error, cause], '交付失败，部分文件或复用证明仍需检查。') }
+      throw error
+    }
+  }
+
+  private async workspaceTransition(ticketId: string, assignmentId: string, operation: 'resume' | 'ready'): Promise<void> {
+    const { store, executor, engine } = this.runtime
+    const key = workspacePublications(assignmentId), publication = store.get(key)
+    if (!publication) return
+    const ticket = store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
+    if (!ticket || !liveTicket(ticket) || !assignment || assignment.id !== assignmentId
+      || publication.ticketId !== ticket.id || publication.decisionId !== ticket.decisionId)
+      throw new Error('工单已变化，请刷新后重试。')
+    if (publication.state === 'staged') {
+      await this.promoteWorkspace(ticket, assignmentId)
+      if (operation === 'ready' || engine.pendingReview(ticket)) return
+    }
+    if (operation === 'resume') {
+      if (publication.state !== 'published' || !engine.pendingReview(ticket))
+        await executor.resumeTicketWorkspace(ticket, assignment)
+      return
+    }
+    if (publication.state === 'published' || !engine.pendingReview(ticket) && engine.statusSuperseded(ticket)) return
+    try {
+      await executor.finalizeTicketWorkspace(ticket, assignment)
+      if (store.get(key)?.state !== 'published') throw new Error('仓库版本尚未保存。')
+    } catch (cause) {
+      throw new Error('未能保存仓库版本，工单仍未完成。请检查仓库后重试。', { cause })
+    }
+  }
+
+  /** Keep bare repositories and lease authority in the host. The business owner supplies only durable identities. */
+  private workspaceHooks(wire: WorkspaceWire): Pick<RuntimeOptions, 'prepareTicketWorkspace' | 'releaseTicketWorkspace'> {
+    // An interrupted request might have reached the host. Keep its assignment until
+    // the host confirms that it has no mount, including after a failed release.
+    const requested = this.requestedWorkspaces
+    const identity = (ticket: Ticket, assignment: Assignment) => ({
+      ticketId: ticket.id, assignmentId: assignment.id, ticketDir: ticket.execution?.directory,
+    })
+    return {
+      prepareTicketWorkspace: async (ticket, assignment, { signal, prepareCommand, prepareDirectory, environment }) => {
+        const { store } = this.runtime, key = workspaceBindings(ticket.id), binding = store.get(key)
+        if (!binding) return { managed: false }
+        const trigger = store.triggers.get(ticket.origin.triggerId)
+        if (!trigger || binding.triggerId !== trigger.id || binding.decisionId !== ticket.decisionId)
+          throw new Error('工单关联的工作目录已变化，请重新核对。')
+        const source = this.workspaceOrigin(ticket, trigger)
+        if (!source || !source.projectIds.length && !source.matterIds.length) return { managed: false }
+        const current = () => {
+          signal.throwIfAborted()
+          const live = store.tickets.get(ticket.id)
+          if (!live || !liveTicket(live) || live.decisionId !== ticket.decisionId || latestAssignment(live)?.id !== assignment.id
+            || this.closing || this.draining || this.delegated.remote(live) || !this.capabilityDrain.resume(live)
+            || this.pump.workerStopPending(ticket.id, ticket.decisionId)) throw new Error('工单已停止或执行权限已更改。')
+        }
+        current()
+        if (store.get(workspacePublications(assignment.id))?.state === 'staged') {
+          await this.promoteWorkspace(ticket, assignment.id)
+          current()
+        }
+        const request = {
+          ...identity(ticket, assignment), ...source, source: trigger.source, triggerId: trigger.id, decisionId: ticket.decisionId,
+          createdAt: ticket.createdAt, prepareCommand, tools: this.workerCapabilities(ticket).tools,
+          environment: Object.fromEntries(environment.filter(variable => variable.owner === 'executor')
+            .map(variable => [variable.key, variable.value])),
+        }
+        this.promptMounts.delete(assignment.id)
+        requested.add(assignment.id)
+        const result = WorkspaceResult.parse(await wire.call('prepareTicketWorkspace', request, signal, 900_000))
+        if (result.managed && result.repoScopes?.length && (source.workRef && source.workRef !== result.workRef ||
+            result.repoScopes.some(scope => !source.matterIds.length && !source.projectIds.includes(scope.projectId)) ||
+            new Set(result.repoScopes.map(scope => scope.repoId)).size !== result.repoScopes.length))
+          throw new Error('仓库信息与当前项目或任务不一致，请重新核对。')
+        if (!result.managed) requested.delete(assignment.id)
+        else store.atomic(() => {
+          current()
+          const fresh = store.tickets.get(ticket.id)!
+          if ((result.taskBranches || result.taskBranchBindings) && fresh.execution) {
+            fresh.execution.taskBranches = result.taskBranches ?? []
+            if (result.taskBranchBindings) fresh.execution.taskBranchBindings = result.taskBranchBindings
+            else delete fresh.execution.taskBranchBindings
+            store.tickets.save(fresh)
+          }
+          store.set(workspacePublications(assignment.id), { ticketId: ticket.id, decisionId: ticket.decisionId,
+            workRef: result.workRef ?? source.workRef, state: 'active' })
+        })
+        current()
+        if (result.managed && result.repoScopes?.length) {
+          this.promptMounts.set(assignment.id, { ticketId: ticket.id, decisionId: ticket.decisionId,
+            scopes: result.repoScopes, projectRevision: result.projectRevision })
+        }
+        // A verified project without Git still owns its configured directory command. A directory
+        // created earlier by artifact delivery is not proof that the command ran.
+        if (!result.managed && result.project && prepareCommand) {
+          const digest = fingerprint([ticket.execution?.directory, prepareCommand])
+          if (binding.prepared !== digest || !ticket.execution?.directory || !existsSync(ticket.execution.directory)) {
+            await prepareDirectory()
+            current()
+            store.set(key, { ...binding, prepared: digest })
+          }
+        }
+        return result
+      },
+      releaseTicketWorkspace: async (ticket, assignment, options) => {
+        this.promptMounts.delete(assignment.id)
+        // Ticket.stop may run from afterCommit while the tool is still
+        // waiting for promotion. Never replace that candidate with a pause.
+        await this.publishing.get(assignment.id)
+        const key = workspacePublications(assignment.id)
+        let proof = this.runtime.store.get(key)
+        if (proof?.state === 'staged') {
+          await this.promoteWorkspace(ticket, assignment.id)
+          proof = this.runtime.store.get(key)
+        }
+        if (proof?.state === 'published') {
+          if (proof.keepMounted && requested.has(assignment.id)) {
+            await wire.call('releaseTicketWorkspace', { ...identity(ticket, assignment),
+              outcome: 'suspended', saveWipEpoch: Date.now() }, undefined, 900_000)
+            requested.delete(assignment.id)
+            if (isDeepStrictEqual(this.runtime.store.get(key), proof)) this.runtime.store.set(key, { ...proof, keepMounted: false })
+          }
+          return
+        }
+        if (!requested.has(assignment.id)) {
+          if (options?.finalize) throw new Error('工单仓库未连接，请重试。')
+          return
+        }
+        // An external PR event may end a ticket with no local ready report.
+        // Preserve any unreported edits privately instead of publishing them.
+        const outcome = options?.finalize ? 'completed' : ticket.ended?.outcome === 'merged' ? 'suspended' : ticket.ended?.outcome
+        const result = WorkspaceResult.parse(await wire.call('releaseTicketWorkspace', { ...identity(ticket, assignment), outcome,
+          ...options, ...(outcome !== 'completed' && { saveWipEpoch: Date.now() }) }, undefined, 900_000))
+        if (options?.finalize && !result.managed) throw new Error('未确认仓库版本，请重试。')
+        if (result.managed) this.runtime.store.set(workspacePublications(assignment.id), {
+          ticketId: ticket.id, decisionId: ticket.decisionId, state: options?.finalize ? 'published' : 'suspended',
+        })
+        requested.delete(assignment.id)
+      },
+    }
+  }
 
   /** Settle a catalog read admitted before the host fenced the graph. */
   async freezeTopology(operationId: string): Promise<void> {
@@ -229,10 +765,11 @@ export class OriginalProcess {
     const adoption = options.adoption && OriginalAdoptionSchema.parse(options.adoption)
     if (existsSync(join(directory, 'original-adoption.json')) && !adoption) throw new Error('Adopted state requires its host-verified handover record')
     const identity = this.identity = adoption?.identity ?? { deploymentId: config.instanceId, principalId: 'local-user' }
+    const workspaceWire = !options.managementOnly && process.env.SUPERJARVIS_WORKSPACE_PROTOCOL === '1' ? options.native.wire : undefined
     const reference = (value: number) => ({ get: () => value as never })
     const defaults = adoption?.machineDefaults ?? { promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }
     const machine: Machine = { stateDir: directory, promptMaxChars: reference(defaults.promptMaxChars), admissionContextMaxPages: reference(defaults.admissionContextMaxPages), admissionContextTimeoutMs: reference(defaults.admissionContextTimeoutMs) }
-    let ledger: GatewayLedger | undefined, runtime: Runtime | undefined
+    let ledger: GatewayLedger | undefined, runtime: OrganizationRuntime | undefined
     try {
       const parentRepository = new ParentRepository({ stateDir: directory, store: () => runtime!.store,
         parents: () => config.allowedParents ?? [], canRead: ticket => this.workerCapabilities(ticket).tools.includes('read') })
@@ -242,6 +779,7 @@ export class OriginalProcess {
       // can initialize Sessions, Sources or effects, including schema-default Sources.
       this.ledger = ledger = new GatewayLedger(join(directory, 'jarvis-gateway.sqlite'), identity)
       const isPull = (ticket: Ticket) => isPullTicket(runtime!.store, ticket)
+      this.materialGrants = host.materialGrants
       this.materialFetch = new MaterialFetch({
         store: () => runtime!.store, files: () => this.taskFiles, host, receiver: config.instanceId, isPull,
         permits: (ticket, assignment) => isPull(ticket) && this.activeExplicitAssignment(ticket)
@@ -264,8 +802,32 @@ export class OriginalProcess {
         parentAllowsPull: (receiver, delegationId, artifact, ticketId, assignmentId) => !this.closing && !this.draining && !runtime!.store.settings().paused
           && this.delegated.authorizePull(receiver, delegationId, artifact, ticketId, assignmentId),
       })
-      this.runtime = runtime = new Runtime(this.context, machine, () => { options.restart?.() }, {
-        native: withMaterialSearch(options.native), managementOnly: options.managementOnly, registerHttp: false, machineSettings: true, localTasks: true,
+      this.runtime = runtime = new OrganizationRuntime(this.context, machine, () => { options.restart?.() }, {
+        native: withMaterialSearch(options.native, workspaceWire ? this.workspaceTransition.bind(this) : undefined),
+        routerOwnerActive: () => !this.closing && !this.draining && !options.managementOnly && options.routerOwnerActive?.() !== false,
+        routerWork: (trigger, ticket) => {
+          // Derive identity from the original command owner. Cards and forwarded source text cannot choose a workRef.
+          const task = internalTaskRiskInput(trigger) ?? { text: trigger.text }
+          if (trigger.source === 'jarvis') {
+            const record = trigger.dispatch && this.ledger.command(trigger.dispatch.commandId)
+            const work = record && this.ledger.work(record.command.workRef)
+            if (!record || !work || record.transport === 'rejected' || record.command.triggerId !== trigger.id ||
+              record.command.hash !== trigger.dispatch?.payloadHash || record.command.workRef !== trigger.meta.workRef ||
+              record.command.operation === 'new' && work.commandId !== record.command.id ||
+              ticket && work.ticketId && work.ticketId !== ticket.id) throw new Error('无法确认这次请求属于哪项任务。')
+            return { workRef: work.workRef, task }
+          }
+          if (trigger.source === 'delegation') {
+            const authority = this.inbound.authorize(trigger)
+            if (!authority || authority.delegationId !== trigger.meta.delegationId ||
+              ticket && !this.inbound.revalidate(ticket.mandate)) throw new Error('无法确认上级的委派是否仍然有效。')
+            // Older machine relays without a source have a durable shared-inbox contract, including interrupted turns.
+            if (!delegationTaskContext(trigger)?.source && !options.native.sessions.recoverRouterDelivery) return
+            return { workRef: authority.delegationId, task }
+          }
+          return { workRef: key('source-work', trigger.source, trigger.id), task }
+        },
+        managementOnly: options.managementOnly, registerHttp: false, machineSettings: true, localTasks: true,
         startup: options.managementOnly ? undefined : options.startup,
         setup: { native: options.native.deployment, allowLocal: true },
         masterDirectory: adoption?.sessions.find(item => item.role === 'orchestrator')?.cwd,
@@ -282,6 +844,8 @@ export class OriginalProcess {
             && hasOperationGrant(tool, this.workerCapabilities(current).tools),
         }, ticket, repositoryOperation(name), assignmentId),
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
+        promptContext: input => this.taskPromptContext(input),
+        ...workspaceWire && this.workspaceHooks(workspaceWire),
         confirmHelp: async (ticket, ids, signal) => {
           const checks: Array<() => void> = []
           for (const id of new Set(ids)) {
@@ -309,6 +873,31 @@ export class OriginalProcess {
         prepareTicket: ticket => {
           this.delegated.bindInitialTargets(ticket)
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
+          const trigger = runtime!.store.triggers.get(ticket.origin.triggerId)
+          const source = trigger?.source
+          const policy = this.ticketPolicy(ticket, trigger)
+          if (policy) {
+            const { fixed, pullGrants } = policy
+            for (const field of ['completionPolicy', 'joinBarrier', 'projectProfile'] as const)
+              if (fixed[field] && ticket[field] && !isDeepStrictEqual(fixed[field], ticket[field]))
+                throw new Error('本次工作的交付要求与原任务不一致。')
+            Object.assign(ticket, fixed)
+            for (const grant of pullGrants ?? []) {
+              const registry = PullRegistry.owner(runtime!.store.tickets)
+              if (!registry) throw new Error('无法核对这个拉取请求对应的工单。')
+              registry.register(ticket, grant)
+            }
+          }
+          if (trigger?.human && source === 'jarvis' && trigger.dispatch?.operation === 'new') {
+            const grants = OfflineSourceExports.safeParse(trigger.meta.offlineSourceExports)
+            const runId = latestAssignment(ticket)?.id
+            if (runId && grants.success && grants.data.length) runtime!.store.set(exportBindings(ticket.id), {
+              triggerId: trigger.id, decisionId: ticket.decisionId, runId, files: grants.data,
+            })
+          }
+          if (workspaceWire && (source === 'jarvis' || source === 'delegation')) {
+            runtime!.store.set(workspaceBindings(ticket.id), { triggerId: ticket.origin.triggerId, decisionId: ticket.decisionId })
+          }
           parentRepository.bind(ticket, pinPull(runtime!.store, ticket, !!host.authorizePull))
           return ticket
         },
@@ -318,6 +907,15 @@ export class OriginalProcess {
           if (original && runtime!.store.get(researchFailures(original.id))?.[0]?.pendingOperation)
             throw new Error('Research recovery must finish before handing off this workspace')
           this.delegated.assertReplacement(ticket, assignment)
+          // Local workers never enter DelegationExecutor.start. Pin the same proof
+          // after the ticket commits and before the first inbox delivery.
+          try {
+            verifyHostAttestedConstraints(materials, { stage: 'dispatch', instanceId: config.instanceId,
+              ticketId: ticket.id, assignmentId: assignment.id })
+          } catch (error) {
+            runtime!.engine.blockRecovery(ticket.id, assignment.id, '无法核实本次工作要沿用的原件，已暂停。请核对原件和使用权限。')
+            throw error
+          }
           if (isPull(ticket)) return []
           const artifacts = this.handoffArtifacts(ticket, assignment)
           const snapshot = this.inbound.researchSource(ticket)
@@ -342,7 +940,22 @@ export class OriginalProcess {
         executionHeld: () => this.draining || (this.capabilityDrain?.frozen ?? false),
         lifecycleStopping: () => this.draining,
         beforeWorkerFile: (ticket, assignment) => this.reconcileResearch(ticket, assignment),
-        beforeWorkerResume: () => this.recoverResearchBeforeRestart(),
+        beforeWorkerResume: async () => {
+          if (workspaceWire) for (const ticket of this.runtime.store.tickets.list()) {
+            const assignment = latestAssignment(ticket)
+            if (!assignment) continue
+            try {
+              const proof = this.runtime.store.get(workspacePublications(assignment.id))
+              if (proof?.state === 'staged') await this.promoteWorkspace(ticket, assignment.id)
+            } catch {
+              // Preserve even an unreadable publication record for repair.
+              this.runtime.store.set(workspaceRecoveryErrors(assignment.id), {
+                ticketId: ticket.id, detail: '未能恢复这张工单的仓库版本，请检查仓库后重试。',
+              })
+            }
+          }
+          await this.recoverResearchBeforeRestart()
+        },
         authorizeCapabilityStop: operationId => this.capabilityDrain.authorizeStop(operationId),
         engine: { resumeCompletedCommands: true,
           localRecovery: (ticket, assignment) => !this.closing && !this.pump.workerStopPending(ticket.id, ticket.decisionId)
@@ -353,7 +966,14 @@ export class OriginalProcess {
             frozen: () => this.draining || this.capabilityDrain.frozen },
           delegation: { authorize: trigger => this.inbound?.authorize(trigger), revalidate: mandate => this.inbound?.revalidate(mandate) ?? false },
           resultReview: {
-            reviewLocal: ticket => !!this.business.scope(ticket),
+            reviewLocal: ticket => {
+              const scope = this.business.scope(ticket)
+              if (!scope || !materials.mustNotTouch) return !!scope
+              if (scope.items.length || ticket.acceptanceSpec || ticket.joinBarrier ||
+                  ticket.completionPolicy && !reportOnly(ticket.completionPolicy)) return true
+              const binding = { instanceId: config.instanceId, ticketId: ticket.id, assignmentId: latestAssignment(ticket)!.id }
+              return requiresMaterialProof(materials, binding) || materials.mustNotTouch(binding).length > 0
+            },
             verifyCompletion: (ticket, assignment) => this.verifyOriginalResult(ticket, assignment),
             acceptedSummary: (ticket, assignment, summary) => {
               const receipt = runtime!.store.get(researchReceipts(assignment.id))
@@ -376,6 +996,7 @@ export class OriginalProcess {
               return { delegation: this.delegated.reviewContext(ticket, assignment, capabilities.tools), capabilities }
             },
             authorize: (ticket, assignment, decision) => {
+              runtime!.sessions.checkRouterCommand()
               if (this.retries.pending(ticket)) throw new Error('This result review is held by the explicit retry of its original assignment')
               this.departments.authorize(ticket, assignment, decision, this.departmentTargets(ticket))
               if (decision.kind === 'continue' && !this.delegated.remote(ticket, assignment)) {
@@ -396,7 +1017,8 @@ export class OriginalProcess {
               const producers = this.delegated.reviewProducers(ticket, assignment, review)
               const failedAdmissions = producers.producer_state === 'failed' || assignment.report?.state === 'failed'
                 ? this.delegated.failedAdmissions(ticket, assignment) : []
-              runtime!.sessions.relay(retry ? retryRelay(review.id, retry.turn, retry.deliverySeq) : review.id, JSON.stringify({ kind: 'result_review', ...replyCapability(ticket, runtime!.store.triggers),
+              runtime!.sessions.relay(retry ? retryRelay(review.id, retry.turn, retry.deliverySeq, retry.routerRequestSeq) : review.id, JSON.stringify({ kind: 'result_review', ...replyCapability(ticket, runtime!.store.triggers),
+              ...(retry?.routerRequestSeq && { retry_of_request: retry.routerRequestSeq }),
               ...(retry && (retry.deliverySeq === undefined ? { retry_of_turn: retry.turn } : { retry_of_delivery: retry.deliverySeq })),
               ticket_id: ticket.id, assignment_id: assignment.id, review_id: review.id, evidence_ref: review.evidenceRef,
               scope: ticket.mandate.scope, original_request: ticket.mandate.basis.via === 'delegation'
@@ -409,9 +1031,9 @@ export class OriginalProcess {
               chars: review.summary.length, ...producers,
               ...(isPull(ticket) && { material_mode: 'pull', readiness_rule: pullRule }),
               ...(failedAdmissions.length && { failed_admissions: failedAdmissions }),
-              execution_targets: (config.delegationTargets ?? []).map(target => ({ ...target,
+              execution_targets: this.presentTargets((config.delegationTargets ?? []).map(target => ({ ...target,
                 tools: target.tools.filter(tool => this.workerCapabilities(ticket).tools.includes(tool)) }))
-                .filter(target => target.tools.length && this.readyTargets.has(target.instanceId)),
+                .filter(target => target.tools.length && this.readyTargets.has(target.instanceId))),
               user_path_evidence: 'For user-facing changes, send independent testers and reviewers the original acceptance criteria and exact build. Require the normal user role and starting screen, visible entry, actions actually performed, result after reload, downstream effects and trace or screenshot references for that build. API-only tests, direct state injection and deployment health cannot prove a visible flow. For production claims check the deployed version within existing authority. When verified, include a single separate line starting with "生产实测 " followed by one JSON object in the final acceptance summary. Use keys version (deployed build), role (user or caller), entry (actual starting point), action (performed operation), observed (read-back and downstream results), evidence (trace or screenshot location). For a batch, emit one such line for each production matter and include its matterId. Each value must be an actual observation of at most 240 characters. For non-UI releases use the actual caller and functional operation. Omit the record if evidence is missing. If unavailable, record the gap and continue verification or report the blocker.',
               instruction: 'Start with orchestrator_read using dossier. Check the original request, complete review, all later inputs and prior results before handoff. Follow unread_resources. Join the original review JSON from offset 0 using each next_resource and next_offset for complete versions in generated.artifacts. If stale, discard earlier pages and restart at offset 0. Skip covered rows. Batch small missing reads with resources. Put verified findings, version and authorized delegation/... or artifact references in the instructions for remaining_work. Never direct a child to read your ticket/... resources. Judge every original goal and completion condition against actual evidence for the delivered version. A child completion is only a result to review. Use orchestrator_result_review: accept only with sufficient evidence, otherwise continue the remaining work under the same mandate. If the producer cannot execute, choose a direct department with suitable responsibility and tools and retain the reason. When 2+ independent direct child departments can verify the same immutable version simultaneously (for example independent testing and quality review on the same commit/artifacts), pass their instance IDs together in target_instance_ids to execute them in parallel and receive one combined result review. Continue from the registered version and remaining work; the business owner queries and confirms the old execution stopped before handoff. Connection loss or an unknown result is not evidence of no changes. If a necessary direct department is missing, use orchestrator_department_wait with the responsibility, all required tools and the remaining instructions. The original review resumes when a suitable department is ready. Ask the user through the original group conversation if the task needs a different goal or more authority. Do not report completion to the user before acceptance.' }), host.inspectDelegation ? ticket.id : undefined, retry)
             },
@@ -427,7 +1049,7 @@ export class OriginalProcess {
           targets: async trigger => {
             await this.refreshDelegationCatalog()
             const ceiling = this.inbound.toolsForTrigger(trigger)
-            const targets = this.inspectTargets(ceiling, await this.inspectReadiness(ceiling))
+            const targets = this.presentTargets(this.inspectTargets(ceiling, await this.inspectReadiness(ceiling)))
             return pullOrigin(trigger, !!host.authorizePull) ? targets.map(target => ({ ...target, material_mode: 'pull', readiness_rule: pullRule })) : targets
           },
           prepare: async (id, target) => {
@@ -444,6 +1066,8 @@ export class OriginalProcess {
               const assignment = latestAssignment(ticket)
               if (assignment && this.delegated.remote(ticket, assignment)) this.delegated.requireCompletedReview(ticket, assignment)
               else if (assignment) this.requireReadyLocalReport(assignment)
+              await this.prepareReview(ticketId, undefined, assignmentId, reviewId)
+            } else if (ticket && this.runtime.store.get(workspacePublications(assignmentId))) {
               await this.prepareReview(ticketId, undefined, assignmentId, reviewId)
             }
             const progress = await this.business.refresh(ticketId, assignmentId, reviewId)
@@ -466,6 +1090,14 @@ export class OriginalProcess {
           checkRouterRetry: ticket => this.delegated.checkRouterRetry(ticket),
         },
         executor: local => ({
+          assertWorkspacePublished: (ticket: Ticket, assignment: Assignment) => {
+            const proof = runtime!.store.get(workspacePublications(assignment.id))
+            if (!proof) return
+            if (proof.ticketId !== ticket.id || proof.decisionId !== ticket.decisionId)
+              throw new Error('工单与仓库版本不匹配，请重新检查。')
+            if (proof.state === 'staged' && this.publishing.has(assignment.id) && runtime!.store.db.isTransaction) return
+            if (proof.state !== 'published') throw new WorkspacePublicationRequired(ticket.id, assignment.id)
+          },
           requestCancellation: ticket => this.delegated.requestCancellation(ticket.id)
             || !this.delegated.remote(ticket) && ticket.assignments.some(assignment => assignment.startedAt),
           start: (ticket, assignment) => {
@@ -498,7 +1130,8 @@ export class OriginalProcess {
         prepareResearch: (ticket, artifacts, ready, nativeFileAssignment, summary) =>
           this.prepareResearch(ticket, artifacts, ready, nativeFileAssignment, undefined, summary),
         workerDecisionOwner: config,
-        reportArtifacts: (ticketId, artifacts, receipt, presentation) => {
+        reportArtifacts: Object.assign((ticketId: string, artifacts: ArtifactInput[], receipt?: ResearchReceipt,
+          presentation?: { prefix: string; status: string }, files?: StagedReport['files']) => {
           const ticket = runtime!.store.tickets.get(ticketId)
           if (!ticket) throw new Error('Missing artifact ticket')
           const snapshot = this.inbound.researchSource(ticket)
@@ -508,7 +1141,8 @@ export class OriginalProcess {
           const applied = receipt?.autoRepair && runtime!.store.get(researchFailures(receipt.assignmentId))?.[0]
           if (receipt?.autoRepair && (!applied?.appliedIdentity || applied.automatic !== 'applied'
             || applied.repair?.candidateDigest !== receipt.candidateDigest)) throw new Error('Research repair identity unavailable')
-          this.taskFiles.register(ticketId, artifacts, snapshot, receipt?.candidateDigest, applied?.appliedIdentity)
+          if (!files) throw new Error('请先检查要交付的文件。')
+          files.commit()
           if (receipt) {
             const { store } = runtime!
             store.set(researchReceipts(receipt.assignmentId), receipt)
@@ -523,7 +1157,7 @@ export class OriginalProcess {
           const links = presentation && assignment && !receipt
             ? localLinks(runtime!.store, ticketId, assignment.id, presentation.prefix, presentation.status, generated) : localLinkText(generated)
           return receipt ? links + '\n\n' + researchSummary(receipt) : links
-        },
+        }, { stage: this.stageReport.bind(this) }),
         waitForDepartment: (ticketId, requirement, summary) => this.departments.stage(ticketId, requirement, summary),
         reportMissingDepartment: (ticketId, requirement, summary) => this.departments.stage(ticketId, requirement, summary),
         holdForDepartment: (ticketId, assignmentId, reviewId, requirement, summary) => this.departments.hold(ticketId, assignmentId, reviewId, requirement, summary),
@@ -572,11 +1206,59 @@ export class OriginalProcess {
                 maxWorkers: config.maxWorkers, directory: workspace } }) })
         },
       })
+      runtime.pullPeer = workspaceWire?.peer
       this.githubDraftLocal = new GithubDraftLocal(runtime.store, directory)
-      this.taskFiles = new TaskFiles(directory, workspace, { store: runtime.store, executionDirectory: id => runtime!.store.tickets.get(id)?.execution?.directory,
+      const observer = host.businessEvidence
+      const policy = host.constraintsRequired === undefined ? observer : host
+      const materials = {
+        instanceId: config.instanceId, materialGrants: this.materialGrants,
+        constraintsRequired: typeof policy?.constraintsRequired === 'function'
+          ? policy.constraintsRequired.bind(policy) : policy?.constraintsRequired,
+        verifyHostAttestedConstraints: host.verifyHostAttestedConstraints?.bind(host)
+          ?? observer?.verifyHostAttestedConstraints?.bind(observer),
+        discardReuseProof: host.discardReuseProof?.bind(host) ?? observer?.discardReuseProof?.bind(observer),
+        mustNotTouch: host.mustNotTouch?.bind(host) ?? observer?.mustNotTouch?.bind(observer),
+      }
+      this.taskFiles = new TaskFiles(directory, workspace, { ...materials,
+        store: runtime.store, executionDirectory: id => runtime!.store.tickets.get(id)?.execution?.directory,
+        authorizeSourceExport: ({ ticketId, runId, assignmentId, path, sha256 }) => {
+          const ticket = runtime!.store.tickets.get(ticketId)
+          const binding = runtime!.store.get(exportBindings(ticketId))
+          if (!ticket || !liveTicket(ticket) || runId !== assignmentId || latestAssignment(ticket)?.id !== runId
+            || !binding || binding.runId !== runId || binding.decisionId !== ticket.decisionId
+            || binding.triggerId !== ticket.origin.triggerId || !binding.files.some(file => file.path === path && file.sha256 === sha256)) return false
+          const trigger = runtime!.store.triggers.get(ticket.origin.triggerId)
+          if (!trigger?.human || trigger.source !== 'jarvis' || trigger.dispatch?.operation !== 'new'
+            || !binding.confirmed && !isDeepStrictEqual(binding.files, trigger.meta.offlineSourceExports)) return false
+          const record = ledger?.command(trigger.dispatch.commandId)
+          const work = record && ledger?.work(record.command.workRef)
+          return !!record && !!work && work.commandId === record.command.id && (!work.ticketId || work.ticketId === ticketId)
+            && record.transport !== 'rejected' && record.command.origin.source === 'user' && record.command.operation === 'new'
+            && record.command.triggerId === trigger.id && record.command.hash === trigger.dispatch.payloadHash
+            && record.command.workRef === trigger.meta.workRef
+        },
         assignmentId: id => runtime!.store.tickets.get(id)?.assignments.at(-1)?.id,
         assignmentExists: (id, assignmentId) => runtime!.store.tickets.get(id)?.assignments.some(item => item.id === assignmentId) ?? false })
-      this.business = new BusinessVerification(runtime.store, host.businessEvidence, ticket => this.delegated.businessProducers(ticket))
+      const registeredOutputs = host.verificationOutputs?.bind(host) ?? observer?.verificationOutputs?.bind(observer)
+      const verificationOutputs: NonNullable<VerificationHost['verificationOutputs']> = binding => {
+        if (binding.instanceId === config.instanceId) return this.taskFiles.verificationOutputs(binding)
+        if (registeredOutputs) return registeredOutputs(binding)
+        // A consumer may see only a subset of another producer's bundle. Never use that subset as proof.
+        if (materials.mustNotTouch) throw new Error('无法核对交付部门的全部文件，请先确认原件。')
+        return []
+      }
+      // Send the persisted targets unchanged, including an absent barrier. The host discovers
+      // later publications and DelegationExecutor pins them only with the verified handoff.
+      this.business = new BusinessVerification(runtime.store, observer, ticket => this.delegated.businessProducers(ticket), {
+        ...materials, materialGrants: this.materialGrants ?? observer?.materialGrants, verificationOutputs,
+      })
+      const releaseOwner = observer as (typeof observer & { beforeRelease?(input: ReleaseCheck): Promise<CurrentRemoteState> })
+      host.registerReleaseCheck?.(async input => {
+        if (!releaseOwner?.beforeRelease || this.closing || this.draining || runtime!.lifetime.aborted)
+          throw new Error('无法核对合并或上线前的最新版本。')
+        return this.business.beforeRelease(input.ticketId, input.assignmentId, input.reviewId, input.action, input.target,
+          () => releaseOwner.beforeRelease!(input))
+      })
       const project = this.business.project.bind(this.business)
       const kind = jarvisKind(ledger, identity, project)
       this.unregister = runtime.sources.register(kind)
@@ -599,7 +1281,8 @@ export class OriginalProcess {
       // The runtime replaces both arrays on catalog refresh and grant changes.
       // Keep the executor on the current verified catalog, including revocations.
       this.delegated = new DelegationExecutor({
-        instanceId: config.instanceId, materialContractRequired: !host.taskMaterials,
+        ...materials, verificationOutputs, materialContractRequired: !host.taskMaterials,
+        supplyAction: host.supplyAction, missingMaterial: host.missingMaterial?.bind(host),
         inspectSubmission: async (ticket, target) => {
           await this.refreshDelegationCatalog()
           const ceiling = this.workerCapabilities(ticket).tools
@@ -609,7 +1292,9 @@ export class OriginalProcess {
           return ready && new Map([[target, ready.tools]])
         },
         get workerTools() { return config.workerTools },
-        get delegationTargets() { return config.delegationTargets },
+        // Forward the complete host capability, including role, roleSkill, roleSkills and
+        // workerSkills. Display names and the Router's choice cannot grant a role.
+        get delegationTargets(): Capability[] | undefined { return config.delegationTargets },
       }, runtime.store, runtime.engine, host.delegate?.bind(host),
         () => this.capabilityDrain?.frozen ?? false, id => this.readyTargets.has(id), ticket => this.workerCapabilities(ticket).tools, this.inbound,
         ticket => this.handoffArtifacts(ticket), () => this.refreshDelegationCatalog(), (ticket, input, source) => this.originalAppend(ticket, input, source),
@@ -628,7 +1313,7 @@ export class OriginalProcess {
         await this.delegated.start(ticket, assignment, this.runtime.lifetime, inspected)
       }, { limit: () => this.draining || this.capabilityDrain.frozen ? 0 : 4 })
       this.departments = new DepartmentWaits(config, runtime.store, runtime.engine, runtime.sessions,
-        id => !runtime!.effects.pending('relay', id) && !runtime!.effects.pending('help', id) && options.native.sessions.current(runtime!.masterId)?.status !== 'running',
+        id => !runtime!.effects.pending('relay', id) && !runtime!.effects.pending('help', id) && runtime!.sessions.canReofferDepartment(id),
         ticket => this.delegationReady() && !this.retries.pending(ticket), this.delegated.reviewProducers.bind(this.delegated))
       this.capabilityDrain = new CapabilityDrain(runtime, this.inbound,
         () => options.native.sessions.current(runtime!.masterId)?.status === 'running', !options.managementOnly, options.capabilityHold)
@@ -644,13 +1329,35 @@ export class OriginalProcess {
         ready: (ticket, assignment, operationId) => this.delegated.remote(ticket, assignment)
           ? this.delegated.retryReady(ticket, assignment, operationId)
           : runtime!.store.get(localRetryStops(assignment.id))?.operationId === operationId && this.localCleanup.get(assignment.id)?.settled === true })
-      const backend = new SourceBackend(runtime.context(kind), identity, recovering)
+      const originPeer = process.env.SUPERJARVIS_WORKSPACE_ORIGIN === '1' && workspaceWire?.peer
+      const backend = new SourceBackend(runtime.context(kind), identity, recovering, originPeer
+        ? async command => WorkspaceOriginReceipt.optional().parse(await originPeer.call('workspace.recordOrigin', { triggerId: command.triggerId }, 30_000))
+        : undefined)
       this.gateway = new GatewayService(ledger, backend, identity, Date.now, { resumeCompletedCommands: true, canResumeCompleted: ticket => !this.delegated.remote(ticket) })
       this.pump = new GatewayPump(ledger, backend, Date.now, project, host.fenceWorkerStop?.bind(host))
       if (options.managementOnly) {
         const unregisterGithub = runtime.sources.register(github.githubKind), unregisterFeishu = runtime.sources.register(feishu.feishuKind)
         this.sourceScopes = [{ dispose: async () => { unregisterGithub() } }, { dispose: async () => { unregisterFeishu() } }]
-      } else this.sourceScopes = [this.context.plugin(github), this.context.plugin(feishu)]
+      } else {
+        const notificationPeer = process.env.SUPERJARVIS_GITHUB_COLLECTOR === '1' && options.native.wire?.peer
+        // Always install the source with the project reader, including before the first Follow.
+        // With the inbox off, github.pollRound polls bound PRs directly. When on, this callback
+        // runs inside that same serialized round, even without a notification collector.
+        const githubSource = github.processSource({
+          handlers: notificationPeer ? notificationPeer.handlers : {},
+          call: async (method, input, timeout) => {
+            if (method !== 'githubNotifications.mode')
+              return notificationPeer ? notificationPeer.call(method, input, timeout) : undefined
+            const source = this.runtime.context(github.githubKind)
+            if (source.tickets.open().some(hasOpenPull)) await pollSecondaryPulls(source, this.runtime.lifetime)
+            if (!notificationPeer || !source.configured()) return false
+            return notificationPeer.call(method, {
+              accountLogin: source.deployment.github?.login ?? '', repoSlug: source.deployment.repository,
+            }, timeout)
+          },
+        })
+        this.sourceScopes = [this.context.plugin(githubSource), this.context.plugin(feishu)]
+      }
       this.priorDrafts = new PriorDraftChecks(runtime.store, this.gateway, config.instanceId, ticketId => this.delegated.results(ticketId))
       this.ready = runtime.ready
     } catch (error) {
@@ -1112,6 +1819,17 @@ export class OriginalProcess {
         || !ticket.execution?.directory || relative(this.taskFiles.directory(ticket.id), realpathSync.native(ticket.execution.directory)) !== '')
         throw new Error('Local artifact reuse requires the current assignment in its original execution directory')
     }
+    // A revoked or replaced grant provider must never reopen the historical, unscoped catalog.
+    if (this.materialGrants !== this.host.materialGrants) throw new Error('资料授权已变更，请重新核实。')
+    if (this.materialGrants) {
+      const current = this.runtime.store.tickets.get(ticket.id), assignment = current && latestAssignment(current)
+      if (!current || !assignment || current.decisionId !== ticket.decisionId || latestAssignment(ticket)?.id !== assignment.id)
+        throw new Error('工作安排已变更，请重新核对交接资料。')
+      const finalized = this.taskFiles.listFinalizedArtifacts({
+        receiver: this.config.instanceId, ticketId: current.id, assignmentId: assignment.id,
+      })
+      return finalized.map(({ instanceId, ticketId, assignmentId, version }) => ({ instanceId, ticketId, assignmentId, version }))
+    }
     const pull = isPullTicket(this.runtime.store, ticket)
     const own = this.taskFiles.links(this.config.instanceId, ticket.id)
       .filter(item => !pull || ticket.assignments.some(a => a.id === item.assignmentId && a.report?.state === 'ready'))
@@ -1198,6 +1916,19 @@ export class OriginalProcess {
         throw new Error('The selected child has no current confirmed delegation grant. Recheck readiness or report the missing capability.')
     }
   }
+  /** New cards use current titles. Leave the authenticated catalog and previously issued cards intact. */
+  private presentTargets<T extends Capability>(targets: T[]): T[] {
+    if (!targets.length) return targets
+    const context = this.options.roleContextFor?.('internal_delegation', 'none', this.readyTargets)
+    if (!context) return targets
+    const titles = new Map(context.childNodes.map(node => [node.id, node.name]))
+    return targets.flatMap(target => {
+      const name = titles.get(target.instanceId)
+      if (!name) return []
+      return [{ ...target, organizationName: name,
+        description: target.description === target.organizationName ? name : target.description }]
+    })
+  }
   private inspectTargets(ceiling: readonly string[] | undefined, facts: Inspection[]) {
     return (this.config.delegationTargets ?? []).flatMap(target => {
       const tools = target.tools.filter(tool => !ceiling || ceiling.includes(tool))
@@ -1216,7 +1947,7 @@ export class OriginalProcess {
     const ticket = this.runtime.store.tickets.get(ticketId)
     const card = JSON.parse(text)
     const expected = card.retry_of_turn === undefined && card.retry_of_delivery === undefined
-      ? card.review_id : retryRelay(card.review_id, card.retry_of_turn, card.retry_of_delivery)
+      ? card.review_id : retryRelay(card.review_id, card.retry_of_turn, card.retry_of_delivery, card.retry_of_request)
     if (id !== expected || !ticket || latestAssignment(ticket)?.resultReviews?.at(-1)?.id !== card.review_id) return text
     const tools = this.workerCapabilities(ticket).tools
     const facts = await this.inspectReadiness(tools)
@@ -1228,7 +1959,7 @@ export class OriginalProcess {
       return !then || !isDeepStrictEqual(now.parent_repository, then.parent_repository) || !isDeepStrictEqual(now.github_source, then.github_source)
         || !isDeepStrictEqual(then.tools, now.tools) || then.lifecycle === 'forbidden' && now.lifecycle !== 'forbidden'
     }).map(item => item.instanceId)
-    const body = JSON.stringify({ ...card, execution_targets: this.inspectTargets(tools, facts), readiness_rule: isPullTicket(this.runtime.store, ticket) ? pullRule : readinessRule,
+    const body = JSON.stringify({ ...card, execution_targets: this.presentTargets(this.inspectTargets(tools, facts)), readiness_rule: isPullTicket(this.runtime.store, ticket) ? pullRule : readinessRule,
       ...(changed?.length ? { recheck_changed_targets: changed } : {}) })
     // Persist the exact payload before delivery. A lost response must never change an idempotent request.
     this.runtime.store.set(reviewCards(id), { ticketId, body })
@@ -1255,6 +1986,7 @@ export class OriginalProcess {
     if (this.runtime.engine.pendingReview(ticket)?.id !== review.id) throw new Error('Result review is stale; read the current task and evidence')
     const stopping = this.stopLocalExecution(ticketId, assignment.id)
     if (!await stopping) throw new Error('The original Worker assignment changed while stopping execution')
+    await this.workspaceTransition(ticketId, assignment.id, 'ready')
     const current = this.runtime.store.tickets.get(ticketId)
     if (!current || this.runtime.engine.pendingReview(current)?.id !== review.id) {
       const cleanup = this.localCleanup.get(assignment.id)
@@ -1347,7 +2079,12 @@ export class OriginalProcess {
         || this.runtime.store.tickets.list().some(ticket => ticket.assignments.some(assignment =>
           assignment.executionTarget === target.instanceId || assignment.executionTargets?.includes(target.instanceId))
           || this.delegated.selected(ticket.origin.triggerId) === target.instanceId)
-      if (bound || identity({ ...current, tools: target.tools }) !== identity(target)) throw new Error('A running delegation catalog may only add targets or initialize an unbound target capability')
+      // An initial catalog may supply role metadata absent from the startup descriptor.
+      // Existing role assignments, names and descriptions stay fixed across refreshes.
+      const initialized = { ...current, tools: target.tools }
+      for (const field of ['role', 'roleSkill', 'roleSkills', 'workerSkills'] as const)
+        if (target[field] === undefined) delete initialized[field]
+      if (bound || identity(initialized) !== identity(target)) throw new Error('A running delegation catalog may only add targets or initialize an unbound target capability')
     }
     for (const target of catalog.targets) {
       if (target.instanceId === this.config.instanceId || target.tools.some(tool => !this.config.workerTools.includes(tool)))
@@ -1417,6 +2154,7 @@ export class OriginalProcess {
   /** Fence original admission and drain the original pass/source owners without closing their Store. */
   beginShutdown(): Promise<void> {
     this.draining = true
+    this.runtime.executor.abortWorkspacePreparations()
     return this.quiescing ??= (async () => {
       await Promise.allSettled(this.sourceScopes.reverse().map(scope => scope.dispose()))
       await this.runtime.passes.stop()

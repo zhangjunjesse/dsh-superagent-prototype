@@ -42,6 +42,16 @@ const BACKGROUND_LIMIT_MS = 30 * 60_000
 const SHUTDOWN_STOP_MS = 10_000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
+// A job label is ordinarily the first line of the command. It can contain
+// credentials, shell substitutions or model instructions. Keep a stable
+// identity and only display simple, argument-free package script names.
+function jobEvidenceName({ id, name }: { id: string; name: string }): string {
+  if (!/^[a-zA-Z0-9_.:-]{1,96}$/.test(id)) return key('job', id)
+  const label = name.startsWith(id) ? name.slice(id.length) : ''
+  return /^ \((?:npm|pnpm|yarn|bun) (?:run )?(?:test|dev|build|start|lint|typecheck|check)\)$/.test(label) ? name : id
+}
+/** Failed native waits switch to status checks after these retries. A person's server may legitimately run indefinitely. */
+const JOB_WAIT_RETRIES_MS = [250, 1000, 2500]
 const CONTINUE_WORK = 'The previous turn ended with no managed background work. The status-only request, if any, is over. '
   + 'Check the current assignment, workspace and external results first. Never repeat a completed or uncertain operation. '
   + 'Continue only unfinished work within the existing mandate. Report the result or the concrete blocker with orchestrator_report.'
@@ -51,7 +61,7 @@ const nativeCommitPending = (error: unknown): boolean => error instanceof Error 
 const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
 /**
  * Internal error thrown when a ticket's workspace prepare command fails during launch.
- * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
+ * Preparation may have external effects. Await an explicit retry instead of replaying a partially completed command.
  */
 class PrepareFailed extends Error {}
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
@@ -150,6 +160,20 @@ export function transientRetryDelayMs(error: unknown, tries: number, nowMs = Dat
 }
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
+/** The Session always belongs to the ticket. Only repository mounts can be returned to the pool. */
+export interface TicketWorkspace {
+  managed: boolean
+  repositories?: string[]
+}
+interface WorkspaceAttempt {
+  ticket: Ticket
+  assignment: Assignment
+  controller: AbortController
+  ready: Promise<TicketWorkspace>
+  result?: TicketWorkspace
+  stopBeforeRelease?: () => Promise<void>
+  releasing?: Promise<void>
+}
 /** Host dependencies used by `DshExecutor`. */
 export interface ExecutorHost {
   delegationView?: DelegationViewProvider
@@ -167,7 +191,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'> & Partial<Pick<Sessions, 'injectShellEvidence'>>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -175,6 +199,11 @@ export interface ExecutorHost {
   environment(ticket: Ticket): Variable[]
   workerEnvironment?(): Record<string, string | undefined>
   prepareCommand?(ticket: Ticket, configured: string): string
+  allowDirectoryCommand?(ticket: Ticket): boolean
+  prepareTicketWorkspace?(ticket: Ticket, assignment: Assignment, options: {
+    signal: AbortSignal; prepareCommand: string; environment: Variable[]; prepareDirectory(): Promise<void>
+  }): Promise<TicketWorkspace>
+  releaseTicketWorkspace?(ticket: Ticket, assignment: Assignment, options?: { finalize: true }): Promise<void>
   workspaceContext?(ticket: Ticket): { kind: 'local' | 'github'; directory: string; repository?: string }
   /** False for an assignment owned by a configured child Executor, including during recovery. */
   localTicket?(ticket: Ticket): boolean
@@ -373,8 +402,12 @@ export class DshExecutor implements Executor {
   private readonly settling = new Map<string, AbortController>()
   /** The stops of tickets' background work that run, by ticket, which a launch or a delivery of the ticket waits for. */
   private readonly stopping = new Map<string, Promise<void>>()
+  /** Covers FIFO waiting, checkout, preparation and release, including before a Session exists. */
+  private readonly workspaces = new Map<string, WorkspaceAttempt>()
   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
-  private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
+  private readonly left = new Map<string, {
+    jobs: Set<string>; collect: AbortController; scanning: boolean; assignment: Assignment; stop: Promise<void> | undefined
+  }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
@@ -383,6 +416,7 @@ export class DshExecutor implements Executor {
   private resumed = false
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
+    if (!!host.prepareTicketWorkspace !== !!host.releaseTicketWorkspace) throw new Error('Workspace preparation and release must be configured together')
     this.native = host.native ?? localExecutorNative(host.context)
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => host.store.settings().executor.maxWorkers)
@@ -402,14 +436,13 @@ export class DshExecutor implements Executor {
    * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory it left is removed, a non-empty one kept.
    * @throws PrepareFailed with the command's output when the prepare command fails.
    */
-  private async prepareDirectory(ticket: Ticket): Promise<void> {
+  private async prepareDirectory(ticket: Ticket, command: string, lifetime = this.host.lifetime): Promise<void> {
     const directory = ticket.execution?.directory ?? ''
     await mkdir(dirname(directory), { recursive: true })
-    const configured = this.host.store.settings().executor.prepare.trim()
-    const command = this.host.prepareCommand?.(ticket, configured) ?? configured
     const env = { ...this.host.workerEnvironment?.(), ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])) }
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
-    const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
+    signal.throwIfAborted()
     if (command) await this.native.runPrepare(command, dirname(directory), env, signal)
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
@@ -417,7 +450,138 @@ export class DshExecutor implements Executor {
         throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : formatError(error)}`)
       })
     await mkdir(directory, { recursive: true })
-    await this.native.verifyDirectory(directory, this.host.lifetime, env)
+    await this.native.verifyDirectory(directory, lifetime, env)
+  }
+  /** Resolve the current assignment's lease before consulting the legacy directory-exists rule. */
+  private async prepareWorkspace(ticket: Ticket, assignment: Assignment, launch: boolean): Promise<TicketWorkspace> {
+    const prior = this.workspaces.get(ticket.id)
+    if (prior) {
+      if (prior.controller.signal.aborted || prior.assignment.id !== assignment.id) {
+        // A failed stop or release leaves the old lease fenced. Retry cleanup before
+        // admitting another turn, even when the same assignment resumes after a pause.
+        if (prior.controller.signal.aborted && !prior.releasing) await this.releaseWorkspace(prior.ticket, prior.assignment)
+        throw new Later('Waiting for the previous workspace to close')
+      }
+      return prior.ready
+    }
+    const directory = ticket.execution?.directory
+    if (!directory) throw new PrepareFailed('Missing ticket directory')
+    const configured = this.host.store.settings().executor.prepare.trim()
+    const command = this.host.prepareCommand?.(ticket, configured) ?? configured
+    const controller = new AbortController()
+    const signal = AbortSignal.any([this.host.lifetime, controller.signal])
+    const prepareDirectory = () => this.prepareDirectory(ticket, command, signal)
+    const prepare = async (): Promise<TicketWorkspace> => {
+      signal.throwIfAborted()
+      const result = this.host.prepareTicketWorkspace && await this.host.prepareTicketWorkspace(ticket, assignment, {
+        prepareCommand: command, environment: this.host.environment(ticket), signal, prepareDirectory,
+      })
+      signal.throwIfAborted()
+      if (result?.managed) {
+        await this.native.verifyDirectory(directory, signal, { ...this.host.workerEnvironment?.(),
+          ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])) })
+      } else if (launch && !await stat(directory).then(() => true, () => false)) {
+        // Standalone GitHub and historical worktrees retain their original one-time directory setup.
+        await this.prepareDirectory(ticket, this.host.allowDirectoryCommand?.(ticket) === false ? '' : command, signal)
+      }
+      signal.throwIfAborted()
+      return result ?? { managed: false }
+    }
+    // Publish the reservation synchronously; lifecycle cancellation can arrive on the first await.
+    const attempt: WorkspaceAttempt = { ticket, assignment, controller, ready: Promise.resolve().then(prepare) }
+    this.workspaces.set(ticket.id, attempt)
+    try {
+      const result = attempt.result = await attempt.ready
+      if (!result.managed) this.workspaces.delete(ticket.id)
+      return result
+    } catch (error) {
+      await this.releaseWorkspace(ticket, assignment)
+      if (this.host.closing() || error instanceof Later || error instanceof PrepareFailed) throw error
+      if (this.host.paused()) throw new Later('Workspace preparation paused')
+      throw new PrepareFailed(formatError(error))
+    }
+  }
+  /** Only this exact assignment can release its mount. A late cancellation may race the allocation reply. */
+  private releaseWorkspace(ticket: Ticket, assignment: Assignment, stop?: () => Promise<void>, finalize = false): Promise<void> {
+    const attempt = this.workspaces.get(ticket.id)
+    if (!attempt || attempt.assignment.id !== assignment.id) return stop?.() ?? Promise.resolve()
+    if (attempt.releasing) return Promise.all([attempt.releasing, stop?.()]).then(() => {})
+    attempt.ticket = ticket
+    if (stop) attempt.stopBeforeRelease = stop
+    attempt.controller.abort()
+    return attempt.releasing = (async () => {
+      await Promise.all([attempt.stopBeforeRelease?.(), attempt.ready.catch(() => undefined)])
+      attempt.stopBeforeRelease = undefined
+      if (attempt.result?.managed !== false) {
+        if (finalize) await this.host.releaseTicketWorkspace?.(ticket, assignment, { finalize: true })
+        else await this.host.releaseTicketWorkspace?.(ticket, assignment)
+      }
+      if (this.workspaces.get(ticket.id) === attempt) this.workspaces.delete(ticket.id)
+    })().finally(() => { attempt.releasing = undefined })
+  }
+  /** Native direct input and reviewed continuations can both follow a suspended turn. */
+  async resumeTicketWorkspace(ticket: Ticket, assignment: Assignment, forReview = false): Promise<void> {
+    await this.stopped(ticket.id)
+    const active = this.host.store.tickets.get(ticket.id)
+    if (!active || !liveTicket(active) || latestAssignment(active)?.id !== assignment.id || this.host.closing()
+      || this.host.paused() || this.host.localTicket?.(active) === false && !(forReview && this.host.engine.pendingReview(active)))
+      throw new Error('工单状态已改变，请稍后重试。')
+    const mounted = await this.prepareWorkspace(active, assignment, false)
+    if (!mounted.managed) throw new Error('未能恢复原来的仓库，请检查工单后重试。')
+  }
+  /** Await the host acknowledgement outside Core's synchronous write transaction. */
+  async finalizeTicketWorkspace(ticket: Ticket, assignment: Assignment): Promise<void> {
+    await this.stopped(ticket.id)
+    let attempt = this.workspaces.get(ticket.id)
+    if (attempt?.releasing) {
+      await attempt.releasing
+      attempt = this.workspaces.get(ticket.id)
+    }
+    if (!attempt) await this.resumeTicketWorkspace(ticket, assignment, true)
+    const current = this.host.store.tickets.get(ticket.id)
+    if (!current || !liveTicket(current) || latestAssignment(current)?.id !== assignment.id
+      || this.workspaces.get(ticket.id)?.assignment.id !== assignment.id || this.host.closing())
+      throw new Error('当前工单已改变，无法保存仓库版本。')
+    await this.releaseWorkspace(current, assignment, undefined, true)
+  }
+  /** The host promoted the staged report and already released this assignment's mount. */
+  forgetPublishedWorkspace(ticketId: string, assignmentId: string): void {
+    const attempt = this.workspaces.get(ticketId)
+    if (attempt?.assignment.id === assignmentId && attempt.result?.managed) this.workspaces.delete(ticketId)
+  }
+  /** Only an affirmative quiet check can release a checkout. A timeout is inconclusive. */
+  private async shellPending(sessionId: string, signal: AbortSignal): Promise<boolean> {
+    if (!this.native.pendingShell) return false
+    const result = await until(this.native.pendingShell(sessionId).then(pending => ({ pending })), signal, SHUTDOWN_STOP_MS)
+    return !result || result.pending
+  }
+  /** A ready report can arrive before the native idle event has registered preview jobs. */
+  async hasActiveHandoffJobs(ticketId: string): Promise<boolean> {
+    const watched = this.left.get(ticketId)
+    if (watched?.jobs.size || watched?.scanning) return true
+    const sessionId = workerSessionId(ticketId)
+    if (!this.native.current(sessionId)) return false
+    try {
+      const jobs = await until(this.native.runningJobs(sessionId), this.host.lifetime, SHUTDOWN_STOP_MS)
+      if (!jobs || jobs.length) return true
+      return await this.shellPending(sessionId, this.host.lifetime)
+    } catch {
+      // A failed inspection cannot authorize killing a preview. The publication watcher retries it.
+      return true
+    }
+  }
+  /** Watch the published checkout without interrupting the still-running report tool. */
+  watchPublishedWorkspace(ticketId: string, assignmentId: string): void {
+    const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && runningAssignment(ticket)
+    const workspace = this.workspaces.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || workspace?.assignment.id !== assignmentId
+      || !workspace.result?.managed || workspace.controller.signal.aborted || this.host.closing()) return
+    const agent = this.native.current(workerSessionId(ticketId))
+    if (agent) this.watchHandoffJobs(ticketId, agent, assignment)
+  }
+  /** Stop queue waits before draining the effects that are awaiting those same promises. */
+  abortWorkspacePreparations(): void {
+    for (const attempt of this.workspaces.values()) if (!attempt.result) attempt.controller.abort()
   }
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
   start(ticket: Ticket, assignment: Assignment): void {
@@ -436,12 +600,18 @@ export class DshExecutor implements Executor {
     try { await this.launch(ticket, assignment, () => { beforeDelivery = true }); this.transient.delete(`launch:${assignmentId}`) }
     catch (error) {
       // Shutdown or pause re-queues the launch for resume, and transient network/provider errors retry with backoff.
-      // A failed prepare command is not retried automatically because an existing directory counts as prepared, so retrying
-      // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
-      // ticket is marked failed and waits until new human input or an explicit retry arrives.
-      if (this.host.closing() || error instanceof Later) throw error
+      // Failed preparation awaits a new human input or explicit retry.
+      if (this.host.closing()) throw error
+      if (error instanceof Later) {
+        if (this.host.paused() && !this.native.current(workerSessionId(ticketId)))
+          await this.releaseWorkspace(ticket, assignment)
+        throw error
+      }
       if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error) !== undefined) throw error
       this.launchFailed(ticketId, assignmentId, error, beforeDelivery)
+      const current = this.host.store.tickets.get(ticketId)
+      if (current && latestAssignment(current)?.id === assignmentId && !runningAssignment(current))
+        await this.releaseWorkspace(current, assignment)
     } finally { this.slots.free(ticketId) }
   }
   /**
@@ -456,6 +626,21 @@ export class DshExecutor implements Executor {
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target) return
     if (this.reconciling.has(target.id)) throw new Later('Checking the original Worker inbox')
+    if (this.host.prepareTicketWorkspace) {
+      try { await this.prepareWorkspace(first, target, false) }
+      catch (error) {
+        if (this.host.closing() || this.host.paused() || error instanceof Later) throw error
+        const current = this.host.store.tickets.get(ticketId)
+        if (current && liveTicket(current) && runningAssignment(current)?.id === target.id)
+          this.host.engine.deliveryFailed(ticketId, target.id, formatError(error))
+        // The effect is quiet. Commit this attempt as dealt with and leave the
+        // undelivered input intact for an explicit retry or a new user message.
+        return
+      }
+      const active = this.host.store.tickets.get(ticketId)
+      if (!active || !liveTicket(active) || runningAssignment(active)?.id !== target.id) return
+      if (this.host.closing() || this.host.paused() || this.stopping.has(ticketId)) throw new Later('Worker delivery paused')
+    }
     const retry = first.workerHelp?.retry
     if (retry) {
       if (retry.assignmentId !== target.id) throw new Error('Worker retry is bound to a stale assignment')
@@ -652,15 +837,34 @@ export class DshExecutor implements Executor {
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
       this.settling.get(ticket.id)?.abort()
-      if (!executionStopped && !ownTurn) void this.background(this.native.cancel(sessionId, false))
+      // While waiting in the FIFO there may be no Session yet. A native cancel against
+      // an unknown Session would prevent the actual queue cancellation from settling.
+      const workspace = this.workspaces.get(ticket.id)
+      const cancel = () => !executionStopped && !ownTurn && (!workspace || this.native.current(sessionId))
+        ? this.native.cancel(sessionId, false) : undefined
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
-      if (!executionStopped) this.stopWork(ticket.id, reason)
+      const jobs = () => !executionStopped ? this.native.stopBackground(sessionId, reason, false) : undefined
+      if (workspace?.assignment.id === assignment.id) {
+        this.track(ticket.id, this.releaseWorkspace(ticket, assignment, async () => {
+          const results = await Promise.allSettled([cancel(), jobs()])
+          for (const task of results) if (task.status === 'rejected') throw task.reason
+        }))
+      } else {
+        const cancellation = cancel(), stopping = jobs()
+        if (cancellation) void this.background(cancellation)
+        if (stopping) this.track(ticket.id, stopping)
+      }
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
     })
   }
-  /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
-  private stopWork(ticketId: string, reason: string, keepInbox = false): void {
-    this.track(ticketId, this.native.stopBackground(workerSessionId(ticketId), reason, keepInbox))
+  /** A user interruption keeps the ticket and the native inbox, while releasing its code for a later wake. */
+  private userCancelled(ticket: Ticket, assignment: Assignment): void {
+    this.host.engine.turnEnded(ticket.id, assignment.id, true)
+    if (this.workspaces.get(ticket.id)?.assignment.id !== assignment.id) return
+    this.host.store.afterCommit(() => {
+      this.track(ticket.id, this.releaseWorkspace(ticket, assignment,
+        () => this.native.stopBackground(workerSessionId(ticket.id), 'Worker paused', true)))
+    })
   }
   /** A stop of a ticket's background work, which a launch or a delivery of the ticket waits for while it runs. */
   private track(ticketId: string, stop: Promise<void>): void {
@@ -682,13 +886,19 @@ export class DshExecutor implements Executor {
     const agents = this.host.store.tickets.list().map(ticket => this.native.current(workerSessionId(ticket.id)))
       .filter((agent): agent is NativeSession => agent !== undefined)
     const stop = async () => {
-      await Promise.allSettled(agents.map(agent => this.native.stopBackground(agent.id, 'dsh-superagent stopped', true)))
+      const jobs = await Promise.allSettled(agents.map(agent => this.native.stopBackground(agent.id, 'dsh-superagent stopped', true)))
       for (const { collect } of this.left.values()) collect.abort()
       const running = agents.filter(agent => this.native.current(agent.id)?.status !== 'idle')
-      await Promise.allSettled(running.map(agent => this.native.cancel(agent.id, true)))
-      await Promise.allSettled(running.map(agent => this.native.whenIdle(agent.id)))
+      const cancellations = await Promise.allSettled(running.map(agent => this.native.cancel(agent.id, true)))
+      const idle = await Promise.allSettled(running.map(agent => this.native.whenIdle(agent.id)))
+      if (this.workspaces.size) for (const task of [...jobs, ...cancellations, ...idle])
+        if (task.status === 'rejected') throw task.reason
     }
-    await until(stop(), undefined, SHUTDOWN_STOP_MS)
+    const quiet = await until(stop(), undefined, SHUTDOWN_STOP_MS)
+    if (this.workspaces.size && quiet === false) throw new Error('Unable to confirm the Worker stopped before releasing its workspace')
+    const releases = await Promise.allSettled([...this.workspaces.values()].map(({ ticket, assignment }) =>
+      this.releaseWorkspace(this.host.store.tickets.get(ticket.id) ?? ticket, assignment)))
+    for (const release of releases) if (release.status === 'rejected') throw release.reason
   }
   /** Number of open tickets whose worker holds a worker slot: its turn runs, or its shell jobs or subagents still run after its turn ended. */
   activeCount(): number { return this.host.store.tickets.open().filter(ticket => this.running(ticket)).length }
@@ -696,14 +906,18 @@ export class DshExecutor implements Executor {
   activity(): { ticketId: string; sessionId: string; reasons: string[] }[] {
     const starting = this.slots.reservations()
     return this.host.store.tickets.list().flatMap(ticket => {
-      if (this.host.localTicket?.(ticket) === false) return []
+      const workspace = this.workspaces.get(ticket.id)
+      if (!workspace && this.host.localTicket?.(ticket) === false) return []
       const sessionId = workerSessionId(ticket.id), assignment = latestAssignment(ticket), reasons: string[] = []
+      if (workspace?.controller.signal.aborted) reasons.push('workspace_releasing')
+      else if (workspace && !workspace.result) reasons.push('workspace_preparing')
       if (this.native.current(sessionId)?.status === 'running') reasons.push('worker_turn')
       if (starting.has(ticket.id)) reasons.push(`worker_${starting.get(ticket.id)}`)
-      if (this.settling.has(ticket.id)) reasons.push('background_settling')
+      const left = this.left.get(ticket.id)
+      if (this.settling.has(ticket.id) || left?.scanning) reasons.push('background_settling')
       if (this.stopping.has(ticket.id)) reasons.push('background_stopping')
       if (assignment && this.resuming.has(assignment.id)) reasons.push('continuation_backoff')
-      if (this.left.get(ticket.id)?.jobs.size) reasons.push('background_jobs_left_for_person')
+      if (left?.jobs.size) reasons.push('background_jobs_left_for_person')
       return reasons.length ? [{ ticketId: ticket.id, sessionId, reasons }] : []
     })
   }
@@ -758,11 +972,10 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
-    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (!await stat(workspace).then(() => true, () => false)) {
-      await this.prepareDirectory(ticket)
-      if (!current()) return
-    }
+    // Never remount over an earlier assignment's pending scrub or cancellation.
+    await this.stopped(ticket.id)
+    if (!current()) return
+    const mount = await this.prepareWorkspace(ticket, assignment, true)
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
@@ -814,14 +1027,25 @@ export class DshExecutor implements Executor {
     const later = ticket.assignments.length > 1
     const told = later && await this.host.sessions.holds(sessionId, first)
     if (!current()) return
-    const retried = ticket.assignments.at(-2)?.endedReason === 'retried' ? { note: RETRIED } : {}
+    // A recovery blocked before launch still owns its original restart
+    // instructions. Deliver those exact bytes with the authorized retry,
+    // before a fast Worker can submit a result. Other inputs keep their own
+    // queue positions, identities and independent delivery acknowledgements.
+    const restartId = previous?.endedReason === 'retried' && previous.report?.state === 'blocked' && !previous.startedAt
+      ? key('input', ticket.id, 'restart', previous.id) : undefined
+    const recovery = restartId && pending?.undelivered.includes(restartId)
+      ? pending.inputs.find(input => input.id === restartId && input.kind === 'text') : undefined
+    const retried = previous?.endedReason === 'retried'
+      ? { note: RETRIED, ...(recovery && { recovery_note: inputMessage(recovery) }) } : {}
     const assignmentText = ticket.execution?.assignment ?? ''
     const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
     const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
     const execution = this.host.workspaceContext?.(ticket)
-    const context = execution ? { execution: { ...execution, ...(handoff?.length ? { handoff } : {}) } } : {}
+    const context = execution ? { execution: { ...execution,
+      ...(mount.managed && { repo: 'repo', repositories: mount.repositories ?? ['repo'] }),
+      ...(handoff?.length ? { handoff } : {}) } } : {}
     const continuation = assignment.continuation ? { remaining_work: capped(assignment.continuation.instructions, ASSIGNMENT_CHARS,
       `ticket/${ticket.id}/continuation/${assignment.id}`), review_id: assignment.continuation.reviewId,
       evidence: `ticket/${ticket.id}/assignments` } : {}
@@ -830,6 +1054,15 @@ export class DshExecutor implements Executor {
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
         ...(batch.length ? { batch } : {}), ...context, ...retried, ...continuation })
     const requestId = assignmentRequestId(ticket, assignment)
+    let acknowledged = false
+    const accepted = () => {
+      if (recovery) this.host.store.atomic(() => {
+        this.host.engine.assignmentStarted(ticket.id, assignment.id)
+        this.host.engine.inputsDelivered(ticket.id, assignment.id, [recovery.id])
+      })
+      else this.host.engine.assignmentStarted(ticket.id, assignment.id)
+      acknowledged = true
+    }
     let rejected = false
     try {
       await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
@@ -837,12 +1070,16 @@ export class DshExecutor implements Executor {
           if (!current()) throw new Error('Launch authorization changed before worker delivery')
           try { verifyHandoff?.() } catch (error) { rejected = true; throw error }
         },
-        () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
+        accepted)
     } catch (error) {
       if (rejected) await deliveryFailure()
       throw error
     }
-    this.host.engine.assignmentStarted(ticket.id, assignment.id)
+    // Replayed delivery receipts may resolve without a new callback.
+    if (!acknowledged) {
+      if (recovery && !await this.host.sessions.holds(sessionId, requestId)) throw new Later('Waiting for the recovery launch receipt')
+      accepted()
+    }
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
   private ticketOf(agent: NativeSession): Ticket | undefined {
@@ -893,7 +1130,7 @@ export class DshExecutor implements Executor {
           const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && runningAssignment(ticket)
           if (ticket && assignment && !this.reconciling.has(assignment.id) && this.host.localTicket?.(ticket) !== false) {
             this.settling.get(ticketId)?.abort()
-            this.host.engine.turnEnded(ticketId, assignment.id, true)
+            this.userCancelled(ticket, assignment)
           }
         }
         if (entry.type === 'assistant/message' && ticketId !== undefined && !this.host.closing()) {
@@ -940,6 +1177,8 @@ export class DshExecutor implements Executor {
   dispose(): void {
     for (const look of this.settling.values()) look.abort()
     this.settling.clear()
+    for (const { collect } of this.left.values()) collect.abort()
+    this.left.clear()
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
@@ -1159,25 +1398,133 @@ export class DshExecutor implements Executor {
     this.timers.add(timer)
   }
   /**
-   * A worker that handed off to a person frees its slot: its subagents stop, and its shell jobs, such as a server for the
-   * person, are left to the person until the Assignment ends. They hold no slot and run past any limit; their ends are
-   * collected, so none wakes the worker outside a slot, and the worker reads of each at its next turn.
+   * Handoff frees worker concurrency and stops subagents. A preview can keep its checkout until the job or
+   * assignment ends. Collecting each result prevents it from waking the worker outside a worker slot.
    */
-  private handOff(ticketId: string, agent: NativeSession): void {
-    this.track(ticketId, this.native.stopSubagents(agent.id, true))
-    const left = this.left.get(ticketId) ?? { jobs: new Set<string>(), collect: new AbortController() }
+  private handOff(ticketId: string, agent: NativeSession, assignment: Assignment): void {
+    this.watchHandoffJobs(ticketId, agent, assignment, true)
+  }
+  /** Treat a synchronous native-port error as the same retryable failure as an IPC rejection. */
+  private async stopHandoffSubagents(sessionId: string): Promise<void> {
+    await this.native.stopSubagents(sessionId, true)
+  }
+  private emitShellEvidence(sessionId: string, requestId: string, note: string, summary: string): Promise<void> {
+    const { sessions } = this.host
+    return sessions.injectShellEvidence
+      ? sessions.injectShellEvidence(sessionId, requestId, note, summary)
+      : sessions.prompt(sessionId, requestId, note, { inject: summary })
+  }
+  private watchHandoffJobs(ticketId: string, agent: NativeSession, assignment: Assignment, handoff = false): void {
+    const left = this.left.get(ticketId) ?? {
+      jobs: new Set<string>(), collect: new AbortController(), scanning: false, assignment, stop: undefined,
+    }
+    const stopSubagents = () => {
+      const stop = this.stopHandoffSubagents(agent.id)
+      this.track(ticketId, stop)
+      return stop
+    }
+    left.assignment = assignment
+    if (handoff) left.stop = stopSubagents()
     this.left.set(ticketId, left)
-    void this.background(this.native.runningJobs(agent.id, left.jobs).then(jobs => {
-      for (const job of jobs) {
-        if (left.collect.signal.aborted || this.left.get(ticketId) !== left) return
-        left.jobs.add(job.id)
-        void this.background(this.native.collectJob(agent.id, job, left.collect.signal).then(async ended => {
-          if (!ended) return
-          const note = `Your background job ${ended.name} ended: ${ended.status}.`
-          await this.host.sessions.prompt(agent.id, `ended:${job.id}`, note, { inject: 'Background job ended' })
-        }))
+    if (left.scanning) return
+    const retire = () => {
+      if (!left.scanning && !left.jobs.size && this.left.get(ticketId) === left) this.left.delete(ticketId)
+    }
+    const active = () => !left.collect.signal.aborted && !this.host.closing() && this.left.get(ticketId) === left
+    const collect = async (job: { id: string; name: string }, retry = 0): Promise<void> => {
+      if (!active() || !left.jobs.has(job.id)) return
+      let ended: Awaited<ReturnType<ExecutorNativePort['collectJob']>>
+      if (retry <= JOB_WAIT_RETRIES_MS.length) {
+        // A failed native wait may reject over IPC or resolve without a result locally.
+        try { ended = await this.native.collectJob(agent.id, job, left.collect.signal) }
+        catch { ended = undefined }
       }
-    }))
+      if (!active()) return
+      if (!ended) {
+        // Query the entire live list, including the IDs normally excluded from idle checks.
+        // Never infer a job has ended from a transport failure.
+        const recheck = () => this.after(JOB_WAIT_RETRIES_MS[retry] ?? SLOT_WAIT_MS,
+          () => { if (active()) void this.background(collect(job, retry + 1)) })
+        try {
+          const jobs = await until(this.native.runningJobs(agent.id), left.collect.signal, SHUTDOWN_STOP_MS)
+          if (!active()) return
+          if (!jobs || jobs.some(current => current.id === job.id)) return recheck()
+        } catch (error) {
+          if (active()) recheck()
+          throw error
+        }
+      }
+      left.jobs.delete(job.id)
+      if (!left.jobs.size && !left.scanning) {
+        if (this.workspaces.has(ticketId)) startScan()
+        else retire()
+      }
+      // A tracked native shell publishes its own producer-confirmed result
+      // (including exit code) on the next actual step. Do not echo it here.
+      if (!ended || 'shellEvidence' in ended && ended.shellEvidence === true) return
+      const status = ['completed', 'failed', 'killed'].includes(ended.status) ? ended.status : 'unknown'
+      const note = `Your background job ${jobEvidenceName(job)} ended: ${status}.`
+      await this.emitShellEvidence(agent.id, `ended:${job.id}`, note, 'Background job ended')
+    }
+    // Keep the owner visible to lifecycle drains through the stop and the release.
+    // A rejected stop needs a new native request, while a confirmed one is reusable.
+    const startScan = () => {
+      const observed = left.assignment, workspace = this.workspaces.get(ticketId)
+      left.scanning = true
+      const scan = async (retry: number): Promise<void> => {
+        if (!active()) return
+        const recheck = () => this.after(JOB_WAIT_RETRIES_MS[retry] ?? SLOT_WAIT_MS,
+          () => { if (active()) void this.background(scan(retry + 1)) })
+        try {
+          if (left.assignment !== observed) return startScan()
+          if (!left.stop && this.native.current(agent.id)?.status !== 'idle') return recheck()
+          const stop = left.stop ??= stopSubagents()
+          try { await stop }
+          catch (error) {
+            if (left.stop === stop) left.stop = undefined
+            throw error
+          }
+          if (!active()) return
+          if (left.assignment !== observed || left.stop !== stop) return startScan()
+          const jobs = await until(this.native.runningJobs(agent.id, left.jobs), left.collect.signal, SHUTDOWN_STOP_MS)
+          if (!active()) return
+          if (!jobs) return recheck()
+          for (const job of jobs) {
+            if (left.jobs.has(job.id)) continue
+            left.jobs.add(job.id)
+            void this.background(collect(job))
+          }
+          if (!left.jobs.size && workspace?.result?.managed) {
+            const pending = await this.shellPending(agent.id, left.collect.signal)
+            if (!active()) return
+            if (pending) return recheck()
+          }
+          if (left.assignment !== observed || left.stop !== stop) return startScan()
+          if (!left.jobs.size && workspace?.result?.managed && workspace.assignment.id === observed.id
+            && this.workspaces.get(ticketId) === workspace) {
+            const ticket = this.host.store.tickets.get(ticketId)
+            const current = ticket && runningAssignment(ticket)
+            if (ticket && liveTicket(ticket) && current?.id === observed.id) {
+              // A newer turn owns the checkout until its own idle observation.
+              if (ticket.undelivered.length || current.execution?.revision !== observed.execution?.revision
+                || current.execution?.disposition === 'queued' || this.native.current(agent.id)?.status !== 'idle') return recheck()
+              const release = this.releaseWorkspace(ticket, observed)
+              this.track(ticketId, release)
+              await release
+              if (!active()) return
+              if (left.assignment !== observed || left.stop !== stop) return startScan()
+            }
+          }
+        } catch (error) {
+          if (active()) recheck()
+          throw error
+        }
+        left.scanning = false
+        retire()
+      }
+      void this.background(scan(0))
+    }
+    startScan()
   }
   private async workerIdle(ticket: Ticket, idle: Assignment, agent: NativeSession): Promise<void> {
     const { engine, store, lifetime } = this.host
@@ -1212,7 +1559,7 @@ export class DshExecutor implements Executor {
       const handedOff = (report?.state === 'ready' || !!before.attention && !before.attention.answeredBy) && !since || waitsForPerson(before)
       if (handedOff && !(report && person && person > report.at)) {
         engine.turnEnded(ticket.id, idle.id)
-        this.handOff(ticket.id, agent)
+        this.handOff(ticket.id, agent, idle)
         return
       }
       const limit = new AbortController(), left = this.left.get(ticket.id)?.jobs
@@ -1237,13 +1584,13 @@ export class DshExecutor implements Executor {
       let stopped = ''
       if (!quiet) {
         const minutes = BACKGROUND_LIMIT_MS / 60_000
-        const jobs = (await this.native.runningJobs(agent.id, left)).map(job => job.name)
+        const jobs = (await this.native.runningJobs(agent.id, left)).map(jobEvidenceName)
         if (!fresh()) return
         if (jobs.length) {
           await this.native.killJobs(agent.id, 'The job ran past its limit', left)
           if (!fresh()) return
           const note = `Your background jobs ran ${minutes} minutes after your turn ended and were killed: ${jobs.join(', ')}.`
-          await this.host.sessions.prompt(agent.id, `killed:${jobs.join(',')}`, note, { inject: 'Background jobs killed' })
+          await this.emitShellEvidence(agent.id, `killed:${jobs.join(',')}`, note, 'Background jobs killed')
           if (!fresh()) return
         }
         stopped = jobs.length ? `Background jobs ran ${minutes} minutes after the worker's turn ended and were killed: ${jobs.join(', ')}.`
@@ -1255,7 +1602,7 @@ export class DshExecutor implements Executor {
       if (!fresh()) return
       const boundary = events.findLast(event => event.type === 'turn/end' || event.type === 'turn/start' || event.type === 'user/message')
       if (boundary?.type === 'turn/end' && boundary.data.reason.kind === 'aborted' && boundary.data.reason.reason.kind === 'user') {
-        engine.turnEnded(ticket.id, idle.id, true)
+        this.userCancelled(ticket, idle)
         return
       }
       const last = events.slice(events.findLastIndex(event => event.type === 'turn/start' || event.type === 'user/message') + 1)
@@ -1283,6 +1630,10 @@ export class DshExecutor implements Executor {
         const updated = engine.workerQuiet(ticket.id, idle.id, idle.execution?.revision ?? 0)
         if (!updated) return
         const assignment = runningAssignment(updated)!
+        if (assignment.execution?.disposition === 'waiting' || assignment.execution?.disposition === 'handoff')
+          store.afterCommit(() => {
+            if (this.workspaces.get(ticket.id)?.result?.managed) this.watchHandoffJobs(ticket.id, agent, assignment)
+          })
         if (assignment.report?.state === 'blocked' && assignment.execution?.disposition === 'handoff') {
           if (!engine.pendingReview(updated)) queueReport(this.host, updated, resultRelay(updated, 'blocked', assignment.report.summary))
         } else {

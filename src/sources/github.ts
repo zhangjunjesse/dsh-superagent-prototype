@@ -9,9 +9,9 @@ import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddres
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
-import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
+import { observePull, pollSecondaryPulls, pullsOf, readPull, type Pull, type PullContext } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
-import { KV } from '../kv.ts'
+import { KV, family } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
@@ -110,38 +110,79 @@ export const githubKind: SourceKind<GithubConfig> = {
 export const name = 'dsh-superagent-github'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
+  install(ctx)
+}
+
+/** Available only on the business owner's private process channel. */
+export interface GithubNotificationPeer {
+  handlers: Record<string, (input: unknown) => Promise<unknown>>
+  call(method: 'githubNotifications.mode' | 'workspace.recordOrigin', input: object, timeoutMs: number): Promise<unknown>
+}
+
+export function processSource(peer: GithubNotificationPeer) {
+  return { name, inject, apply: (ctx: Context) => install(ctx, peer) }
+}
+
+function install(ctx: Context, peer?: GithubNotificationPeer): void {
   ctx.effect(() => ctx.orchestrator.sources.register(githubKind), 'github: source kind')
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, githubKind)
     const controller = new AbortController()
+    const { signal } = controller
+    // Run host deliveries and local thread scans in sequence. Both update the
+    // same Issue cursor, and an interrupted read must not move it forward.
+    let pending = Promise.resolve()
+    function serial<T>(work: () => Promise<T>) {
+      const result = pending.then(work)
+      pending = result.then(() => {}, () => {})
+      return result
+    }
+    const deliver = (input: unknown) => serial(() => deliverGithubNotification(source, input, signal))
+    if (peer) {
+      if (Object.hasOwn(peer.handlers, 'deliverGithubNotification')) throw new Error('GitHub 通知接收已开启。')
+      peer.handlers.deliverGithubNotification = deliver
+    }
     // Unhandled rejections terminate the DSH process, so a failure escaping the polling loop is reported as source health instead.
-    const running = watch(source, controller.signal)
+    const running = watch(source, signal, inbox => serial(async () => {
+      // The enabled process peer already refreshes secondary PRs while negotiating
+      // inbox ownership. Never activate that inbox to service project follows.
+      const hostManagedGithubNotifications = inbox && !!peer && await peer.call('githubNotifications.mode', {}, 5000) === true
+      return pollRound(source, signal, hostManagedGithubNotifications)
+    }))
       .catch((error: unknown) => { source.report('github', { state: 'error', detail: String(error) }) })
-    return async () => { controller.abort(); await running }
+    return async () => {
+      if (peer?.handlers.deliverGithubNotification === deliver) delete peer.handlers.deliverGithubNotification
+      controller.abort()
+      await Promise.all([running, pending])
+    }
   })
 }
 /** Returns an error health once `failures` consecutive polls fail, or undefined so a single network interruption stays quiet. */
 export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
   return failures >= threshold ? health('error', 'pollFailures', { count: String(failures), error: String(error) }) : undefined
 }
-async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+async function watch(ctx: PullContext, signal: AbortSignal, poll: (inbox: boolean) => Promise<number>): Promise<void> {
   let interval = 60
   let failures = 0
   await ctx.ready
-  // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
-  if (!ctx.configured() || !ctx.deployment.github) { ctx.report('github', health('paused', 'setupPending')); return }
   while (!signal.aborted) {
-    const config = ctx.config<GithubConfig>(SOURCE)
+    const configured = ctx.configured() && !!ctx.deployment.github
+    const config = configured ? ctx.config<GithubConfig>(SOURCE) : undefined
+    if (!config) {
+      ctx.report('github', health('paused', configured ? 'sourceOff' : 'setupPending'))
+      // Standalone setup restarts the source. A project reader, however, can
+      // acquire its first PR after startup, without changing inbox settings.
+      if (!configured && !ctx.readRepositoryPull) return
+    }
     try {
-      if (config) interval = await pollRound(ctx, signal)
-      else ctx.report('github', health('paused', 'sourceOff'))
+      if (config || ctx.readRepositoryPull) interval = await poll(!!config)
       failures = 0
     } catch (error) {
       failures += 1
       const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
       if (!signal.aborted && failed) ctx.report('github', failed)
     }
-    await pause(Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
+    await pause(Math.max(interval, config?.pollSeconds ?? 60) * 1000, signal)
   }
 }
 interface Round {
@@ -277,10 +318,14 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
  * (24h+) threads are recorded only on the thread and in health detail.
  * @returns the polling interval requested by GitHub, in seconds.
  */
-export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<number> {
-  if (!ctx.deployment.github) throw new CliError('The GitHub Source has no configured repository and account')
+export async function pollRound(ctx: PullContext, signal?: AbortSignal, hostManagedGithubNotifications = false): Promise<number> {
+  if (!ctx.configured() || !ctx.deployment.github || !ctx.config(SOURCE)) {
+    if (ctx.readRepositoryPull) await pollSecondaryPulls(ctx, signal)
+    return 60
+  }
   const round = newRound(signal)
-  const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
+  const notified = hostManagedGithubNotifications ? { value: { count: 0, interval: 60 } }
+    : await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   await pollRepository(ctx, round)
   await pollTicketPulls(ctx, signal, round)
   await pollThreads(ctx, signal, round)
@@ -295,6 +340,53 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${interval}s${dropped}`, at: round.started })
   return interval
 }
+const HostNotification = z.strictObject({
+  accountLogin: z.string().min(1), repoSlug: z.string().min(1), since: z.number().int().nonnegative(),
+  notificationId: z.string().regex(/^\d+$/), updatedAt: z.number().int().nonnegative(),
+  subjectType: z.string().min(1), subjectNumber: z.number().int().positive().safe().nullable(),
+})
+const lastAccepted = family<string, [string, string, string]>('github-host-notification:')
+type NotificationResult = { ok: true } | { ok: false; permanent?: boolean; error?: string }
+
+/** Resolve the subject using the configured account. Only the normal GitHub
+ * source can create a Trigger. No actor, URL or message is accepted via IPC. */
+export async function deliverGithubNotification(ctx: SourceContext, input: unknown, signal?: AbortSignal): Promise<NotificationResult> {
+  const parsed = HostNotification.safeParse(input)
+  if (!parsed.success) return { ok: false, permanent: true, error: 'GitHub 通知格式有误。' }
+  try { return await receiveGithubNotification(ctx, parsed.data, signal) }
+  catch { return { ok: false, error: '暂时无法保存 GitHub 通知，请稍后重试。' } }
+}
+
+async function receiveGithubNotification(ctx: SourceContext, item: z.infer<typeof HostNotification>, signal?: AbortSignal): Promise<NotificationResult> {
+  await ctx.ready
+  const active = () => !signal?.aborted && ctx.configured() && !!ctx.deployment.github &&
+    sameName(ctx.deployment.github.login, item.accountLogin) && sameName(ctx.deployment.repository, item.repoSlug) &&
+    sameName(ctx.config<GithubConfig>(SOURCE)?.repository ?? '', item.repoSlug)
+  if (!active()) return { ok: false }
+  const receipt = lastAccepted(item.accountLogin, item.repoSlug, item.notificationId)
+  const identity = key(JSON.stringify(item))
+  if (ctx.state.get(receipt) === identity) return { ok: true }
+  const number = item.subjectNumber
+  if (number !== null && ['Issue', 'PullRequest'].includes(item.subjectType)) {
+    const round = newRound(signal)
+    const previous = ctx.state.get(KV.github.cursor(number))
+    const since = new Date(Math.max(item.since, previous ? Date.parse(previous) : 0)).toISOString()
+    try { await readNotified(ctx, round, number, { since, pr: item.subjectType === 'PullRequest' }) }
+    catch (error) {
+      if (!active()) return { ok: false }
+      failed(ctx, round, number, error)
+      return deleted(error) ? { ok: false, permanent: true, error: 'GitHub 已删除这条讨论。' }
+        : { ok: false, error: '暂时无法读取 GitHub 讨论，请稍后重试。' }
+    }
+  }
+  if (!active()) return { ok: false }
+  // The source already awaited Engine.receive for each trigger. Keep this
+  // durable receipt even for ignored subjects, so a
+  // dropped IPC acknowledgement can be retried without a second GitHub read.
+  ctx.state.set(receipt, identity)
+  return { ok: true }
+}
+
 /** Reads notifications since the cursor and each Issue or PR they name, advancing the cursor atomically with the retry map for failed reads; deleted (410) Issues are dropped once their error is recorded. */
 async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ count: number; interval: number }> {
   const { state } = ctx

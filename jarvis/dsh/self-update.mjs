@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs, {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
@@ -6,12 +6,13 @@ import fs, {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { lockSync } from 'proper-lockfile';
+import { pruneDependencyStore, verifyDependencyLease } from './dependency-store.mjs';
 import {
   acquireLock, defaultIsPidAlive, inspectState, psField, redactTokens, resolveNode24Executable,
   startSecond, startService, stopService, verifyNode24Executable,
@@ -21,6 +22,8 @@ export { resolveNode24Executable, verifyNode24Executable };
 
 export const SELF_UPDATE_DIR_NAME = 'self-update';
 export const UPDATER_PROTECTED_FILES = Object.freeze([
+  'jarvis/dsh/dependency-store.mjs', 'jarvis/dsh/server-log-filter.mjs',
+  'jarvis/dsh/model-discovery.mjs', 'jarvis/operation-logs/redact.mjs', 'jarvis/vault.mjs',
   'jarvis/dsh/self-update.mjs', 'jarvis/dsh/self-update-stage.mjs', 'jarvis/dsh/self-update-worker.mjs',
   'jarvis/dsh/self-update-service.mjs', 'jarvis/dsh/macos-control.mjs', 'jarvis/dsh/launch-local.mjs',
   'jarvis/dsh/setup-local.mjs', 'jarvis/dsh/local-shutdown.mjs', 'scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs',
@@ -369,6 +372,7 @@ export function registerStagedRelease(homePath, manifest) {
     const duplicate = state.staged.find(item => item.commit === manifest.commit && item.integritySha256 === manifest.integritySha256);
     if (duplicate) {
       let reusable = duplicate.stagedFromReleaseId === manifest.stagedFromReleaseId &&
+        duplicate.dependencyKey === manifest.dependencyKey &&
         Object.entries(manifest.checks ?? {}).every(([key, value]) =>
           ![true, 'passed'].includes(value) || duplicate.checks?.[key] === value);
       if (reusable) {
@@ -395,6 +399,7 @@ function checkRelease(homePath, release) {
   } else {
     localPath(homePath, release.snapshotPath);
     verifySnapshotIntegrity(release.snapshotPath, release.integritySha256);
+    verifyDependencyLease(resolveSelfUpdatePaths(homePath).rootDir, release);
   }
 }
 
@@ -652,12 +657,17 @@ export function resolveRuntimePaths(homePath, configHome = homePath) {
   const { jarvis: config = { stateDir: join(home, 'jarvis-state') }, gateway } = profileConfig(configHome, profile, launch);
   const stateDir = checkedDir(home, config.stateDir);
   const rootDir = checkedDir(home, config.systemManagement?.rootDir ?? join(stateDir, 'superjarvis'));
-  // Match the host's data root. A profile must not roll back a separate
-  // machine-wide store that may be serving other profiles.
-  const hub = resolve(config.workspaceHub?.dataRoot || config.dataRoot ||
-    process.env.SUPERJARVIS_DATA_DIR || join(homedir(), '.superjarvis'));
+  const explicit = config.workspaceHub?.dataRoot || config.dataRoot;
+  const configured = explicit || process.env.SUPERJARVIS_DATA_DIR;
+  const hub = resolve(configured || join(homedir(), '.superjarvis'));
+  // Old installations without the workspace component do not own the
+  // machine-wide default. Never infer that authority just from HOME.
+  const installed = existsSync(join(packageLink(home, profile), 'jarvis/workspace-hub/index.mjs'));
+  const separate = !inside(home, hub) && !externalHubInProfile(home, { stateDir, rootDir }, hub);
+  const shared = separate && (installed || explicit || (configured && stat(join(hub, 'hub.sqlite'))));
   return { profile, stateDir, rootDir,
     ...(inside(home, hub) && { workspaceHubDir: checkedDir(home, hub) }),
+    ...(shared && { sharedHubDir: checkedDir(home, hub) }),
     ...(externalHubInProfile(home, { stateDir, rootDir }, hub) && { externalHubDir: checkedDir(home, hub) }),
     ...(gateway && { gatewayStateDir: checkedDir(home, gateway.stateDir) }),
     ...(config.workspace && { workspace: config.workspace }) };
@@ -668,6 +678,7 @@ export function sameRuntimePaths(a, b, { legacyBackup = false } = {}) {
   // (including moving the hub out of the profile) still stop an update.
   return a.profile === b.profile && a.stateDir === b.stateDir && a.rootDir === b.rootDir &&
     a.gatewayStateDir === b.gatewayStateDir && a.workspace === b.workspace &&
+    (a.sharedHubDir === b.sharedHubDir || (legacyBackup && !Object.hasOwn(b, 'sharedHubDir'))) &&
     (a.workspaceHubDir === b.workspaceHubDir || (legacyBackup && !Object.hasOwn(b, 'workspaceHubDir')) ||
       (Object.hasOwn(b, 'restoreHubDir') && b.restoreHubDir === (a.workspaceHubDir ?? null)));
 }
@@ -809,7 +820,7 @@ function hasWriterLock(paths, savedWorkspaces, held) {
     } catch { return true; }
     return !!stat(file);
   }
-  if ([rootDir, stateDir, gatewayStateDir, paths.workspaceHubDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]
+  if ([rootDir, stateDir, gatewayStateDir, paths.workspaceHubDir, paths.sharedHubDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]
     .some(dir => dir && locked(dir))) return true;
   const skip = workspaceExclusions(paths, savedWorkspaces);
   function migrating(dir) {
@@ -870,7 +881,22 @@ function maintainStorageLocks({ stores, signal }) {
       const lock = store + '.lock';
       owned.set(lock, lstatSync(lock).ino);
     }
-    parentPort.once('message', () => close(2));
+    parentPort.on('message', async message => {
+      if (message === 'release') return close(2);
+      const { source, destination, done } = message;
+      let db, result = -1;
+      try {
+        db = new DatabaseSync(source);
+        // SQLite BACKUP keeps implicit row IDs and all committed WAL pages.
+        await backup(db, destination);
+        result = 1;
+      } catch { /* Report a failed copy to the synchronous caller. */ }
+      finally {
+        try { db?.close(); } catch { result = -1; }
+        Atomics.store(done, 0, result);
+        Atomics.notify(done, 0);
+      }
+    });
     notify(1);
   } catch { close(-1); }
 }
@@ -883,6 +909,7 @@ function storageDirectories(paths, savedWorkspaces, targets, savedConfig) {
   const stores = new Set([stateDir, rootDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]);
   if (gatewayStateDir) stores.add(gatewayStateDir);
   if (paths.workspaceHubDir) stores.add(paths.workspaceHubDir);
+  if (paths.sharedHubDir) stores.add(paths.sharedHubDir);
   const instances = join(rootDir, 'instances'), adoption = join(rootDir, 'adoption');
   const add = dir => { if (!skip(dir)) stores.add(dir); };
   for (const config of [readJson(localPath(rootDir, 'system-config.json'), {}), savedConfig]) {
@@ -969,6 +996,16 @@ export function acquireStorageLocks(homePath, paths = resolveRuntimePaths(homePa
       check(release);
       if (discover().some(dir => !locks.has(dir))) throw failure();
     };
+    release.backupDatabase = (source, destination) => {
+      const done = new Int32Array(new SharedArrayBuffer(4));
+      owner.postMessage({ source, destination, done });
+      const deadline = Date.now() + 300_000;
+      while (Atomics.wait(done, 0, 0, 1000) === 'timed-out') {
+        release.assertHeld();
+        if (Date.now() > deadline) throw writerError('备份工作区数据库超时，已停止更新。');
+      }
+      if (Atomics.load(done, 0) !== 1) throw new Error('无法备份工作区数据库，请先检查 hub.sqlite。');
+    };
     release.check();
     return release;
   } catch (error) { release(); throw error; }
@@ -1051,6 +1088,12 @@ function backupLayout(homePath, paths, savedWorkspaces = [], { legacyBackup = fa
   const inWorkspace = workspaceExclusions(paths, savedWorkspaces);
   const directories = new Set([paths.rootDir, paths.stateDir]);
   const hub = paths.workspaceHubDir;
+  // A separate data root grants access to this database only. Never scan
+  // other profiles, Git mirrors, dependency caches or unrelated task files.
+  const separateHub = !legacyBackup && paths.sharedHubDir && checkedDir(home, paths.sharedHubDir);
+  const hubPath = !legacyBackup && (hub ? relative(home, join(hub, 'hub.sqlite')).split(sep).join('/')
+    : separateHub ? '@external/hub/hub.sqlite' : null);
+  if (separateHub && inWorkspace(separateHub)) throw new Error('共享数据库与工作目录重叠，无法确认备份范围。');
   const sharedState = directories.has(hub);
   if (hub) directories.add(hub);
   if (legacyBackup) for (const dir of legacyHubDirs) if (inside(home, dir)) directories.add(dir);
@@ -1144,6 +1187,9 @@ function backupLayout(homePath, paths, savedWorkspaces = [], { legacyBackup = fa
     if (typeof path !== 'string' || /[\\\0]/.test(path) ||
         path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('备份清单包含无效的路径。');
     if (config.includes(path)) return localPath(home, path);
+    if (separateHub && /^@external\/hub\/hub\.sqlite(?:-(?:wal|shm|journal))?$/.test(path)) {
+      return localPath(separateHub, basename(path));
+    }
     for (const [file, canonical] of gatewayFiles) {
       // Older backups may use the path relative to the profile home.
       if (path === canonical || (inside(home, file) && path === relative(home, file).split(sep).join('/'))) {
@@ -1165,6 +1211,13 @@ function backupLayout(homePath, paths, savedWorkspaces = [], { legacyBackup = fa
       const file = target(path);
       return file && stat(file)?.isFile();
     });
+    if (separateHub) for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const file = hubPath + suffix;
+      const info = stat(target(file));
+      if (!info) continue;
+      if (!info.isFile() || info.nlink !== 1) throw writerError('共享数据库的位置已改变，请检查数据目录。');
+      files.push(file);
+    }
     function visit(root, subdir = '') {
       const dir = subdir ? localPath(root.dir, subdir) : root.dir;
       if (!existsSync(dir)) return;
@@ -1182,7 +1235,7 @@ function backupLayout(homePath, paths, savedWorkspaces = [], { legacyBackup = fa
     for (const root of roots) if (!outsideBackup(root, '')) visit(root);
     return files.sort();
   }
-  return { target, list, configPath };
+  return { target, list, configPath, hubPath };
 }
 
 function cloneFile(file, destination) {
@@ -1197,7 +1250,65 @@ function cloneFile(file, destination) {
 }
 
 function orphanSidecar(path, files) {
-  return /\.sqlite-(wal|shm)$/i.test(path) && !files.has(path.slice(0, -4));
+  return /\.sqlite-(wal|shm|journal)$/i.test(path) && !files.has(path.slice(0, path.lastIndexOf('-')));
+}
+
+function assertHubClosed(file) {
+  // SQLite WAL permits another reader during a write. File replacement must
+  // also rule out open readers that could later write to the previous inode.
+  const busy = () => writerError('无法确认共享数据库已经关闭，请先退出其他正在使用它的服务。');
+  if (process.platform === 'win32') {
+    const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const probe = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; [IO.File]::Open($env:SJ_HUB_FILE,'Open','Read','None').Dispose()"], {
+      timeout: 15_000, windowsHide: true, stdio: 'ignore', env: { ...process.env, SJ_HUB_FILE: file },
+    });
+    if (probe.error || probe.status !== 0) throw busy();
+  } else {
+    const probe = spawnSync('lsof', ['-nP', '-Fp', '--', file], {
+      timeout: 15_000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (probe.error || probe.status !== 1 || probe.stdout?.trim() || probe.stderr?.trim()) throw busy();
+  }
+}
+
+export function assertHubOwnership(paths, { cold = false } = {}) {
+  if (!paths.sharedHubDir) return;
+  const file = localPath(paths.sharedHubDir, 'hub.sqlite');
+  const info = stat(file);
+  if (!info) return;
+  if (!info.isFile() || info.nlink !== 1) throw writerError('共享数据库的位置已改变，请检查数据目录。');
+  if (cold) assertHubClosed(file);
+  // A cold shared store can still contain data owned by a different profile.
+  // Match JarvisRuntime's profile ID, including its canonical database path.
+  const daily = localPath(paths.stateDir, 'jarvis-dsh.sqlite');
+  const profile = 'profile-' + sha256(JSON.stringify(existsSync(daily) ? realpathSync(daily) : resolve(daily))).slice(0, 32) + '.';
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    for (const table of ['workspace_owners', 'workspace_slot_owners']) {
+      if (db.prepare('SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?').get('table', table) &&
+          db.prepare(`SELECT 1 FROM ${table} WHERE profile IS NOT ? LIMIT 1`).get(profile)) {
+        throw writerError('其他工作区也在使用这份数据库，无法单独恢复当前工作区。');
+      }
+    }
+  } finally { db.close(); }
+}
+
+function copyHubDatabase(layout, temp, files, release) {
+  const path = layout.hubPath;
+  if (!path) return;
+  if (!files.has(path)) return { path, present: false };
+  const source = join(temp, path), destination = source + '.' + randomUUID() + '.backup';
+  // Run SQLite on the hash-checked private group, including a possible WAL,
+  // rather than checkpointing or creating sidecars in the live database.
+  release.backupDatabase(source, destination);
+  chmodSync(destination, 0o600);
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    files.delete(path + suffix);
+    rmSync(source + suffix, { force: true });
+  }
+  renameSync(destination, source);
+  return { path, present: true, method: 'sqlite-backup' };
 }
 
 export function createPrecisionBackup(homePath, backupId, {
@@ -1216,7 +1327,11 @@ export function createPrecisionBackup(homePath, backupId, {
   const release = acquireStorageLocks(homePath, paths, { isPidAlive, trackedPids, savedWorkspaces: workspaceDirs });
   try {
     mkdirSync(temp, { recursive: true, mode: 0o700 });
+    assertHubOwnership(paths, { cold: true });
     const selected = new Set(layout.list());
+    if (layout.hubPath && !!stat(layout.target(layout.hubPath)) !== selected.has(layout.hubPath)) {
+      throw new Error('工作区数据库不在备份范围内，已停止更新。');
+    }
     for (const path of selected) {
       if (orphanSidecar(path, selected)) throw new Error('缺少与附属文件对应的数据库，已停止备份：' + path);
     }
@@ -1227,6 +1342,13 @@ export function createPrecisionBackup(homePath, backupId, {
       if (size !== stat(source).size || hash !== fileHash(source)) throw new Error('备份时文件发生变化：' + path);
       return { path, size, sha256: hash };
     });
+    const workspaceHub = copyHubDatabase(layout, temp, selected, release);
+    const hub = workspaceHub?.present && files.find(row => row.path === workspaceHub.path);
+    if (hub) {
+      const file = join(temp, hub.path);
+      hub.size = stat(file).size;
+      hub.sha256 = fileHash(file);
+    }
     release.check();
     const copied = resolveRuntimePaths(homePath, temp);
     if (!sameRuntimePaths(paths, copied) || paths.externalHubDir !== copied.externalHubDir) throw new Error('备份时启动配置已改变。');
@@ -1237,7 +1359,8 @@ export function createPrecisionBackup(homePath, backupId, {
     const configPresence = Object.fromEntries(managedConfigs.map(name => [name, saved.has(layout.configPath(name))]));
     const runtimePaths = { ...paths };
     delete runtimePaths.restoreHubDir; // applies only to the selected rollback, never to this new backup
-    const manifest = { backupId, fromReleaseId, profile, runtimePaths, workspaceDirs, configPresence, createdAt: now(), files };
+    const manifest = { backupId, fromReleaseId, profile, runtimePaths, workspaceDirs, configPresence, backupVersion: 2,
+      workspaceHub, createdAt: now(), files: files.filter(row => selected.has(row.path)) };
     const file = join(temp, 'backup-manifest.json');
     writeJsonAtomic(file, manifest);
     writeFileSync(join(temp, 'backup-manifest.sha256'), fileHash(file), { flag: 'wx', flush: true, mode: 0o600 });
@@ -1279,7 +1402,9 @@ function readBackupManifest(homePath, backupId, externalHubDir) {
   if (!manifest.workspaceDirs && manifest.runtimePaths && paths.workspace) {
     manifest.runtimePaths.workspace ??= paths.workspace;
   }
-  const legacyBackup = !Object.hasOwn(manifest.runtimePaths ?? {}, 'workspaceHubDir');
+  const legacyBackup = !Object.hasOwn(manifest.runtimePaths ?? {}, 'workspaceHubDir') &&
+    !Object.hasOwn(manifest.runtimePaths ?? {}, 'sharedHubDir');
+  if (legacyBackup) delete paths.sharedHubDir;
   if (manifest.runtimePaths && !sameRuntimePaths(paths, manifest.runtimePaths, { legacyBackup })) {
     throw new Error('备份数据目录与原配置不一致。');
   }
@@ -1313,6 +1438,14 @@ function readBackupManifest(homePath, backupId, externalHubDir) {
     return dir;
   });
   const layout = backupLayout(homePath, paths, manifest.workspaceDirs, manifest);
+  if (manifest.workspaceHub || paths.sharedHubDir || manifest.backupVersion >= 2 && layout.hubPath) {
+    const hub = manifest.workspaceHub;
+    if (!hub || !layout.hubPath || hub.path !== layout.hubPath || hub.present !== records.has(hub.path) ||
+        (hub.present && hub.method !== 'sqlite-backup') ||
+        ['-wal', '-shm', '-journal'].some(suffix => records.has(layout.hubPath + suffix))) {
+      throw new Error('工作区数据库与备份清单不一致，请重新检查 hub.sqlite。');
+    }
+  }
   if (manifest.configPresence && managedConfigs.some(name =>
     manifest.configPresence[name] !== records.has(layout.configPath(name)))) {
     throw new Error('备份中的组织配置记录与文件清单不一致。');
@@ -1366,7 +1499,289 @@ function checkDatabases(layout, files, { preflight = false } = {}) {
   }
 }
 
-export function restorePrecisionBackup(homePath, backupId, { paths, isPidAlive, trackedPids, savedWorkspaces = [] } = {}) {
+// Identify records by schema, not by the filename of a particular installation.
+// Confirmations, revocations and recovery evidence can change without a new turn.
+const protectedHistory = new Map([
+  // Daily conversations, matters and the evidence behind the user's choices.
+  ['external_operations', '外部操作'], ['turns', '对话'], ['conversations', '对话'],
+  ['session_binding', '对话'], ['session_switches', '对话'],
+  ['release_approvals', '发布确认'], ['work_control_outbox', '事项操作及发布确认'], ['matter_authorizations', '授权'],
+  ['autonomy_grants', '授权'], ['autonomy_charges', '授权'], ['autonomy_pending', '授权'],
+  ['settings', '项目和事项等设置'], ['work_lineage', '项目和事项'], ['work_matter_links', '项目和事项'],
+  ['matter_decisions_projection', '事项决定'], ['worker_decision_events', '事项决定'], ['matter_decision_issues', '事项决定'],
+  ['matter_constraints', '原件和修改要求'], ['material_dispatches', '原件和修改要求'],
+  ['material_rule_replacements', '原件和修改要求'],
+  ['material_turn_blocks', '原件和修改要求'], ['material_turn_joins', '原件和修改要求'],
+  ['material_turn_cursors', '原件和修改要求'], ['matter_attestation_key', '原件和修改要求'],
+  ['material_reuse_proofs', '原件授权'], ['global_credentials', '账号授权'],
+
+  // The shared workspace holds the other half of material and repository access.
+  ['artifact_versions', '原件和成果'], ['material_grants', '原件授权'], ['material_constraint_bindings', '原件授权'],
+  ['material_work_bindings', '原件授权'], ['material_bound_projects', '原件授权'], ['material_copy_checkpoints', '原件复制'],
+  ['project_assets', '项目资料'], ['work_scopes', '项目和事项'], ['revisions', '项目成果'],
+  ['work_repo_grants', '仓库授权'], ['ticket_birth_grants', '仓库授权'], ['org_repo_policies', '仓库授权'],
+  ['credential_profiles', '账号授权'], ['project_repositories', '项目仓库'], ['workspace_registry_defaults', '项目仓库'],
+  ['workspace_owners', '工作区归属'], ['workspace_slot_owners', '工作区归属'], ['workspace_sources', '工作区来源'],
+  ['workspace_changes', '工作区修改'], ['workspace_operations', '工作区操作'], ['workspace_recovery', '工作区恢复'],
+  ['workspace_order_attestations', '工作区授权'], ['hub_operations', '工作区操作'], ['interrupted_operations', '工作区操作'],
+  ['workspace_code_handoffs', '代码交接'], ['workspace_finalizations', '项目成果'], ['candidate_publication', '项目成果'],
+  ['ticket_workspaces', '工作目录'], ['ticket_slot_links', '工作目录'], ['ticket_suspend_journal', '任务暂停'],
+  ['slot_leases', '工作目录恢复'], ['slot_checkpoints', '工作目录恢复'],
+  ['slot_checkpoint_intents', '工作目录恢复'], ['slot_file_baselines', '工作目录恢复'],
+  ['workspace_reclaims', '工作目录清理'], ['trash_queue', '工作目录清理'],
+  ['trash_frozen_modes', '工作目录清理'], ['trash_sink_entries', '工作目录清理'],
+  ['github_notification_subscribers', '仓库通知'], ['github_subscription_cursors', '仓库通知'],
+  ['github_notification_events', '仓库通知'], ['github_org_notifications', '仓库通知'],
+
+  // Organization and department journals prevent duplicate commands, replies
+  // and deliveries, including when the corresponding user turn is unchanged.
+  ['operations', '交办'], ['retired_matter_controls', '事项操作'], ['root_project_delegations', '项目交办'],
+  ['research_requests', '调研请求'], ['research_sources', '调研资料'], ['works', '交办'],
+  ['offline_source_exports', '交接资料'], ['pending_work_refs', '交办'], ['questions', '待确认问题'],
+  ['artifacts', '任务成果'], ['artifact_snapshots', '任务成果'], ['predecessors', '任务衔接'],
+  ['bridge_state', '对话衔接'], ['metadata', '对话衔接'], ['sessions', '对话'],
+  ['cancelled_autonomy', '授权'], ['commands', '交办'], ['worker_stop_intents', '任务停止'],
+  ['work_links', '交办'], ['targets', '交办'], ['events', '对话和任务进展'],
+  ['event_delivery_state', '消息发送'], ['held_failures', '消息发送'], ['source_messages', '消息来源'],
+  ['deliveries', '消息发送'], ['github_draft_reads', '仓库操作'],
+  ['trigger', '任务来源'], ['trigger_thread', '任务来源'], ['disposition', '任务处理'],
+  ['thread', '对话'], ['ticket', '任务'], ['decision', '事项决定'], ['outbox', '消息发送'],
+  ['effect', '任务操作'], ['kv', '任务和授权'], ['team_provisions', '部门创建'],
+  ['launch_revisions', '任务执行权限'], ['supply_attempts', '补交资料'], ['stops', '任务停止'],
+  ['attempts_v1', '仓库操作'], ['shell_attempts_v1', '命令执行'],
+
+  // The model test service keeps revocations in the daily store and the
+  // authorization, charge and cleanup records in a separate project ledger.
+  ['model_test_revocations', '模型测试授权'], ['grant_history', '模型测试授权'], ['audit', '模型测试授权'],
+  ['projects', '模型测试授权'], ['connections', '模型测试授权'], ['cleanup', '模型测试授权'],
+  ['jobs', '模型测试'], ['calls', '模型测试用量'],
+]);
+
+// A startup heartbeat, a rebuilt search index or a diagnostic log entry is
+// not a new user decision. In mixed tables compare only the relevant rows.
+const historyFilters = new Map([
+  ['settings', ['id', "id IN ('projects-matters','context-tags','dsh-session','dsh-tools','dsh-prompts','dsh-model','model')"]],
+  ['kv', ['key', "key <> 'schema' AND key NOT GLOB 'source-labels:*' AND key NOT GLOB 'process-department:readiness:*'"]],
+  ['metadata', ['key', "key = 'identity' OR key GLOB 'switch:*' OR key GLOB 'closed-question:*'"]],
+  ['bridge_state', ['key', "key = 'legacy_seen'"]],
+  ['slot_leases', ['status', "status = 'recovery-required'"]],
+  ['hub_operations', ['kind', "kind IN ('land','writeback','undo')"]],
+]);
+
+function historyConflict(name) {
+  return Object.assign(problem(409, `备份后的${protectedHistory.get(name)}记录已变化，已停止恢复并保留当前数据。请先核对记录。`),
+    { code: 'SELF_UPDATE_NEWER_RECORDS' });
+}
+
+function historyColumns(db, schema, name) {
+  return new Map(db.prepare(`PRAGMA ${schema}.table_info("${name}")`).all().map(column => [column.name, column]));
+}
+
+function historyDefault(name, column, bindings) {
+  if (column.dflt_value == null) return 'NULL';
+  // PRAGMA returns SQL, not a value. Let SQLite apply the original column
+  // affinity to a pre-existing row, isolated from both history databases.
+  const probe = new DatabaseSync(':memory:');
+  try {
+    probe.exec('CREATE TABLE sample(id); INSERT INTO sample VALUES (1)');
+    probe.prepare(`ALTER TABLE sample ADD COLUMN v "${column.type.replaceAll('"', '""')}" DEFAULT ${column.dflt_value}`).run();
+    const read = probe.prepare('SELECT v FROM sample');
+    read.setReadBigInts(true);
+    const parameter = '$default' + Object.keys(bindings).length;
+    bindings[parameter] = read.get().v;
+    return parameter;
+  } catch {
+    // A default that cannot be added to existing rows is not evidence of
+    // a deterministic startup migration.
+    throw historyConflict(name);
+  } finally { probe.close(); }
+}
+
+function materialHistoryJoin(db, fields, values) {
+  // Reconstruct startup solely from the backup. The live values must remain
+  // exactly as found, including a sequence or text reset after startup.
+  if (!values.has('turn_seq') || !values.has('raw_text') ||
+      !fields.has('user_message_id') || !fields.has('conversation_id')) return '';
+  const turns = historyColumns(db, 'saved', 'turns');
+  let join = '';
+  if (['id', 'seq', 'value'].every(field => turns.has(field))) {
+    const seq = values.get('turn_seq'), text = values.get('raw_text');
+    // Store updates both fields together when either is empty. Preserve
+    // complete rows and the original defaults when no user turn matches.
+    const fill = (original, source) =>
+      `CASE WHEN ${seq}=0 OR ${text}='' THEN coalesce(${source}, ${original}) ELSE ${original} END`;
+    values.set('turn_seq', fill(seq, 't.seq'));
+    values.set('raw_text', fill(text, "json_extract(t.value,'$.user')"));
+    join = ` LEFT JOIN saved.turns AS t ON t.id=j.user_message_id
+      AND json_extract(t.value,'$.conversationId')=j.conversation_id
+      AND json_extract(t.value,'$.source')='user' AND json_type(t.value,'$.user')='text'`;
+  }
+  // After chat cleanup Store.recoverMaterialWording uses the first occurrence
+  // of each still-active requirement, in its original order.
+  const rules = historyColumns(db, 'saved', 'matter_constraints');
+  if (fields.has('matter_id') && fields.has('matter_created_at') &&
+      ['matter_id', 'created_at', 'value'].every(field => rules.has(field))) {
+    const text = values.get('raw_text');
+    const active = rules.has('superseded_by_message_id') ? 'AND c.superseded_by_message_id IS NULL' : '';
+    values.set('raw_text', `CASE WHEN ${text}='' THEN coalesce((
+      SELECT group_concat(wording, '。' ORDER BY first_row) FROM (
+        SELECT json_extract(c.value,'$.value') AS wording, min(c.rowid) AS first_row
+        FROM saved.matter_constraints AS c
+        WHERE c.matter_id=j.matter_id AND c.created_at=j.matter_created_at ${active}
+          AND json_extract(c.value,'$.userMessageId')=j.user_message_id
+        GROUP BY wording HAVING wording NOT IN ('', 0)
+      )), '') ELSE ${text} END`);
+  }
+  return join;
+}
+
+function attachReplacementHistory(db, snapshot) {
+  // Both startup rules need a resolved block and a recorded requirement.
+  if (!historyColumns(db, 'saved', 'material_turn_blocks').has('resolved_by_message_id') ||
+      !historyColumns(db, 'saved', 'matter_constraints').size ||
+      !db.prepare('SELECT 1 FROM saved.material_turn_blocks WHERE resolved_by_message_id IS NOT NULL LIMIT 1').get()) {
+    return false;
+  }
+
+  // Reuse Store's exact matching and ambiguous-filename parser. Seed only
+  // its two inputs from the verified private snapshot, without copying any
+  // triggers or letting Store migrate either side of the comparison.
+  const replay = join(dirname(snapshot), 'replacement-history.sqlite');
+  const seed = new DatabaseSync(replay);
+  try {
+    seed.prepare('ATTACH DATABASE ? AS source').run(snapshot);
+    seed.exec(`CREATE TABLE matter_constraints AS SELECT * FROM source.matter_constraints;
+      CREATE TABLE material_turn_blocks AS SELECT * FROM source.material_turn_blocks`);
+  } finally { seed.close(); }
+  const { Store } = createRequire(import.meta.url)('../store.mjs');
+  new Store(replay).close();
+  db.prepare('ATTACH DATABASE ? AS replay').run(replay);
+  return true;
+}
+
+function checkHistoryRows(db, snapshot) {
+  const tables = db.prepare(`SELECT lower(name) AS name FROM main.sqlite_schema WHERE type='table'
+    UNION SELECT lower(name) FROM saved.sqlite_schema WHERE type='table'`).all();
+  for (const { name } of tables) {
+    if (!protectedHistory.has(name)) continue;
+    const [key, predicate] = historyFilters.get(name) ?? [];
+    const inspect = schema => {
+      const fields = historyColumns(db, schema, name);
+      const filter = key && fields.has(key) ? ' WHERE ' + predicate : '';
+      const from = `FROM ${schema}."${name}" AS j`;
+      const populated = fields.size > 0 && !!db.prepare('SELECT 1 ' + from + filter + ' LIMIT 1').get();
+      return { fields, from, populated };
+    };
+    const live = inspect('main');
+    let saved = inspect('saved');
+    // Store only backfills on first creation. Compare even an empty live
+    // table against that result so deleting every replacement is detected.
+    if (name === 'material_rule_replacements' && !saved.fields.size && attachReplacementHistory(db, snapshot)) {
+      saved = inspect('replay');
+    }
+    if (!live.populated && !saved.populated) continue;
+    if (!live.fields.size || !saved.fields.size) throw historyConflict(name);
+    const fields = [...new Set([...live.fields.keys(), ...saved.fields.keys()])];
+    const quote = field => '"' + field.replaceAll('"', '""') + '"';
+    const projection = fields.map(quote).map(value => `typeof(${value}), ${value} COLLATE BINARY`).join(', ');
+    const rows = ({ from, fields: available }, other, bindings, backfill = false) => {
+      const values = new Map(fields.map(field => [field, available.has(field)
+        ? 'j.' + quote(field) : historyDefault(name, other.fields.get(field), bindings)]));
+      if (backfill) from += materialHistoryJoin(db, available, values);
+      const columns = fields.map(field => `${values.get(field)} AS ${quote(field)}`).join(', ');
+      // Apply a newly introduced filter column (e.g. slot_leases.status)
+      // after projecting its default. Keep all rows if the key is unknown.
+      const filter = key && (available.has(key) || other.fields.get(key)?.dflt_value != null) ? ' WHERE ' + predicate : '';
+      return `SELECT ${projection}, count(*) FROM (SELECT ${columns} ${from})${filter} GROUP BY ${projection}`;
+    };
+    // Compare canonical multisets in SQLite. Both additions and deletions
+    // matter, even when the only other rows in the database are unchanged.
+    const changed = backfill => {
+      const bindings = {};
+      return db.prepare(`
+        WITH current_rows AS (${rows(live, saved, bindings)}), saved_rows AS (${rows(saved, live, bindings, backfill)})
+        SELECT EXISTS(SELECT * FROM current_rows EXCEPT SELECT * FROM saved_rows)
+            OR EXISTS(SELECT * FROM saved_rows EXCEPT SELECT * FROM current_rows) AS changed`).get(bindings).changed;
+    };
+    // A startup transaction either ran for the whole table or never ran.
+    // Adding either column proves it ran, so defaults alone cannot suffice.
+    const material = name === 'material_turn_joins' && live.fields.has('turn_seq') && live.fields.has('raw_text');
+    const added = material && (!saved.fields.has('turn_seq') || !saved.fields.has('raw_text'));
+    if (!added && !changed(false)) continue;
+    if (!material || changed(true)) throw historyConflict(name);
+  }
+}
+
+function checkLiveHistory(layout, manifest, dir, journal) {
+  const saved = new Map(manifest.files.map(entry => [layout.target(entry.path), entry]));
+  const live = new Set(layout.list().filter(database).map(layout.target));
+  const retry = journal?.status === 'restoring' && journal.backupId === manifest.backupId;
+  const checkedMains = {};
+  for (const file of new Set([...live, ...saved.keys()].map(path => path.replace(/-(?:wal|journal)$/i, '')))) {
+    // Identify stores by their tables, including custom names and newly
+    // created databases that would otherwise be unlinked as stray files.
+    if (!/\.sqlite$/i.test(file)) continue;
+    const info = stat(file);
+    // A non-database placeholder smaller than one SQLite page has no rows.
+    // A torn SQLite header or a detached WAL needs a separate recovery.
+    if (!info || info.size < 512) {
+      const header = Buffer.from('SQLite format 3\0');
+      const truncated = info && (info.size === 0 ? saved.get(file)?.size > 0 :
+        readFileSync(file).subarray(0, header.length).equals(header.subarray(0, info.size)));
+      if (truncated || ['-wal', '-journal'].some(suffix => stat(file + suffix)?.size >= 32)) {
+        throw problem(409, '数据库文件不完整，无法核对新记录。已停止恢复，请先检查数据。');
+      }
+      if (!saved.has(file)) continue;
+    }
+    const entry = saved.get(file);
+    const wal = file + '-wal';
+    if (entry && info && (live.has(wal) || saved.has(wal) || retry && journal.checkedMains?.[entry.path])) {
+      // A crash between removing a WAL and replacing its main file can
+      // expose a stale version of an already checked row. Only resume on
+      // the exact checked main or the verified backup main, without any
+      // new WAL. A journal alone must never authorize losing a later write.
+      const hash = checkedMains[entry.path] = fileHash(file);
+      if (retry && !live.has(wal) && !live.has(file + '-journal') &&
+          (journal.checkedMains?.[entry.path] === hash || saved.has(wal) && entry.sha256 === hash)) continue;
+    }
+    const temp = mkdtempSync(join(tmpdir(), 'superjarvis-restore-check-'));
+    let db;
+    try {
+      // Do not checkpoint a live WAL or even update read marks in the
+      // verified backup. Rebuild the indexes on private copies instead.
+      const current = join(temp, 'live.sqlite'), snapshot = join(temp, 'saved.sqlite');
+      const suffixes = ['', '-wal', '-journal'];
+      for (const suffix of suffixes) {
+        if (info?.size >= 512 && live.has(file + suffix)) cloneFile(file + suffix, current + suffix);
+      }
+      db = new DatabaseSync(current);
+      for (const suffix of suffixes) {
+        const savedFile = saved.get(file + suffix);
+        if (!savedFile) continue;
+        cloneFile(localPath(dir, savedFile.path), snapshot + suffix);
+        checkBackupFile(snapshot + suffix, savedFile);
+      }
+      db.prepare('ATTACH DATABASE ? AS saved').run(saved.has(file) ? snapshot : ':memory:');
+      db.exec('PRAGMA query_only = ON');
+      checkHistoryRows(db, snapshot);
+    } finally {
+      try { db?.close(); } finally { rmSync(temp, { recursive: true, force: true }); }
+    }
+  }
+  return checkedMains;
+}
+
+// Hold the same directory writer locks for the decision and the switch.
+// Recheck under a fresh lock after the final writer drain before restoring.
+export function switchWithBackupCheck(homePath, backupId, options, switchRelease) {
+  return withCheckedRestore(homePath, backupId, options, () => switchRelease());
+}
+
+export function restorePrecisionBackup(homePath, backupId, options = {}) {
+  return withCheckedRestore(homePath, backupId, options, restoreFiles);
+}
+
+function withCheckedRestore(homePath, backupId, { paths, isPidAlive, trackedPids, savedWorkspaces = [] }, proceed) {
   const manifest = readBackupManifest(homePath, backupId, paths?.externalHubDir);
   const { backupsDir, restoreJournalFile } = resolveSelfUpdatePaths(homePath);
   const dir = join(backupsDir, backupId);
@@ -1386,14 +1801,23 @@ export function restorePrecisionBackup(homePath, backupId, { paths, isPidAlive, 
     savedConfig: config && readJson(localPath(dir, config.path)),
     isPidAlive, trackedPids, savedWorkspaces: workspaceDirs, targets: manifest.files.map(entry => layout.target(entry.path)),
   });
+  let pending = false;
   try {
     checkBackupDatabases(dir, manifest);
-    return restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release,
+    if (layout.hubPath) assertHubOwnership(paths, { cold: true });
+    const checkedMains = checkLiveHistory(layout, manifest, dir, readJson(restoreJournalFile));
+    release.check();
+    const result = proceed({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release, checkedMains,
+      checkHub: () => { if (layout.hubPath) assertHubOwnership(paths, { cold: true }); },
       workspaceHubDir: manifest.legacyBackup ? paths.workspaceHubDir : undefined });
-  } finally { release(); }
+    if (!result?.then) return result;
+    // An asynchronous switch must keep the same lock through its last write.
+    pending = true;
+    return Promise.resolve(result).finally(release);
+  } finally { if (!pending) release(); }
 }
 
-function restoreFiles({ manifest, layout, dir, workspaceDirs, workspaceHubDir, restoreJournalFile, release }) {
+function restoreFiles({ manifest, layout, dir, workspaceDirs, workspaceHubDir, restoreJournalFile, release, checkHub, checkedMains }) {
   const { backupId } = manifest;
   const saved = new Set(manifest.files.map(entry => entry.path));
   const savedTargets = new Set(manifest.files.map(entry => layout.target(entry.path)));
@@ -1409,7 +1833,7 @@ function restoreFiles({ manifest, layout, dir, workspaceDirs, workspaceHubDir, r
   const pending = [];
   try {
     writeJsonAtomic(restoreJournalFile, { backupId, startedAt: now(), status: 'restoring', workspaceDirs,
-      workspaceHubDir, workspaceHubDirs: manifest.legacyHubDirs });
+      workspaceHubDir, workspaceHubDirs: manifest.legacyHubDirs, checkedMains });
     // Prepare and validate every replacement before removing even one WAL.
     for (const entry of manifest.files) {
       const target = layout.target(entry.path);
@@ -1426,6 +1850,7 @@ function restoreFiles({ manifest, layout, dir, workspaceDirs, workspaceHubDir, r
       const existing = stat(file);
       if (existing && !existing.isFile()) throw new Error('无法安全清理旧数据库文件：' + file);
     }
+    checkHub();
     release.check();
     for (const file of new Set([...sidecars.map(layout.target), ...stray])) rmSync(file, { force: true });
     for (const { temp, target, entry } of pending) {
@@ -1537,6 +1962,7 @@ export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBac
     for (const { id, path } of backups.slice(keepBackups)) {
       if (!protectedBackups.has(id)) rmSync(path, { recursive: true });
     }
+    pruneDependencyStore(paths.rootDir, protectedIds);
   });
 }
 
@@ -1663,9 +2089,14 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       await waitForRuntimeWriters(home, { ...deps, paths: runtimePaths, trackedPids,
         savedWorkspaces: recovery.workspaceDirs, terminateChildren: !!undo });
       assertOwner();
-      if (split) atomicSwitchReleaseLink(home, release.snapshotPath, { profile: runtimePaths.profile });
+      const options = { paths: runtimePaths, isPidAlive, trackedPids, savedWorkspaces: recovery.workspaceDirs };
+      if (split) {
+        const switchRelease = () => atomicSwitchReleaseLink(home, release.snapshotPath, { profile: runtimePaths.profile });
+        if (backupId && !dataRestored) switchWithBackupCheck(home, backupId, options, switchRelease);
+        else switchRelease();
+      }
       if (backupId && !dataRestored) {
-        restorePrecisionBackup(home, backupId, { paths: runtimePaths, isPidAlive, trackedPids, savedWorkspaces: recovery.workspaceDirs });
+        restorePrecisionBackup(home, backupId, options);
         checkedRestore = true;
         recovery.dataRestored = true;
         record({ recovery });
@@ -1706,7 +2137,8 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       // the temporary failure flag set by this inspection.
       record({ needsRecovery: undefined });
     }
-    await verifyService(home, release, owner, expectRoot, { ...deps, paths: runtimePaths });
+    await verifyService(home, release, owner, expectRoot, { ...deps, paths: runtimePaths,
+      expectedChildren: interrupted ? tx.expectedChildren : [] });
     assertOwner();
     if (!matches() || stat(paths.restoreJournalFile) || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) {
       throw writerError('恢复期间版本或数据记录发生变化，请重新核对。');

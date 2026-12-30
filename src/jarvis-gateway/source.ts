@@ -10,14 +10,27 @@ import { semanticKey, type VerificationProjection } from './pump.ts'
 
 export const SOURCE = 'jarvis'
 const ConfigSchema = z.object({ deploymentId: z.string().min(1), principalId: z.string().min(1) }).strict()
-export function triggerFor(command: Command): Trigger {
+export const OfflineSourceExports = z.array(z.strictObject({
+  path: z.string().min(1).refine(path => !/[\\:\0]/.test(path) && path.split('/').every(part => part && part !== '.' && part !== '..')),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+}))
+export const WorkspaceOriginReceipt = z.object({ offlineSourceExports: OfflineSourceExports.optional(),
+  exportBinding: z.strictObject({ ticketId: z.string().min(1), assignmentId: z.string().min(1), triggerId: z.string().min(1) }).optional() })
+type OriginReceipt = z.infer<typeof WorkspaceOriginReceipt>
+export function triggerFor(command: Command, receipt?: OriginReceipt): Trigger {
   const managed = command.origin.source === 'background'
+  // Only the authenticated original turn or its private host receipt can
+  // authorize an export. Never infer permission from the quote or tool args.
+  const grants = !receipt?.exportBinding && command.origin.source === 'user' && command.operation === 'new'
+    ? OfflineSourceExports.safeParse((receipt ?? command.origin as typeof command.origin & OriginReceipt).offlineSourceExports)
+    : undefined
   const address = { workRef: command.workRef, conversationId: command.origin.conversationId,
     deploymentId: command.identity.deploymentId, principalId: command.identity.principalId }
   return { id: command.triggerId, source: SOURCE, threads: [{ source: SOURCE, id: command.threadId }],
     actor: { source: SOURCE, id: managed ? 'matter-autonomy' : command.identity.principalId }, human: !managed, addressed: 'direct', at: command.origin.at,
     text: managed ? command.origin.text : command.quote, channel: { source: SOURCE, thread: command.threadId, address },
     meta: { ...address, ...(managed ? { autonomy: command.origin.autonomy } : {}), userMessageId: command.origin.userMessageId, references: command.references, summary: command.summary,
+      ...(grants?.success && grants.data.length ? { offlineSourceExports: grants.data } : {}),
       ...(command.predecessorWorkRef ? { predecessorWorkRef: command.predecessorWorkRef } : {}),
       ...(command.origin.generation !== undefined || command.origin.sessionId ? { originalMessage: command.origin.text } : {}),
       ...(command.origin.generation !== undefined ? { turnGeneration: command.origin.generation } : {}),
@@ -97,7 +110,8 @@ function ingest(ledger: GatewayLedger, identity: Identity, message: OutboundMess
 /** Public SourceContext adapter; absent capabilities fail closed instead of reaching private Runtime fields. */
 export class SourceBackend implements SuperagentBackend {
   constructor(private readonly context: SourceContext, private readonly identity: Identity,
-    readonly recovering?: SuperagentBackend['recovering']) {}
+    readonly recovering?: SuperagentBackend['recovering'],
+    private readonly recordOrigin?: (command: Command) => Promise<OriginReceipt | undefined>) {}
   available(): boolean {
     const config = this.context.config<Identity & Record<string,unknown>>(SOURCE)
     return this.context.configured() && !!this.context.submitConstrained && !!this.context.commandReceipt
@@ -105,7 +119,9 @@ export class SourceBackend implements SuperagentBackend {
   }
   async submit(command: Command): Promise<void> {
     if (!this.available()) throw new Error('Jarvis source is unavailable')
-    try { await this.context.submitConstrained!(triggerFor(command)) }
+    const receipt = command.operation === 'new' && command.origin.source === 'user' && this.recordOrigin
+      ? await this.recordOrigin(command) ?? {} : undefined
+    try { await this.context.submitConstrained!(triggerFor(command, receipt)) }
     catch (error) {
       if (error instanceof UserError && ['invalidDispatch','commandConflict','commandThreadReserved','commandBatchMixed'].includes(error.code)) {
         throw new GatewayFault('conflict',error.message)

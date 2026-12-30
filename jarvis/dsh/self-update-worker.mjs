@@ -3,14 +3,15 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { verifyDependencyLease } from './dependency-store.mjs';
 import {
   acquireLock, defaultIsPidAlive, defaultProbePort, inspectState, readLaunchConfig, redactTokens, startService, stopService,
 } from './macos-control.mjs';
 import {
-  acquireUpdateLock, atomicSwitchReleaseLink, clearDrainProbe, collectRuntimeWriterPids, createPrecisionBackup, finishTransaction,
+  acquireUpdateLock, assertHubOwnership, atomicSwitchReleaseLink, clearDrainProbe, collectRuntimeWriterPids, createPrecisionBackup, finishTransaction,
   mergeRuntimeWriters, mutateTransaction, pruneOldReleasesAndBackups, readJson, resolveNode24Executable, resolveSelfUpdatePaths,
-  resolveRuntimePaths, restorePrecisionBackup, sameRuntimePaths, verifyPrecisionBackup, verifySnapshotIntegrity, waitForRuntimeWriters,
-  workspaceDirectories,
+  resolveRuntimePaths, restorePrecisionBackup, sameRuntimePaths, switchWithBackupCheck, verifyPrecisionBackup,
+  verifySnapshotIntegrity, waitForRuntimeWriters, workspaceDirectories,
 } from './self-update.mjs';
 
 const describe = error => redactTokens(error?.message ?? String(error));
@@ -35,9 +36,10 @@ function logTail(home) {
   }
 }
 
-function requireRelease(release, releaseId) {
+function requireRelease(release, releaseId, rootDir) {
   if (!release || release.releaseId !== releaseId || !release.snapshotPath) throw new Error('找不到要使用的版本，请重新检查。');
   if (!release.isLegacyBaseline) verifySnapshotIntegrity(release.snapshotPath, release.integritySha256);
+  verifyDependencyLease(rootDir, release);
 }
 
 function verifyLinks(home, profile, release, allowMissing = false) {
@@ -98,9 +100,54 @@ function rootRunning(paths, pid, startedAt, releasing) {
     && (startup == null || startup === 'ready');
 }
 
+function runningChildren(paths, owner) {
+  const record = readJson(join(paths.rootDir, 'processes.json'));
+  const config = readJson(join(paths.rootDir, 'system-config.json'));
+  const managed = owner && Array.isArray(config?.nodes) && config.nodes.length;
+  const invalid = () => new Error('无法确认更新前正在运行的部门，请检查运行记录。');
+  if (!record && !managed) return [];
+  if (!Array.isArray(record?.instances) ||
+      (owner && (managed || record.hostPid != null) && record.hostPid !== owner.pid) ||
+      (owner?.startedAt && (record.at || managed) && !(Date.parse(record.at) >= Date.parse(owner.startedAt)))) throw invalid();
+  const ids = new Set(), running = [];
+  for (const row of record.instances) {
+    const id = row?.instanceId;
+    if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(id) || ids.has(id) ||
+        (managed && !['running', 'stopped', 'starting', 'stopping', 'failed'].includes(row.phase))) throw invalid();
+    ids.add(id);
+    if (id !== 'root' && row.phase === 'running') running.push(id);
+  }
+  if (managed && (ids.size !== config.nodes.length || config.nodes.some(node => !ids.has(node.id)))) throw invalid();
+  return running.sort();
+}
+
+function childReadiness(paths, ids, pid, startedAt, isPidAlive) {
+  if (!ids.length) return null;
+  const record = readJson(join(paths.rootDir, 'processes.json'));
+  if (record?.hostPid !== pid || !Array.isArray(record.instances) ||
+      (record.at && startedAt && !(Date.parse(record.at) >= Date.parse(startedAt)))) {
+    return '还没有收到当前服务的部门启动记录';
+  }
+  const waiting = [];
+  for (const id of ids) {
+    const rows = record.instances.filter(row => row.instanceId === id);
+    if (rows.length > 1) throw new Error(`部门 ${id} 有多条启动记录，无法确认启动结果。`);
+    const child = rows[0];
+    if (child?.error || child?.startup?.error || child?.phase === 'failed' ||
+        ['blocked', 'failed', 'cancelled', 'interrupted'].includes(child?.startup?.state)) {
+      throw new Error(`部门 ${id} 启动失败，请检查运行日志。`);
+    }
+    if (child?.startup?.state !== 'ready' || child.phase !== 'running' ||
+        child.executionHeld || child.cleanupPending || child.explicitlyStopped ||
+        (child.pid != null && (!Number.isSafeInteger(child.pid) || child.pid <= 0 || !isPidAlive(child.pid)))) waiting.push(id);
+  }
+  return waiting.length ? '这些部门还没有恢复运行 ' + waiting.join('、') : null;
+}
+
 export async function verifyService(home, release, started, expectRoot, deps = {}, beginRelease) {
   const {
     paths = resolveRuntimePaths(home), isPidAlive = defaultIsPidAlive, fetchImpl = globalThis.fetch,
+    expectedChildren = [], recovering = false,
     verifyTimeoutMs = 60_000, releaseTimeoutMs = Math.min(30_000, verifyTimeoutMs),
     minSoakMs = 10_000, pollMs = 300, delay: sleep = delay, now = () => performance.now(),
   } = deps;
@@ -155,7 +202,12 @@ export async function verifyService(home, release, started, expectRoot, deps = {
         reason = '服务还没有恢复正常运行';
       } else if (!await get('')) reason = '无法打开贾维斯页面';
       else if ((expectRoot || wantsRoot(home, paths)) && !rootRunning(paths, pid, runtime?.startedAt, releasing || managedRecovery)) reason = '集团没有恢复运行';
-      else reason = null;
+      // The held process may only start root. Child startup happens during
+      // release. Legacy recovery without a handover still needs the same proof.
+      else if (releasing || !beginRelease || (recovering &&
+          (health.verificationState === undefined || health.verificationState === 'ready'))) {
+        reason = childReadiness(paths, expectedChildren, pid, runtime?.startedAt ?? started.startedAt, isPidAlive);
+      } else reason = null;
     }
     checkPid();
     const sampledAt = now();
@@ -259,6 +311,19 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
     }
   };
   const backupOptions = () => ({ paths: runtimePaths, trackedPids, isPidAlive: ops.isPidAlive, savedWorkspaces });
+  // Manual and automatic restores use the same two locked comparisons. A
+  // writer can commit a deletion or edit between switching and the final drain.
+  const switchAndRestore = async (backupId, activate, recovering = false) => {
+    await switchWithBackupCheck(home, backupId, backupOptions(), activate);
+    await waitForWriters(recovering && !!candidate);
+    if (recovering) {
+      // The restore can erase the only config naming a new workspace. Keep
+      // it protected even if this worker dies while relaunching the original.
+      savedWorkspaces.push(...workspaceDirectories(runtimePaths));
+      change('rolling_back', { workspaceDirs: [...new Set(savedWorkspaces)] });
+    }
+    await ops.restorePrecisionBackup(home, backupId, backupOptions());
+  };
   const requireSamePaths = (current = resolveRuntimePaths(home)) => {
     if (!sameRuntimePaths(current, runtimePaths)) {
       throw new Error('服务使用的数据目录已改变，请检查启动配置。');
@@ -284,7 +349,9 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
       throw new Error('另一个程序已启动服务，无法确认版本。');
     }
     if (!recovering) change('verifying', { candidatePid: started.pid });
-    await verifyService(home, release, started, expectRoot, { ...ops, paths: runtimePaths }, health => {
+    await verifyService(home, release, started, expectRoot, {
+      ...ops, paths: runtimePaths, expectedChildren: tx.expectedChildren, recovering,
+    }, health => {
       // During automatic rollback a managed original can be held just like
       // the candidate. Older services have no release handshake to perform.
       if (recovering && (health.verificationState === undefined || health.verificationState === 'ready')) return false;
@@ -311,8 +378,8 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
     runtimePaths = tx.runtimePaths ?? resolveRuntimePaths(home);
     profile = runtimePaths.profile;
     nodePath = ops.nodePath ?? resolveNode24Executable(home);
-    requireRelease(tx.targetRelease, tx.targetReleaseId);
-    requireRelease(tx.fromRelease, tx.fromReleaseId);
+    requireRelease(tx.targetRelease, tx.targetReleaseId, paths.rootDir);
+    requireRelease(tx.fromRelease, tx.fromReleaseId, paths.rootDir);
     if (tx.action === 'rollback' && tx.restoreBackup) {
       if (!tx.restoreBackupId) throw new Error('找不到所选版本的数据备份。');
       const backup = verifyPrecisionBackup(home, tx.restoreBackupId);
@@ -334,18 +401,24 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
             continue;
           }
         }
-        requireRelease(tx.targetRelease, tx.targetReleaseId);
-        requireRelease(tx.fromRelease, tx.fromReleaseId);
+        requireRelease(tx.targetRelease, tx.targetReleaseId, paths.rootDir);
+        requireRelease(tx.fromRelease, tx.fromReleaseId, paths.rootDir);
       }
       lockLauncher();
       requireSamePaths();
       verifyLinks(home, profile, tx.fromRelease, true);
+      // The historical external-state exclusion protects the entire shared
+      // subtree. Do not silently upgrade without a reversible index backup.
+      if (runtimePaths.externalHubDir && lstatSync(join(runtimePaths.externalHubDir, 'hub.sqlite'), { throwIfNoEntry: false })) {
+        throw new Error('共享数据库位于另一个工作区的数据目录中，无法单独恢复。更新已取消。');
+      }
+      assertHubOwnership(runtimePaths);
       oldOwner = readJson(join(home, 'runtime.json'));
       trackedPids = collectRuntimeWriterPids(home, runtimePaths, ops);
       const listenerGone = tx.mode === 'drain' && !oldOwner && !await ops.probePort(readLaunchConfig(home).port);
       // Hashing, reading PID identities and waiting for the metadata lock can
       // all outlast an idle sample. Re-read it inside the transition itself.
-      change('stopping', { trackedPids }, current => {
+      change('stopping', { trackedPids, expectedChildren: runningChildren(runtimePaths, oldOwner) }, current => {
         if (current.mode === 'drain') return idleProbe(home, paths, current, ops) ?? listenerGone;
         if (current.confirmBusy !== false) return true;
         // Immediate updates without explicit approval to interrupt work must
@@ -370,17 +443,23 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
     requireStopped();
     await ops.createPrecisionBackup(home, backupId, { ...backupOptions(), fromReleaseId: tx.fromReleaseId });
     const backup = verifyPrecisionBackup(home, backupId);
+    const hub = runtimePaths.workspaceHubDir ?? runtimePaths.sharedHubDir;
+    if (hub && backup.workspaceHub?.present !== !!lstatSync(join(hub, 'hub.sqlite'), { throwIfNoEntry: false })) {
+      throw new Error('备份后的工作区数据库已改变，无法安全切换版本。');
+    }
     savedWorkspaces.push(...(backup.workspaceDirs ?? []));
     change('backing_up', { backupId });
     requireStopped();
-    requireRelease(tx.targetRelease, tx.targetReleaseId);
-    change('switching', { switchAttempted: true });
-    switching = true;
-    await ops.atomicSwitchReleaseLink(home, tx.targetRelease.snapshotPath, { profile });
+    requireRelease(tx.targetRelease, tx.targetReleaseId, paths.rootDir);
+    const activate = () => {
+      change('switching', { switchAttempted: true });
+      switching = true;
+      return ops.atomicSwitchReleaseLink(home, tx.targetRelease.snapshotPath, { profile });
+    };
     if (tx.action === 'rollback' && tx.restoreBackup) {
-      await waitForWriters(false);
-      await ops.restorePrecisionBackup(home, tx.restoreBackupId, backupOptions());
-    }
+      // A conflicting restore must leave both links on the current release.
+      await switchAndRestore(tx.restoreBackupId, activate);
+    } else await activate();
     change('starting', { candidateStartAttempted: true });
     await launch(tx.targetRelease);
     const completed = finish('completed', { activeReleaseId: tx.targetReleaseId });
@@ -404,6 +483,7 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
       }
     }
     const failure = { error: describe(error), failedPhase: tx.phase, logTail: logTail(home) };
+    if (error?.code === 'SELF_UPDATE_NEWER_RECORDS') failure.code = error.code;
     if (['queued', 'draining'].includes(tx.phase) && error?.code === 'SELF_UPDATE_BUSY_CHANGED') {
       return finish('cancelled', { ...failure, code: error.code, activeReleaseId: tx.fromReleaseId, needsRecovery: false });
     }
@@ -434,21 +514,17 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
       }
       if (changedPaths) await waitForWriters(false, changedPaths, additionalPids);
       await waitForWriters(!!candidate);
-      requireRelease(tx.fromRelease, tx.fromReleaseId);
+      requireRelease(tx.fromRelease, tx.fromReleaseId, paths.rootDir);
       if (switching) {
         // The failed release may have damaged launch.json. Use the profile
         // known before startup until the backup has restored that file.
-        await ops.atomicSwitchReleaseLink(home, tx.fromRelease.snapshotPath, { profile });
-        await waitForWriters(!!candidate);
-        // The restore can erase the only config naming a new workspace. Keep
-        // it protected even if this worker dies while relaunching the original.
-        savedWorkspaces.push(...workspaceDirectories(runtimePaths));
-        change('rolling_back', { workspaceDirs: [...new Set(savedWorkspaces)] });
-        await ops.restorePrecisionBackup(home, tx.backupId, backupOptions());
+        await switchAndRestore(tx.backupId,
+          () => ops.atomicSwitchReleaseLink(home, tx.fromRelease.snapshotPath, { profile }), true);
         change('rolling_back', { restoredBackupId: tx.backupId });
       }
       await launch(tx.fromRelease, true);
     } catch (recoveryError) {
+      if (recoveryError?.code === 'SELF_UPDATE_NEWER_RECORDS') failure.code = recoveryError.code;
       return finish('failed', {
         ...failure, error: `${failure.error} 恢复未完成。 ${describe(recoveryError)}`,
         activeReleaseId: null, needsRecovery: true,

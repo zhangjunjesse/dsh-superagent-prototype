@@ -7,6 +7,7 @@ import { appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpa
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { createInterface } from 'node:readline'
+import { normalizeDefaultBranch } from '../projects-matters.mjs'
 import { withFileLock } from './platform-ops.mjs'
 
 const exec = promisify(execFile)
@@ -16,12 +17,38 @@ const localFiles = ['.env', '.env.local', '.env.development', '.sj-env-key']
 const fetchFlags = ['fetch', '--no-tags', '--no-auto-maintenance', '--no-recurse-submodules', '--atomic']
 const nulList = data => data.split('\0').filter(Boolean)
 
-// An enclosing Git hook must never redirect worktree commands to its own index.
-function gitEnv(env) {
-  const inherited = { ...process.env }
-  for (const name of ['DIR', 'COMMON_DIR', 'INDEX_FILE', 'WORK_TREE', 'OBJECT_DIRECTORY',
-    'ALTERNATE_OBJECT_DIRECTORIES', 'PREFIX', 'NAMESPACE']) delete inherited['GIT_' + name]
-  return { ...inherited, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...env }
+// Hooks and credential helpers inherit Git's environment. Pass only system
+// settings and the caller's explicit per-command credentials or index.
+const gitSystemKeys = [
+  'PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'TMPDIR', 'TMP', 'TEMP',
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LANG', 'LC_ALL', 'LC_CTYPE',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'GIT_EXEC_PATH', 'GIT_TEMPLATE_DIR', 'SSH_AUTH_SOCK',
+]
+// The integration harness replaces process.env with a private object to run
+// real Git hooks and fault-injection wrappers. Accept only its explicit changes,
+// never controls inherited from the machine or the rest of that environment.
+const hostEnvironment = process.env
+const gitFixtureKeys = [
+  'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL',
+  'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TEST_GIT_PATH', 'TEST_GIT_FAIL',
+  'TEST_GIT_WARNING', 'TEST_AFTER_APPLY', 'TEST_STATUS_DIAGNOSTIC',
+  'SJ_OTHER_CHECKOUT', 'SJ_TEST_BRANCH', 'SJ_TEST_WORKTREE',
+]
+function isolatedGitOverrides() {
+  const env = process.env
+  if (!hostEnvironment.NODE_TEST_CONTEXT || env === hostEnvironment) return
+  const overrides = {}
+  for (const key of gitFixtureKeys) {
+    if (Object.hasOwn(env, key) && env[key] !== hostEnvironment[key]) overrides[key] = env[key]
+  }
+  if (env.GIT_ALLOW_PROTOCOL === 'file' && hostEnvironment.GIT_ALLOW_PROTOCOL !== 'file')
+    overrides.GIT_ALLOW_PROTOCOL = 'file'
+  return overrides
+}
+function gitEnv(extraEnv) {
+  const inherited = {}
+  for (const name of gitSystemKeys) if (process.env[name] !== undefined) inherited[name] = process.env[name]
+  return { ...inherited, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...isolatedGitOverrides(), ...extraEnv }
 }
 
 export async function gitRun(cwd, args, { input, timeoutMs = 120_000, env, ...options } = {}) {
@@ -179,15 +206,28 @@ async function captureDirty(hub, local, baseSha) {
   }
 }
 
-export async function syncLocalRepo(hubDir, userLocalPath, { includeDirtyStash = false } = {}) {
+export async function syncLocalRepo(hubDir, userLocalPath, { branch, includeDirtyStash = false } = {}) {
   const hub = resolve(hubDir)
   const local = await realpath(userLocalPath)
+  const selected = normalizeDefaultBranch(branch)
+  const checkoutRef = 'refs/sj-local-meta/HEAD'
   return withFileLock(join(hub, 'fetch.lock'), async () => {
-    await gitRun(hub, [...fetchFlags, local, '+refs/heads/*:refs/sj-local/*', '+HEAD:refs/sj-local/HEAD'])
+    // Only the source's real branches belong in the pruned namespace.
+    await gitRun(hub, [...fetchFlags, '--prune', local, '+refs/heads/*:refs/sj-local/*', '+HEAD:' + checkoutRef])
     // The freshly fetched HEAD is generally a loose ref. Fall back to Git
     // when refs are packed or the repository uses a different ref backend.
-    const file = join(hub, 'refs/sj-local/HEAD')
-    const baseSha = await exists(file) ? (await readFile(file, 'utf8')).trim() : await resolveCommit(hub, 'refs/sj-local/HEAD')
+    const file = join(hub, checkoutRef)
+    const checkoutSha = await exists(file) ? (await readFile(file, 'utf8')).trim() : await resolveCommit(hub, checkoutRef)
+    let baseSha = checkoutSha
+    if (selected) {
+      try {
+        baseSha = (await gitRun(hub, ['show-ref', '--verify', '--hash', 'refs/sj-local/' + selected])).trim()
+      } catch (cause) {
+        throw new Error('无法读取本机仓库的指定分支，请确认分支仍然存在。', { cause })
+      }
+      if (includeDirtyStash && baseSha !== checkoutSha)
+        throw new Error('请先切换到指定分支，再同步本机未提交的改动。')
+    }
     checkSha(baseSha)
     const dirtySha = includeDirtyStash ? await captureDirty(hub, local, baseSha) : null
     return { synced: true, headSha: dirtySha ?? baseSha, baseSha, dirtySha }
@@ -203,8 +243,10 @@ export async function syncRemoteRepo(hubDir, remoteUrl, { branch, timeoutMs = 30
   const key = createHash('sha256').update(url).digest('hex')
   const heads = 'refs/sj-upstream/' + key + '/'
   const defaultHead = 'refs/sj-default/' + key + '/HEAD'
-  const ref = branch ? heads + branch : defaultHead
-  if (branch) await gitRun(hubDir, ['check-ref-format', ref])
+  // Standalone preflight can still pass a full ref from an older work scope.
+  const selected = normalizeDefaultBranch(branch)
+  const ref = selected ? heads + selected : defaultHead
+  if (selected) await gitRun(hubDir, ['check-ref-format', ref])
   return withFileLock(join(hubDir, 'fetch.lock'), async () => {
     try {
       const spec = ['+refs/heads/*:' + heads + '*', '+HEAD:' + defaultHead]

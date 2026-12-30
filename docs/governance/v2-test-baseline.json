@@ -1,0 +1,1941 @@
+{
+  "headCommit": "1654cd178718ec7b89e6989836d55dbfd50c9f8c",
+  "totalFiles": 322,
+  "totalCases": 4926,
+  "totalSkips": 249,
+  "files": [
+    {
+      "path": "jarvis/autonomous-delegation-closure.test.mjs",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "42b950a39a34a6f05cfbd77c9864e47d5c40d17db44648a7a8fb18b4fe410ae7"
+    },
+    {
+      "path": "jarvis/capabilities.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "c9d1cf9a23024043271db9b2e04c2baf80a1dcec3f274e439ed6b49aab85ad1c"
+    },
+    {
+      "path": "jarvis/chat-actions.test.mjs",
+      "caseCount": 37,
+      "skipCount": 0,
+      "sha256": "6fb21a83c236dc28d66d64063f76bc3135209a8a15d0acaa1e6e178c7e6b4636"
+    },
+    {
+      "path": "jarvis/chat-rich-render.test.mjs",
+      "caseCount": 44,
+      "skipCount": 0,
+      "sha256": "66c7bfa165153b373c58ef4bd56c73d750bf8979fdafcf1bb0e6045eb4e0cd5f"
+    },
+    {
+      "path": "jarvis/chat-send-ui.test.mjs",
+      "caseCount": 48,
+      "skipCount": 0,
+      "sha256": "030e54e03bbae0410c5aa9e88b06699ec7d0c939f303b5f236000e802dd973fc"
+    },
+    {
+      "path": "jarvis/composition-routing.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "5d6c6467b9210a05dcbebab202a0a00cd5f58680554e8b4b9fea439a6a79185d"
+    },
+    {
+      "path": "jarvis/composition-runtime.test.mjs",
+      "caseCount": 26,
+      "skipCount": 0,
+      "sha256": "97b5847bc4512066bc9453f17267c2a8d16c9b8b60941f0761c09643a48a2a9c"
+    },
+    {
+      "path": "jarvis/composition-settings.test.mjs",
+      "caseCount": 64,
+      "skipCount": 0,
+      "sha256": "3e37dd8cd6ff52d6bbca76736b24291f98ed7f6e447926d62f00a88fed6d168e"
+    },
+    {
+      "path": "jarvis/composition.test.mjs",
+      "caseCount": 55,
+      "skipCount": 0,
+      "sha256": "f3c36a6b8f48de53c6e38937270e772ba7e80ace8c4ceec010dbf959cdcfa60f"
+    },
+    {
+      "path": "jarvis/context-tags-ui.test.mjs",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "429094b551b2c29ed44088b389364c7b9f8de434c356d8f594c328b025a642e0"
+    },
+    {
+      "path": "jarvis/context-tags.test.mjs",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "ecadb1e1618e678fb2ff45cb95a6be01b077ee4940b1220561d93f8c4e8a7ace"
+    },
+    {
+      "path": "jarvis/dsh-tools-ui.test.mjs",
+      "caseCount": 8,
+      "skipCount": 0,
+      "sha256": "e3ca01bb43a5c24a2e7cca5fecb87081f9d7f207758adebf3e3ab855d837c94f"
+    },
+    {
+      "path": "jarvis/dsh/close-retry.test.mjs",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "a9eb9e525afc49447007b2017b9e834d3dbee86dcb1f1b73ea5d0ccc861501ad"
+    },
+    {
+      "path": "jarvis/dsh/context-tags-runtime.test.mjs",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "b914a200ba52b6b6d0737ac4f1ad468582a4c24b1cc8e1f738d43cd772d4e319"
+    },
+    {
+      "path": "jarvis/dsh/conversation-model.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "8d2ad0e974b63ec74bd6bae2792107ca026663fbc94503563ebf58c6e5140edb"
+    },
+    {
+      "path": "jarvis/dsh/credentials.test.mjs",
+      "caseCount": 17,
+      "skipCount": 1,
+      "sha256": "168d9d26bfde941449be35979b7ced561bee6fae7b2c2d3cfb61321d0f219e7e"
+    },
+    {
+      "path": "jarvis/dsh/deepseek-sse.test.mjs",
+      "caseCount": 2,
+      "skipCount": 2,
+      "sha256": "e7976e0c52fc3c4395f02ac33505c9effbb6f88aa13baefdccc7879e910d0814"
+    },
+    {
+      "path": "jarvis/dsh/desktop-entry/client.test.mjs",
+      "caseCount": 26,
+      "skipCount": 1,
+      "sha256": "92611fc32ada050b38a4142bb44cf23d895785dfec0b7f0abb4cfe9e35a30dca"
+    },
+    {
+      "path": "jarvis/dsh/desktop-entry/desktop-entry-host.test.mjs",
+      "caseCount": 32,
+      "skipCount": 2,
+      "sha256": "bd58927767bc594dbcc142f7ffa47359ace2c759f85740d9617b47487a0fe8ca"
+    },
+    {
+      "path": "jarvis/dsh/desktop-entry/model-host-official.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "f65b51674ef6ac73f4b6e5b41b0a64d561afe9c3201acf6d499cdc56fe36de33"
+    },
+    {
+      "path": "jarvis/dsh/desktop-entry/model-host.test.mjs",
+      "caseCount": 16,
+      "skipCount": 0,
+      "sha256": "d98c5bb9ae962e3d5661a886bdc6bec97c244dc48f87109113a1fd18bbf4c43f"
+    },
+    {
+      "path": "jarvis/dsh/desktop-model-client.test.mjs",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "6e8b8f9ff81465b88c193e1485e61861fba6808f65128cc44bed9477d5565684"
+    },
+    {
+      "path": "jarvis/dsh/gateway-delivery.integration.test.mjs",
+      "caseCount": 12,
+      "skipCount": 8,
+      "sha256": "4d5da79b71e983592d7f178a35697376bb5a02fc650e80772b316895b45e7d57"
+    },
+    {
+      "path": "jarvis/dsh/gateway-delivery.test.mjs",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "497a48259142bbdb940dae42cf3227ee3c730901a14972f0bb065a0f97e2a3db"
+    },
+    {
+      "path": "jarvis/dsh/gateway-flow.integration.test.mjs",
+      "caseCount": 4,
+      "skipCount": 4,
+      "sha256": "2dcab5346f38b65c62c014ffd1cbf9dbe96881c16f4ded0c94398008c8c80e2d"
+    },
+    {
+      "path": "jarvis/dsh/gateway.test.mjs",
+      "caseCount": 76,
+      "skipCount": 0,
+      "sha256": "117092e292f8bec9f571c87bb5eb25c8f0831b3df8a71b2c05fd0ffa2a796784"
+    },
+    {
+      "path": "jarvis/dsh/instance-lifecycle-api.test.mjs",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "b60bff64e3cd628bf891d022775f8be71773e857bce3da72cf1fc6f04d5daf96"
+    },
+    {
+      "path": "jarvis/dsh/integration.test.mjs",
+      "caseCount": 6,
+      "skipCount": 1,
+      "sha256": "c8e241a2fb75b132540b3cd9fa7b40a7d529d88532f54a18313b04af461a8587"
+    },
+    {
+      "path": "jarvis/dsh/lifecycle-native.test.mjs",
+      "caseCount": 19,
+      "skipCount": 19,
+      "sha256": "10d859c51829648e7ed2215e94f9827c00036135a491645659027dfb995f0768"
+    },
+    {
+      "path": "jarvis/dsh/lifecycle-suspension.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "cda6229c3d143c59a49c58ee03ecb3bc718d9b47b01359be5aff5b64f28472cb"
+    },
+    {
+      "path": "jarvis/dsh/local-shutdown.test.mjs",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "f9973c9a73497f9ae55c8e1f2f6ba0af33cdc0ce60a8ef5edc54fe5e784a728f"
+    },
+    {
+      "path": "jarvis/dsh/macos-control.test.mjs",
+      "caseCount": 38,
+      "skipCount": 4,
+      "sha256": "12928d1b6cf70a7d90ca63e0331b6e6435167529cde4a18285b5d0e1486f16ab"
+    },
+    {
+      "path": "jarvis/dsh/model-discovery.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "452afa49f62fec1052942afc6bca0b3bb738a768e056d25bf065d17ae1b52ac2"
+    },
+    {
+      "path": "jarvis/dsh/model-wire.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "8fcaa64eac88366558efa546070d6535f726f66347a51562a5b841fd972cc5f7"
+    },
+    {
+      "path": "jarvis/dsh/operation-logs-api.test.mjs",
+      "caseCount": 27,
+      "skipCount": 0,
+      "sha256": "10b8ebb8db9c7eb4c0b3a6a3f4c0eea49a874f08ce1900efcaee543558969fc7"
+    },
+    {
+      "path": "jarvis/dsh/org-management-tools.test.mjs",
+      "caseCount": 73,
+      "skipCount": 0,
+      "sha256": "6a5729c5a08c40c1402f23510a6a1060c9a8b90882d55a83dce768bf682079b7"
+    },
+    {
+      "path": "jarvis/dsh/organization-adoption.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "eb3dbf7f602ae64f46c7e1f3708e5b42cee1d5dfea2c6cf547e8b4d21b65b283"
+    },
+    {
+      "path": "jarvis/dsh/organization-gateway.test.mjs",
+      "caseCount": 34,
+      "skipCount": 0,
+      "sha256": "0e2544c30bb0dfd8a765c8e117b17a0404a1817a27e657f91f379a2e1096a120"
+    },
+    {
+      "path": "jarvis/dsh/panel/client.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "9237a7e797b599179a23c59a2b9e1d1d033cab4c83bee19369fff1e8af4bc96b"
+    },
+    {
+      "path": "jarvis/dsh/parallel-task-visibility.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "8903ff73abda7fbb7155cd940260bd764ffc40404fefb69eac74829f002d925c"
+    },
+    {
+      "path": "jarvis/dsh/profile.test.mjs",
+      "caseCount": 4,
+      "skipCount": 4,
+      "sha256": "e96de3f9e7ee670e1b2f598dc21793629e3f9777ca7fa155de353390db56efe8"
+    },
+    {
+      "path": "jarvis/dsh/projects-matters-runtime.test.mjs",
+      "caseCount": 17,
+      "skipCount": 0,
+      "sha256": "4858701015163c098b0c1b8e50671eeb87289857367b70a94c71abbc78049551"
+    },
+    {
+      "path": "jarvis/dsh/prompts-api.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "acba7b187b392519309477fc8051b373954a0e6a57050d078a8e369e3620d8be"
+    },
+    {
+      "path": "jarvis/dsh/prompts.test.mjs",
+      "caseCount": 16,
+      "skipCount": 1,
+      "sha256": "dae0f2daefa52ef9cf6efa61c6cacf5b22b81e128418556f3a8505043755faca"
+    },
+    {
+      "path": "jarvis/dsh/read-capabilities.test.mjs",
+      "caseCount": 11,
+      "skipCount": 1,
+      "sha256": "a949bffbbb4d26517e6ac52586e4ed9a5c2c9638ac90ba47b69da58df2e74078"
+    },
+    {
+      "path": "jarvis/dsh/recent-reports.test.mjs",
+      "caseCount": 22,
+      "skipCount": 0,
+      "sha256": "9cadf8e2b09bc1f922acc355ca125b7f35ce2c542265db6d8eff752574854efd"
+    },
+    {
+      "path": "jarvis/dsh/reply-context-native.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "7233ea30ec6b2db360c6acf0932bf6ba06112af15c32d0aa44c02d8e556db8d5"
+    },
+    {
+      "path": "jarvis/dsh/runtime-lifecycle.test.mjs",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "3caee5e142bd1ff6ae34d4d36d64ed5ce62da2283ad5391dbfab00789a0e429c"
+    },
+    {
+      "path": "jarvis/dsh/runtime.test.mjs",
+      "caseCount": 54,
+      "skipCount": 0,
+      "sha256": "e165916094d0a26a3096e1eedffb6624946fc85036b8909d7214543c67e70e78"
+    },
+    {
+      "path": "jarvis/dsh/self-update-api.test.mjs",
+      "caseCount": 34,
+      "skipCount": 0,
+      "sha256": "63bf9a4de868b315992af96729638a8168289e3990b51d8626d5aeeca030cdea"
+    },
+    {
+      "path": "jarvis/dsh/self-update-worker.test.mjs",
+      "caseCount": 35,
+      "skipCount": 0,
+      "sha256": "1765f31cfee8c97f4473475362ed5794fa82aad5c84ba47f84e940f684eeb67e"
+    },
+    {
+      "path": "jarvis/dsh/self-update.test.mjs",
+      "caseCount": 61,
+      "skipCount": 0,
+      "sha256": "6b252f5c0ea72401ed1ad82660f4f3072bf69a0b102ccd16857b4329cbe9038a"
+    },
+    {
+      "path": "jarvis/dsh/start.test.mjs",
+      "caseCount": 21,
+      "skipCount": 21,
+      "sha256": "27d8bb6937cb19397cf40908fc89bae2df7cb4603b6839de7c4d782578b9d7f8"
+    },
+    {
+      "path": "jarvis/dsh/system-api.test.mjs",
+      "caseCount": 21,
+      "skipCount": 0,
+      "sha256": "6f79d546493bb2b9fccce06210a45620ac00d190512583e0487e93ab9684119f"
+    },
+    {
+      "path": "jarvis/dsh/task-visibility.test.mjs",
+      "caseCount": 30,
+      "skipCount": 0,
+      "sha256": "f5630f80380898562d426280f5169fcd77eccbd808b1f69ed4e19bdedfdb33a1"
+    },
+    {
+      "path": "jarvis/dsh/tool-catalog.test.mjs",
+      "caseCount": 19,
+      "skipCount": 0,
+      "sha256": "e192931bfe2a735800242914aab34152fea360537dabd328d8e8fc8645d35e3a"
+    },
+    {
+      "path": "jarvis/dsh/workspace-hub-api.test.mjs",
+      "caseCount": 68,
+      "skipCount": 0,
+      "sha256": "d385937de7ac97c16621988f8a434890794f8d77340b60a16872a968bfdc11f6"
+    },
+    {
+      "path": "jarvis/gateway-ui.test.mjs",
+      "caseCount": 19,
+      "skipCount": 0,
+      "sha256": "61413e7ab8e07d12433a7de2a8c97ff7fb4164f47faec7ea4683b433115fbb17"
+    },
+    {
+      "path": "jarvis/homepage-ux.test.mjs",
+      "caseCount": 32,
+      "skipCount": 0,
+      "sha256": "3f7cb986bd413f8d217f794d15acca5bdacc38d307882d37e1863809bb53814c"
+    },
+    {
+      "path": "jarvis/instance-lifecycle-ui.test.mjs",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "fcb51eedcf1f3f5e5aa2bb4a308033a995a9c9d1f41827381100f6f3cfe1ac4f"
+    },
+    {
+      "path": "jarvis/model-catalog.test.mjs",
+      "caseCount": 16,
+      "skipCount": 0,
+      "sha256": "cf157393bb5b45ce89967d10f4017ab5c0751df67388e8e337924a592218747f"
+    },
+    {
+      "path": "jarvis/model-picker.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "471d67ce344e42ceaea135db56c446f082908494db0f685941641beb009da29a"
+    },
+    {
+      "path": "jarvis/model-test-ui.test.mjs",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "306f52f87951ea5e912a57361be7f6263c8f9cd50c6c182321ee2de68b26ecf5"
+    },
+    {
+      "path": "jarvis/model-test/runner.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "74c29b1643c325a7393bf9c54385ac3c9b4f5b55c997a58757b4c55d9f5f6ff8"
+    },
+    {
+      "path": "jarvis/model-test/service.test.mjs",
+      "caseCount": 21,
+      "skipCount": 0,
+      "sha256": "c0c63c77c84bb8c3740bda5dd3945f32c26d0eda8c06bb69ee9f95868f71c445"
+    },
+    {
+      "path": "jarvis/model-test/vault-client.test.mjs",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "c3fcdad177873ee6258e639bf586cfdb3ec208635f3976f9dacbc3a7a00e012a"
+    },
+    {
+      "path": "jarvis/operation-logs.test.mjs",
+      "caseCount": 107,
+      "skipCount": 0,
+      "sha256": "bcdaa57683d2ff34c1ed8ed214bdb00b5c3eed52016c26e28c985f57ca38e8da"
+    },
+    {
+      "path": "jarvis/operation-logs/operation-logs.test.mjs",
+      "caseCount": 191,
+      "skipCount": 2,
+      "sha256": "375f6b9c8e7c5bd4322787929bc82839f310a9987443e4f8e1840538d61d6b38"
+    },
+    {
+      "path": "jarvis/org-workbench.test.mjs",
+      "caseCount": 50,
+      "skipCount": 0,
+      "sha256": "d475f18fddc929d954d080a64208c6f152c4c01030587aa3657b41f8a4084997"
+    },
+    {
+      "path": "jarvis/organization-copy.e2e.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "24f5bd4436a54f3cb9220de80e79711f454756bf48fc74510acd79ecc2f3eb20"
+    },
+    {
+      "path": "jarvis/organization-loading.test.mjs",
+      "caseCount": 16,
+      "skipCount": 0,
+      "sha256": "eb8224550a193e6af4f8bbca2a201381318ea0c1c0bdda330b8bf2077de568a0"
+    },
+    {
+      "path": "jarvis/organization-move.e2e.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "2b0fc2bdc7783cf544e771ea0d55c2094f0cf62bcb53ba0b7a49b934464693a9"
+    },
+    {
+      "path": "jarvis/plain-language-copy.test.mjs",
+      "caseCount": 9,
+      "skipCount": 0,
+      "sha256": "010e19e6b2951c59e61430b73ead5765ee935444c11f83b9701f5af872f42e79"
+    },
+    {
+      "path": "jarvis/process-runtime/artifact-http.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "278cde99fb37fa40ac4f9938ebb2438e18aa38ed168f00240f73c6de2345419d"
+    },
+    {
+      "path": "jarvis/process-runtime/artifact-verification.test.mjs",
+      "caseCount": 13,
+      "skipCount": 0,
+      "sha256": "d850999b85e3911381a829ed4bd5a553a719145c8c530b7792dc7f29921f0f69"
+    },
+    {
+      "path": "jarvis/process-runtime/capability-applications-review.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "e23e2d38bc4a3eabd8fc633f997af0f095c0addb830513c48263aef8b2da4cf2"
+    },
+    {
+      "path": "jarvis/process-runtime/capability-applications.test.mjs",
+      "caseCount": 13,
+      "skipCount": 0,
+      "sha256": "51558254fb3dd52e331776729295758b03cfe4fb1de5f90ca276e33f5141797f"
+    },
+    {
+      "path": "jarvis/process-runtime/capability-force-delegation-review.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "11dfde6d8d2779d664bcea9f648802f02819a51d286d6d678a67b9f0553659fc"
+    },
+    {
+      "path": "jarvis/process-runtime/capability-native-application.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "ff38380c7cdb6398c232f2f6db8de977def9ae3fab74b07c809db46f652c07af"
+    },
+    {
+      "path": "jarvis/process-runtime/capability-waiting-delegation.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "d9795051f1a17fb2e65d71ff798ce6cc15734ebb66bcda9e4891e2ebdb875726"
+    },
+    {
+      "path": "jarvis/process-runtime/control.test.mjs",
+      "caseCount": 46,
+      "skipCount": 0,
+      "sha256": "457cfa11e4d13eb5b4b93fd817b11bb2e3dafc011235e83894a2a3a59233450b"
+    },
+    {
+      "path": "jarvis/process-runtime/conversation-host.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "8ef9f3cf0189089561f5ccad9387284197a8d05fd881c3d90853eed5d132d68f"
+    },
+    {
+      "path": "jarvis/process-runtime/conversation-http.test.mjs",
+      "caseCount": 22,
+      "skipCount": 0,
+      "sha256": "daafe3d2ac5653ed4882ec2b667933498dbfc6417526c4053d38db3e1ebcee0b"
+    },
+    {
+      "path": "jarvis/process-runtime/credential-execution.test.mjs",
+      "caseCount": 6,
+      "skipCount": 5,
+      "sha256": "b34aa1fd680d27c796cc7aaf63b70152bb155bf727224b884c8fc8a137ef36e0"
+    },
+    {
+      "path": "jarvis/process-runtime/credential-workflow.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "e5b3c2e80b0c36c98903955ef12dcd1389e02d5ce6beabfbfe5cec679f09e93c"
+    },
+    {
+      "path": "jarvis/process-runtime/delegation-bridge.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "283e4167ed4eac14b3408cc8b8b2f63b94cd4f5205a08988758019c7dd584c79"
+    },
+    {
+      "path": "jarvis/process-runtime/delegation-manager.test.mjs",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "8d781014c9a1b3e764495a5a4115f513e0d56594eb8fb52c7b46b72433de6c5a"
+    },
+    {
+      "path": "jarvis/process-runtime/delegation-process.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "69e92beb5ad9698033cfd2abc17b56848d146476b2973513f29dd89109ab2a23"
+    },
+    {
+      "path": "jarvis/process-runtime/delegation-recovery.test.mjs",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "a9d7f41c2abd8f7c3ac7660e6fdbac231821749bd7cc32664a8212cbddaa148e"
+    },
+    {
+      "path": "jarvis/process-runtime/department-waits-process.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "eda72439e4aa7dcd8f851aa58ed9e4c5b1b7534428e43871522f517f979319dd"
+    },
+    {
+      "path": "jarvis/process-runtime/draft-publication.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "49c2240d6dc13e7be1516c84e1fc14250afc897f65517e7361bb13430000900b"
+    },
+    {
+      "path": "jarvis/process-runtime/dsh-bridge-lifecycle.test.mjs",
+      "caseCount": 9,
+      "skipCount": 9,
+      "sha256": "bc60a01fa0e834272832b66ab731d2fba1ca9138ca1d0743a388588f012bd03a"
+    },
+    {
+      "path": "jarvis/process-runtime/dsh-bridge.test.mjs",
+      "caseCount": 26,
+      "skipCount": 0,
+      "sha256": "b619d2598816b53d1eca30c4f929aaf159982013e01719b6b2641bf8be00f512"
+    },
+    {
+      "path": "jarvis/process-runtime/export-acceptance.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "2977210bc21d3de2a55fb44fabef682db90e617892f3d8730d90ca8e41ad4c9b"
+    },
+    {
+      "path": "jarvis/process-runtime/github-draft-file.test.mjs",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "45002aad3679178fade5a5107dbc1e004408abcaeb9ceb45a330f45dfb959bd3"
+    },
+    {
+      "path": "jarvis/process-runtime/github-draft-native-binding.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "36c2223db14ea3862c15948f83747198f016d920654d51be3d9645c58191c94d"
+    },
+    {
+      "path": "jarvis/process-runtime/github-draft-pack.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "9fb6b440b428522365af65f69302a9e613c83171efddfdc3f46b232280aab394"
+    },
+    {
+      "path": "jarvis/process-runtime/github-draft.test.mjs",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "4d4752167442a0fafa2379adaf60217be2a97aa812d5b62391355c8940b18921"
+    },
+    {
+      "path": "jarvis/process-runtime/handoff-lifecycle-early-init.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "62f04202c4d70f77b9c01c5bfb83c136eed32c41d179b317149f21016777fb15"
+    },
+    {
+      "path": "jarvis/process-runtime/handoff-lifecycle.test.mjs",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "7699458d40fcba30b39f773f7a507e271e217a46206500071bcf3e568ffb12bc"
+    },
+    {
+      "path": "jarvis/process-runtime/handoff-process.test.mjs",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "9498d6483b9f0a5dc8d9b553c60a61e715ce22a8ce2a720d1b198de558a392e2"
+    },
+    {
+      "path": "jarvis/process-runtime/integration.test.mjs",
+      "caseCount": 6,
+      "skipCount": 6,
+      "sha256": "caa2dd625f8109b4ae0b2f7b60147868bacdb321c540395b2d5408cb221d6650"
+    },
+    {
+      "path": "jarvis/process-runtime/live-topology-restart-review.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "e83299451351927d6d38006e17fe8ec9ce6f75306d3e90893f8f0b8252469609"
+    },
+    {
+      "path": "jarvis/process-runtime/live-topology.integration.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "6ee014dcb2ac54d3c098e0af1868e919c61e9b25ee964852fc1a341ea96d8c94"
+    },
+    {
+      "path": "jarvis/process-runtime/manager-delegation-lifecycle.test.mjs",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "230268a1b653c1c04b71d7fc33c1c9b44c1e305f1bd18303f80df7228e9eb72a"
+    },
+    {
+      "path": "jarvis/process-runtime/manager-lifecycle.test.mjs",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "1b9e6d9bbec42f0795773a01006edb123d3bbf7ca13fcd5de333669f78589b27"
+    },
+    {
+      "path": "jarvis/process-runtime/manager.test.mjs",
+      "caseCount": 35,
+      "skipCount": 0,
+      "sha256": "1a3fab121acfc2d9caaae46041d35295dcfa33d6465d2a4a2a3e0c53ee9abfa5"
+    },
+    {
+      "path": "jarvis/process-runtime/model-isolation.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "7494cbb16cfd9f430b48ed84bd9870b8a77c51462e4658787de302bbeddf01b0"
+    },
+    {
+      "path": "jarvis/process-runtime/model-verification-process.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "a12b4ac38448b1aa24223845b5a33387fe5293cdcc6289c68620de2ea09ff2f0"
+    },
+    {
+      "path": "jarvis/process-runtime/model-verification.test.mjs",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "8f6344346c978c69d6a9514a774a085e872a652bc812d16302fe4d4a00286844"
+    },
+    {
+      "path": "jarvis/process-runtime/multilevel-native.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "b80536d9e389cb08befaed0f9ec02786bed6df962a1f370a774df392d18992aa"
+    },
+    {
+      "path": "jarvis/process-runtime/native-capabilities.test.mjs",
+      "caseCount": 3,
+      "skipCount": 3,
+      "sha256": "2d0180d7a0e85a6c4a14a8b01bbf8103e048048b9d976c736d43b54d9a6e584e"
+    },
+    {
+      "path": "jarvis/process-runtime/native-host.test.mjs",
+      "caseCount": 62,
+      "skipCount": 62,
+      "sha256": "09ec6e541ee50b54fac6009d2cb4778e01519e30556574e4a47232f3ae1adf41"
+    },
+    {
+      "path": "jarvis/process-runtime/native-lifecycle-ancestry.test.mjs",
+      "caseCount": 5,
+      "skipCount": 5,
+      "sha256": "6c17611b8b7d4c00df6a0d74e761ca1388456ef3e700b6efd05b235be817e231"
+    },
+    {
+      "path": "jarvis/process-runtime/native-operation-gate.test.mjs",
+      "caseCount": 9,
+      "skipCount": 7,
+      "sha256": "668dcbf6c2ca7b6de1d262f98b9ef6e0403debb7565eb36d3a77c07896fa8e06"
+    },
+    {
+      "path": "jarvis/process-runtime/native-owner.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "39bda625806d1588014d79494d41aead07fd872620f1676849a81253fbcbf9a0"
+    },
+    {
+      "path": "jarvis/process-runtime/native-plugin-scope.test.mjs",
+      "caseCount": 1,
+      "skipCount": 1,
+      "sha256": "255a9343cb57a5dea1d3d554080abac6ea7c008353a3407bbc4a2e9fe180c05d"
+    },
+    {
+      "path": "jarvis/process-runtime/native-transport.test.mjs",
+      "caseCount": 18,
+      "skipCount": 0,
+      "sha256": "f590534d5ecdd3a02f0259dfb958b39c2205af861298363b4b1042cc137beb93"
+    },
+    {
+      "path": "jarvis/process-runtime/on-demand-materials.test.mjs",
+      "caseCount": 3,
+      "skipCount": 1,
+      "sha256": "deb07bb0b140d1945a4d87d90c77e7957943deabdd4ed6d7a9aed9723cdcd2b6"
+    },
+    {
+      "path": "jarvis/process-runtime/on-demand-operations.test.mjs",
+      "caseCount": 2,
+      "skipCount": 1,
+      "sha256": "44e355f9d8e5937d731c5870cd2a430bf39d7906758b1a849eb4f3d1074d0484"
+    },
+    {
+      "path": "jarvis/process-runtime/operation-changes.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "298083d925acb06804ac65cb84faf84096c2d8153d6ea5ce497a60cb56a60b6b"
+    },
+    {
+      "path": "jarvis/process-runtime/operation-permit-process.test.mjs",
+      "caseCount": 7,
+      "skipCount": 7,
+      "sha256": "eac1346aae7d2411a988b27daeeffca9fccb34ca69642b97d2a1960e1e2b347b"
+    },
+    {
+      "path": "jarvis/process-runtime/operation-permits.test.mjs",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "46c9bac441bce726be0758ab6d363b931255df0c9fe52015ed93e10d2f1c4adb"
+    },
+    {
+      "path": "jarvis/process-runtime/operation-recovery.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "d24f8ab646889ef0fd7eb45dfd36c8e69f38c0c6e3199174a2effaa84afec02f"
+    },
+    {
+      "path": "jarvis/process-runtime/operation-stops.test.mjs",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "860f606af5018b40fbb326c45ef88a55a37569b35b6faee551a9b4049651b189"
+    },
+    {
+      "path": "jarvis/process-runtime/organization-copy.test.mjs",
+      "caseCount": 9,
+      "skipCount": 1,
+      "sha256": "6d90418763e6c035c1446c47aa24af0ded24ee7c4c864a8832f48369a01c91ef"
+    },
+    {
+      "path": "jarvis/process-runtime/organization-directory.test.mjs",
+      "caseCount": 8,
+      "skipCount": 0,
+      "sha256": "1f9f9cf13f991d529b26fac60c5242d09bb9dc5d5f794ee6ce19ba5cf1bf9ff9"
+    },
+    {
+      "path": "jarvis/process-runtime/original-adoption.test.mjs",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "6aea5c2015082b37c115115ba6353ac22c8b6625d1711cdc58f34088d5e78845"
+    },
+    {
+      "path": "jarvis/process-runtime/parent-repository-delegation.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "ac1408d6884175b935ab3f3960213b9e685fedd55f9883e972c179da838d15a1"
+    },
+    {
+      "path": "jarvis/process-runtime/parent-repository.test.mjs",
+      "caseCount": 26,
+      "skipCount": 0,
+      "sha256": "b67cac5186a4c89d721dc0401d53bd6218c146ed664b488bb0344c8e6311c29e"
+    },
+    {
+      "path": "jarvis/process-runtime/preparation-deadline.test.mjs",
+      "caseCount": 11,
+      "skipCount": 7,
+      "sha256": "d9d02740a4a55fc1c0f40b484703694b211e4b5a420c9ffdf6953ca702fb8c67"
+    },
+    {
+      "path": "jarvis/process-runtime/reparent-blockers.test.mjs",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "a318c26a7cc5447361294287f22a06ba27beed21698abe12998ba1b25759f490"
+    },
+    {
+      "path": "jarvis/process-runtime/reparent.test.mjs",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "6d90d3306e298732f08b55feff5ecda8f969001b61f9cb398c4b9fcfe73ec4d8"
+    },
+    {
+      "path": "jarvis/process-runtime/reply-progress.test.mjs",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "6f86b56c196baf03af5da0c4f34381f276101cbd61a64bdf1e14db094c71d9be"
+    },
+    {
+      "path": "jarvis/process-runtime/research-draft-native-binding.test.mjs",
+      "caseCount": 3,
+      "skipCount": 3,
+      "sha256": "11a5bfa3e7f242a3bfa625cbbe80cb6321edd7d6f9fc7a90350154d1b1fd40b0"
+    },
+    {
+      "path": "jarvis/process-runtime/root-resume.test.mjs",
+      "caseCount": 22,
+      "skipCount": 0,
+      "sha256": "32c651ece9ba446bc4af76ecd1c40384f832797f97615f396a38e466fe46f5b0"
+    },
+    {
+      "path": "jarvis/process-runtime/scoped-save.test.mjs",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "bf814169023567c87544abbb3102da1226f539ac8502016633ab6a43011a5c1d"
+    },
+    {
+      "path": "jarvis/process-runtime/shell-recovery.test.mjs",
+      "caseCount": 8,
+      "skipCount": 1,
+      "sha256": "2334e135e04cc4b1306faaae27fa9dc0f7c0dad3ba135be0160fdb59f0d93442"
+    },
+    {
+      "path": "jarvis/process-runtime/startup-progress.test.mjs",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "3e7fc1a419c6aa118b34be8ee8a3daf50facc54f8ac3236091558470c613e2d4"
+    },
+    {
+      "path": "jarvis/process-runtime/transport.test.mjs",
+      "caseCount": 9,
+      "skipCount": 0,
+      "sha256": "27a2a1d6c12de42bfb129b3e1f77b29de48c0ab5ab48f74a5c56955be630e295"
+    },
+    {
+      "path": "jarvis/process-runtime/wave1-runtime.test.mjs",
+      "caseCount": 24,
+      "skipCount": 0,
+      "sha256": "90517b19be6581494ed5f9319498ba0a5d81974467592ca06763ba19bad740da"
+    },
+    {
+      "path": "jarvis/process-runtime/worker-catalog.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "0bc9666e83316a774487571585c6d4e68668af82917adec11314ff51c21fb878"
+    },
+    {
+      "path": "jarvis/process-runtime/worker-execution.test.mjs",
+      "caseCount": 5,
+      "skipCount": 1,
+      "sha256": "8282984a59f739cb4a616d939b1ca399a49f9fd5487fc13df41f03dab2f1cc5b"
+    },
+    {
+      "path": "jarvis/process-runtime/worker-help-native-binding.test.mjs",
+      "caseCount": 2,
+      "skipCount": 2,
+      "sha256": "3fa642a4c10cc544d851f40f4529609e5c9c322f3379e2934f769df19b286a30"
+    },
+    {
+      "path": "jarvis/project-hub-ui.test.mjs",
+      "caseCount": 20,
+      "skipCount": 0,
+      "sha256": "141c788179c5240155eb3d74d9f362fafe06f305f27f1e0faef68fed1efdc100"
+    },
+    {
+      "path": "jarvis/projects-matters-acceptance.test.mjs",
+      "caseCount": 27,
+      "skipCount": 0,
+      "sha256": "2d7539032bc7e757c56927015fde95532240806477a470930f7c0b0e41e86d58"
+    },
+    {
+      "path": "jarvis/projects-matters-ui.test.mjs",
+      "caseCount": 92,
+      "skipCount": 0,
+      "sha256": "3a13ce7736fd34db0e9ed152d7d2f4fe79c5858d930e161a515a2f7276d705ec"
+    },
+    {
+      "path": "jarvis/projects-matters.test.mjs",
+      "caseCount": 131,
+      "skipCount": 0,
+      "sha256": "f1608623fde4c2e54abb7a98bee77af20974886a3ed52fe957c5b396edcfaa78"
+    },
+    {
+      "path": "jarvis/prompts-ui.test.mjs",
+      "caseCount": 20,
+      "skipCount": 0,
+      "sha256": "aa5911f9fd02e726d1a20b9c647b1a30c5261b19258f953bc092bee4c5b38e8b"
+    },
+    {
+      "path": "jarvis/scoped-save.e2e.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "6b5c8269fb3b988b0a5fd8aea85d07d0e7b98006d54f934a906d5c6779326390"
+    },
+    {
+      "path": "jarvis/self-update-ui.test.mjs",
+      "caseCount": 59,
+      "skipCount": 0,
+      "sha256": "99adfd8e466d397ee86fb2f8aac52626f09625293bfa20011d5beaf65db656d7"
+    },
+    {
+      "path": "jarvis/server.test.mjs",
+      "caseCount": 5,
+      "skipCount": 1,
+      "sha256": "e03c00ff8882d8a46baeecf5fe98b969f9469eba2fe391272f2d84dd59dc9f45"
+    },
+    {
+      "path": "jarvis/task-visibility-ui.test.mjs",
+      "caseCount": 31,
+      "skipCount": 0,
+      "sha256": "85022e71d342a7565ac8fa8aa9c184c614b08610439d2fc62369718c018d9fc0"
+    },
+    {
+      "path": "jarvis/task-visibility.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "1169362516568572e6623387221f2ed52ea52e656d3ed87c9b743146f374cfbf"
+    },
+    {
+      "path": "jarvis/ui.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "c09b88a7e9809be7a336f25a155dcd112a67a4ec41c5fbda7769ad5af9076de2"
+    },
+    {
+      "path": "jarvis/workspace-hub-ui.test.mjs",
+      "caseCount": 62,
+      "skipCount": 0,
+      "sha256": "ee2e4e4901db8c6c86faef890102fc75bf27e3def5a69ac57b9cf44d4ea4c0b5"
+    },
+    {
+      "path": "jarvis/workspace-hub/workspace-hub.test.mjs",
+      "caseCount": 101,
+      "skipCount": 34,
+      "sha256": "e53ed70bb51fb9853c9d918bb5e5734c1bf5b147a325cd8847c6109cfd6aab51"
+    },
+    {
+      "path": "scripts/delegation-evidence.test.mjs",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "e93bad202c6fb0a374cb78fadfa7dcbf15eb45061c05d973c92595969bdd0da7"
+    },
+    {
+      "path": "scripts/delegation-experiment.test.mjs",
+      "caseCount": 31,
+      "skipCount": 0,
+      "sha256": "e66ac8388547606cb60d7b327a5a53b351627f81210507f6b48f0055bb006055"
+    },
+    {
+      "path": "scripts/rsi-gate.test.mjs",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "296d02eee195e572209c4327b081ea3b75385af12b381a2be7e70f83638f6838"
+    },
+    {
+      "path": "scripts/rsi-instance.e2e.mjs",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "d625509e0a0d0affbf9c62f04ec394b66edca8209a2278ac2f2ed3f210106ee1"
+    },
+    {
+      "path": "scripts/rsi-intake.native.mjs",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "e30d38997d76d9315f60e202fa9bebf3c73314f6c63018c47ae831a318942740"
+    },
+    {
+      "path": "scripts/rsi-intake.test.mjs",
+      "caseCount": 24,
+      "skipCount": 0,
+      "sha256": "dd0bd1f865f91f08a6cf5139ff6fd7d7f5bf5a891499807627b84c57390954e8"
+    },
+    {
+      "path": "scripts/rsi-metrics-release.test.mjs",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "e6d0d4d2a872d5119ec47b443c0992422c66499a4513e4581ee8400534b097a3"
+    },
+    {
+      "path": "scripts/rsi-metrics.test.mjs",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "07bb838b90187432d7cb023e71a5c5830878346cbabd3b7fae91b67e0d78b5c2"
+    },
+    {
+      "path": "scripts/rsi-observation.test.mjs",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "1cd73a053790300ffe91b1e8fdd62ab33214280f7e097a8e91929146e9d079e0"
+    },
+    {
+      "path": "scripts/rsi-package.e2e.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "9627b3f813eb9c46245c0567510866fe99fa2647ac3aaab7b8e379ef6ba36025"
+    },
+    {
+      "path": "scripts/rsi-package.test.mjs",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "d5a23022362274cd69c62e751b95442bc2282ecc6f0704533ae49f5847617777"
+    },
+    {
+      "path": "scripts/rsi-recovery.test.mjs",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "fde613ab48ea3f150a02d62af27c21409751dc788c9744317ef595dacffc1a1e"
+    },
+    {
+      "path": "scripts/rsi-release-work.test.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "8a0521d21707d2a356fc6f81967ec4b390bd974a1febdd54422140710622c8cc"
+    },
+    {
+      "path": "scripts/rsi-research.native.mjs",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "9d35a54437ccb0ca2b2de897a054fcae331b237ec5372e8b7b2cb7bae43106ba"
+    },
+    {
+      "path": "scripts/rsi-verify.test.mjs",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "4094539e36f36dd85ad9dc6db50ab606355467749824b0a650203f3797efe96a"
+    },
+    {
+      "path": "scripts/rsi-worker.test.mjs",
+      "caseCount": 9,
+      "skipCount": 0,
+      "sha256": "a560fe86550111995cc44c7b85f349ba8b454b7546e0261e942a2c0468a10981"
+    },
+    {
+      "path": "tests/admission-context.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "10d4febfefb890dcef404e3119bb1b4a27c78ff913c8d5b178170ef7be92c12d"
+    },
+    {
+      "path": "tests/assessment.spec.ts",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "3d1c5c2dd12bfd5ae2e7545d602231e0145dc66d3cc135b0eee76283a26d9a60"
+    },
+    {
+      "path": "tests/autonomous-execution-closure.spec.ts",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "bf97ba235552be8ecfd066c293662e625ed81764d463927ed26735609ac89495"
+    },
+    {
+      "path": "tests/background.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "d74c22ea95a8596523c6f87815e86e50bb015526766a6fdbae832e4c90e45dbf"
+    },
+    {
+      "path": "tests/bundle-patch.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "9ea65ef657ecccdbbe21cf755ca356ac6242ebc7f078e4af7e19418f8308ea1e"
+    },
+    {
+      "path": "tests/business-verification.spec.ts",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "6beb439fb4108e23b6794160e2c6a936e269e0b44767e8496c5fc5d1db10a152"
+    },
+    {
+      "path": "tests/cache.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "3f3d3170ad71d91d1e776bdefdc4ba454f5c136c78a9a17b6e6e4f1677c699b0"
+    },
+    {
+      "path": "tests/cards.spec.ts",
+      "caseCount": 9,
+      "skipCount": 0,
+      "sha256": "a11df02aca4df69ecec161bc978271834002127695ea14dca7d18a94356a93f4"
+    },
+    {
+      "path": "tests/class-docs.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "a48777f613c42ab1be33c16ebf09f51a344bdfa86fc732a055d5d62b44fb69fd"
+    },
+    {
+      "path": "tests/client.spec.tsx",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "d461100292003de600d2154c5273212cb07e571c03870ff5200b95c205fca99e"
+    },
+    {
+      "path": "tests/commands.spec.ts",
+      "caseCount": 22,
+      "skipCount": 2,
+      "sha256": "af4011e4fa7aedbf60cf5b477005bf10eda11d09c3d941e63e55e0c78c160668"
+    },
+    {
+      "path": "tests/controls.spec.tsx",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "ce04bb9da35f61cb2de567326d0d65231b0893468af3ab0ccd5b5f17b7140c23"
+    },
+    {
+      "path": "tests/copy-seed.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "4787d152ad5c7ad25d7bdf7356238bbbf76da5bad048a1fe6806f104e9334c5a"
+    },
+    {
+      "path": "tests/core-delegation.spec.ts",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "aed0247a6cb32e0fefe7002ce3ab8b68da14598cb96d77c019bfdf0984aced1f"
+    },
+    {
+      "path": "tests/core-engine.spec.ts",
+      "caseCount": 156,
+      "skipCount": 0,
+      "sha256": "234086189cdc307a23302a57fe53c1e3b6f08bed77efee5352b7670556ba5ef6"
+    },
+    {
+      "path": "tests/delegated-draft-worker.spec.ts",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "ba62ce0a63e77625152207239d312a54202572132f51e9c8e7f510b076b09996"
+    },
+    {
+      "path": "tests/delegation-history.spec.ts",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "9259d226311fdc38be2f1b1ace6ff5f363962a80d16e1a439c49097c179b0c32"
+    },
+    {
+      "path": "tests/delegation-preparation.spec.ts",
+      "caseCount": 16,
+      "skipCount": 0,
+      "sha256": "a8ba47af69330e9b28deca1f35b786c67025c81abd3b8566ab9e3aebcf3b67d9"
+    },
+    {
+      "path": "tests/delegation-stop-fence.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "2aa7e46cde90b02c1c0e170af601b17d7ae5f696e65cd2eb8291fe1e09cd3a0f"
+    },
+    {
+      "path": "tests/delegation-suspension.spec.ts",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "f23f9e17662e1390f5b2b67cbb4112a5a99e5503dcf12b603ce22015ac3c44c9"
+    },
+    {
+      "path": "tests/delegation-user-input.spec.ts",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "703240af20b3b83fe1c479e7e224b273cf66b95b21a29072854dd9ce087fb87f"
+    },
+    {
+      "path": "tests/delivery.spec.ts",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "9830a444f8f758318902512ef93d594a868fc71572e3963be29c4b9b84c20ebb"
+    },
+    {
+      "path": "tests/department-notice-scan.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "b429ab4d29fd373db6379e37c684e5720bef11fc14f61b8dfe34f010dbd7c183"
+    },
+    {
+      "path": "tests/deployment-concurrency.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "24dbb92b06a9afacc9445cb35a164ea59cd523af88af4a439cc15b8ae9901e6b"
+    },
+    {
+      "path": "tests/deployment.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "48c153ee803e0904ff87fdfcd90067393f252eeeda3e8956d2037b0a779cb825"
+    },
+    {
+      "path": "tests/docs.spec.ts",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "c3e282da9d6fe6a2d0d0aed4a90b87d07d561bea5bc9120ec0c23974fd258f54"
+    },
+    {
+      "path": "tests/draft.spec.ts",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "a16a8df0bece6c42733e5e56dcb811aa17f6748a488a86d29d91ac9587178caf"
+    },
+    {
+      "path": "tests/effects.spec.ts",
+      "caseCount": 13,
+      "skipCount": 0,
+      "sha256": "2f43ec3af1da76c933aba941f4bf6525c973308646cd0ea9811bb9cc5b0ffb3b"
+    },
+    {
+      "path": "tests/environment.spec.ts",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "4dee18c6450227304eb69746282e86fd9f036baa21998fb1e550d14feec4433c"
+    },
+    {
+      "path": "tests/execution-summary.spec.ts",
+      "caseCount": 17,
+      "skipCount": 0,
+      "sha256": "1f7717fe5d32955e7b7ab108f5beee1a74171d5b3c4090039982be6b4ce91e01"
+    },
+    {
+      "path": "tests/executor-native.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "c3449723807fa9aaf3d81e62efb13b41911964e812e36722d108b25bdd69c85f"
+    },
+    {
+      "path": "tests/explicit-retry-safety.spec.ts",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "d9b40893fda481fd83f0c0a3ff4c5991371c7f08737347e62484b062b1e29b50"
+    },
+    {
+      "path": "tests/feishu-image.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "3bc0e9b4a6cc06c492a161506994c8686167cbfb903c15a5aecc5f715a1ff7e4"
+    },
+    {
+      "path": "tests/feishu-read.spec.ts",
+      "caseCount": 8,
+      "skipCount": 0,
+      "sha256": "e94c7759e4ab1fa95b2f4f550e327840d6c9664b9479077ca1368719ccfb7c13"
+    },
+    {
+      "path": "tests/followup-after-admission.spec.ts",
+      "caseCount": 8,
+      "skipCount": 0,
+      "sha256": "a6e6eac678f27c4e532edefaa28335abd5d201e5c0793cda1145664e4eb3966a"
+    },
+    {
+      "path": "tests/followups.spec.ts",
+      "caseCount": 16,
+      "skipCount": 0,
+      "sha256": "22e8ba70885a70a1673a1ddfd9f17d491308dc6a586b3a0e114b1106de9e093d"
+    },
+    {
+      "path": "tests/gateway-persistence.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "93549f149ffa870ec205d4712d6ec5691a6dac4d4a3ba13800f3d32907dd6b04"
+    },
+    {
+      "path": "tests/gateway-pump-idle.spec.ts",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "b6939ca56de174f613832eb42de1700815d2c26bcc45923c9f9ff51be6c1f9dc"
+    },
+    {
+      "path": "tests/gateway-routing.spec.ts",
+      "caseCount": 25,
+      "skipCount": 0,
+      "sha256": "bc390323ef32ba2e42ceebfb03e01c0d0aef437b9fab24a6b8a9be6d5e63dedb"
+    },
+    {
+      "path": "tests/gateway-store.spec.ts",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "a911184e0bf75ca199799b65018ad75fc8cc61b617b26397fab9d0507234f5ab"
+    },
+    {
+      "path": "tests/gateway.spec.ts",
+      "caseCount": 40,
+      "skipCount": 0,
+      "sha256": "dcbb310457845514d512e85157e4d0978f38b2ebb7d4b7d7c9bc1f293b89c5de"
+    },
+    {
+      "path": "tests/github-connection.spec.ts",
+      "caseCount": 22,
+      "skipCount": 3,
+      "sha256": "62cb380421197ccaf22386b01b2f40fb6c490559675a9379cf8d80d71f1217a6"
+    },
+    {
+      "path": "tests/github-credentials.spec.ts",
+      "caseCount": 12,
+      "skipCount": 2,
+      "sha256": "27a7539e6521e49888a3a7f0cd7be63863e614896f05aac5dc0d303bc364d557"
+    },
+    {
+      "path": "tests/github-draft-file.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "feca8a310a726e2b7a7e5eb227c1b362402a3d818bf83895c2556740ed42a60d"
+    },
+    {
+      "path": "tests/github-draft-grant.spec.ts",
+      "caseCount": 24,
+      "skipCount": 0,
+      "sha256": "8f95140f02b341f30d77a360834f749c78ae53158a2a3400098b9305ce0c54ee"
+    },
+    {
+      "path": "tests/github-draft-history-tracker.spec.ts",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "cec7a1000bd5c788ce308cd96d9a02d36e92c119b314aee7457cad3e1cf403c5"
+    },
+    {
+      "path": "tests/github-draft-history.spec.ts",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "b6afe05688c94935cfd9117550f5ab3b87e40f199dbcb7c735cc52eea5d2cfc4"
+    },
+    {
+      "path": "tests/github-draft-local.spec.ts",
+      "caseCount": 9,
+      "skipCount": 1,
+      "sha256": "08eb4cf94230f3a7c769ec6c75e9e54f0d38e497262cd27d0c8e0e0c26c61d7d"
+    },
+    {
+      "path": "tests/github-draft-owner.spec.ts",
+      "caseCount": 21,
+      "skipCount": 0,
+      "sha256": "9d6b75fdfbf65b0a42bf8fddc9c2e3e06c006536b2397a3276dce2081ab9fbbd"
+    },
+    {
+      "path": "tests/github-draft-push.spec.ts",
+      "caseCount": 16,
+      "skipCount": 0,
+      "sha256": "91cd527a6adead589372dc112ef3889762a9db162d2204939a7ee159b7b6b53e"
+    },
+    {
+      "path": "tests/github-portable.spec.ts",
+      "caseCount": 19,
+      "skipCount": 1,
+      "sha256": "98057a7039933e8bfe19cb0664253bdab7cd73bfcf8dcf89e63740a2cc8ec2e4"
+    },
+    {
+      "path": "tests/github-read.spec.ts",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "237fcef412823686fb1c3f1f509377039b73ae932a64ae197e92a2346b3ad239"
+    },
+    {
+      "path": "tests/handoff-recovery.spec.ts",
+      "caseCount": 17,
+      "skipCount": 0,
+      "sha256": "710bd36486385c9ff38f9033e07faa83a83af18dcab5783d5061ba269cdc25c0"
+    },
+    {
+      "path": "tests/handoff-session-recovery.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "ff761725e07a68cb9c3aff00590b38340212c5bf9abf095f802a0ffdae44c802"
+    },
+    {
+      "path": "tests/health.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "afae82f2f5699e5c420542436c6bd0456f743f2a52eaea55c8f512633f4116ea"
+    },
+    {
+      "path": "tests/http.spec.ts",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "d015cb987f62fdc1c51a94569f9169af91f594c98b957a44b9f6122a347c11c4"
+    },
+    {
+      "path": "tests/index.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "835210ba734a21e01240852a97940180d74b6ae03f3b05bb8233f1c279e9903f"
+    },
+    {
+      "path": "tests/local-organization-setup.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "0310e6efe325658fa555e71dac70f678f844abf80a2215a3ec033797479e3c37"
+    },
+    {
+      "path": "tests/locales.spec.ts",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "1d250eb858796e864d811d3a92f8add7b253f492e1c6cb34845b55d2e2d1b764"
+    },
+    {
+      "path": "tests/machine-settings.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "8b3f258ebe16f3b772603907e029db27b1b58a795743bdf3e0d64f99e42595b8"
+    },
+    {
+      "path": "tests/markdown.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "099ae419c0000432ef13e83f7383a6c74297cd7f8f6f6d70949caa1a22fa8af9"
+    },
+    {
+      "path": "tests/marks.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "22cf8ea8cf16d80389d12946828d110af12820dda9a2b18d6fbb0e312b7759ef"
+    },
+    {
+      "path": "tests/matter-batch.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "e9871bd9e635459d5deecc614ae31867a8b3273e1541f7c5a94278a7524a8818"
+    },
+    {
+      "path": "tests/migration.spec.ts",
+      "caseCount": 19,
+      "skipCount": 0,
+      "sha256": "5c8fa242dc206ddfca61d3d2aee84ff1e462f64d6f950c7f50730a20be0ef7b1"
+    },
+    {
+      "path": "tests/model-surface.spec.ts",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "728d60a40516c715c8290146d94e7b49c88e054a7a3a071cdd5422b6172d2e0b"
+    },
+    {
+      "path": "tests/model-verification.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "e2169f404c412419839e2a6d6dc3ab9d46da8c144e1d602446e235f90367fc2c"
+    },
+    {
+      "path": "tests/native-model-picker.spec.tsx",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "f7313a88ee192105a537e9f4924357cae95337d630681b3d00158a444a62dd33"
+    },
+    {
+      "path": "tests/navigation.spec.ts",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "d0e6190ef0a7831c793d0776a951015c918cf5777c4e3e1b79fc1683eab282ae"
+    },
+    {
+      "path": "tests/on-demand-materials.spec.ts",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "a77c6ad462d8ede61329fea8865d8e09f900b2a5c308db4559e3dac89bfad1c4"
+    },
+    {
+      "path": "tests/on-demand-operations.spec.ts",
+      "caseCount": 6,
+      "skipCount": 0,
+      "sha256": "857ccb89b4db3b79bcda5ae2f81a7d0f01336752579cfe4392c63c9d0c566b11"
+    },
+    {
+      "path": "tests/operation-scope.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "e9f41e3bcb7c59ba5da7feb2ec8dd116381c496e2ad14d8da782d9f0bf52129d"
+    },
+    {
+      "path": "tests/original-management.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "2fa6f7487ce1c67e85ae8c3e172b003fba7823368e1eb9e38fd2a8346aebb677"
+    },
+    {
+      "path": "tests/original-task-files.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "fde66024967e920107db0f8ee323240f31fdeb4e7a2e1309c7c43039aa73333b"
+    },
+    {
+      "path": "tests/outbox.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "a06314b88277b6db5d24debc38dca291a73641945b1b4e931c0d700db42a1973"
+    },
+    {
+      "path": "tests/panel-department-github-account.spec.tsx",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "6d9f1261ec312072697c5966858331475318f812a98e48af7344948616ba334b"
+    },
+    {
+      "path": "tests/panel-deployment.spec.tsx",
+      "caseCount": 9,
+      "skipCount": 0,
+      "sha256": "ab9cdf148a8020b8efe12ec71ba60f4510fca3401497688bf41231c1526e6106"
+    },
+    {
+      "path": "tests/panel-eval.spec.tsx",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "7c7380996c6965b542ebda324e1c8b278813ec5120c3b59acb89a90fe25171c2"
+    },
+    {
+      "path": "tests/panel-execution.spec.tsx",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "e6f868e95e32ef2f615c8bb81faf131105b8f3b56f3a488be31df2a53de15377"
+    },
+    {
+      "path": "tests/panel-github-connection.spec.tsx",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "100e930bd5af05fd1d9e4fd0d69ebe44bcc42cc98fc683db44e8a0b89d4036d9"
+    },
+    {
+      "path": "tests/panel-organization.spec.tsx",
+      "caseCount": 27,
+      "skipCount": 0,
+      "sha256": "a6776645ea9c6f0c0d1500097c8147386266c94cb7be68feada6c22cbb8d3e3d"
+    },
+    {
+      "path": "tests/panel-overview.spec.tsx",
+      "caseCount": 13,
+      "skipCount": 0,
+      "sha256": "4854ba8200f8b8ab5861e804324165691fac3a256a871c4d2a51a84509116691"
+    },
+    {
+      "path": "tests/panel-panel.spec.tsx",
+      "caseCount": 8,
+      "skipCount": 0,
+      "sha256": "3acdad4caf301a0f22fd41c60134526408bd7e4685d2aa2278538c48402a85af"
+    },
+    {
+      "path": "tests/panel-parent-repository.spec.tsx",
+      "caseCount": 23,
+      "skipCount": 0,
+      "sha256": "72b56f0e95d9fbd99b6ba193868618f22697470919025dbe9a19f6f5e63eb05f"
+    },
+    {
+      "path": "tests/panel-prompts.spec.tsx",
+      "caseCount": 17,
+      "skipCount": 0,
+      "sha256": "7baaf1ae847e3bc1796154c442ba86b5eb32b7fed961a63b799247aed75ce320"
+    },
+    {
+      "path": "tests/panel-settings.spec.tsx",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "139b6a7743c6ed255e0a0ecf6ca8e8e27e34ab2dc85bfe315a99a26d23cfe848"
+    },
+    {
+      "path": "tests/panel-source.spec.tsx",
+      "caseCount": 17,
+      "skipCount": 0,
+      "sha256": "e03f2f7331a9087614360a02c663e1ddf8921f98433083ce7804d2ba101a61ba"
+    },
+    {
+      "path": "tests/panel-trigger.spec.tsx",
+      "caseCount": 8,
+      "skipCount": 0,
+      "sha256": "61a96c22af55f2b6a30803f470c01909fad1c277b0134b00aaf24ae932f3643e"
+    },
+    {
+      "path": "tests/parallel-delegation-state.spec.ts",
+      "caseCount": 55,
+      "skipCount": 0,
+      "sha256": "71adeb4558df3e2ff80052d4e27cb7c0231e9afdcb97ae7a12aeef66e80c1afa"
+    },
+    {
+      "path": "tests/parallel-lineage.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "a0d4fcc95a400988d00f78ebdef4675b3c0b02598c8a6ac5b0eb3b7f85b59667"
+    },
+    {
+      "path": "tests/parent-help.spec.ts",
+      "caseCount": 24,
+      "skipCount": 0,
+      "sha256": "4052d1f51bf509967b171f2a13577d465e5d75b0274b8cc8dc4c0e27bf831261"
+    },
+    {
+      "path": "tests/parent-repository-worker.spec.ts",
+      "caseCount": 16,
+      "skipCount": 0,
+      "sha256": "2e920fd6a73dd8daf5a04bfc73eac10d67e4a1bf3491265e766e053e6324282b"
+    },
+    {
+      "path": "tests/passes.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "08f2b57d4676672aaa3dd9e5896c1654fe16a6c42ff3323d4d8f3ed3296b5743"
+    },
+    {
+      "path": "tests/policy.spec.ts",
+      "caseCount": 41,
+      "skipCount": 0,
+      "sha256": "68ff0779163c3e160c059a2e4a803bef91a0d844b54dab0067d70109df2584a1"
+    },
+    {
+      "path": "tests/process-capability-chat.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "acfb64060be86fb5662a5b11433bb5a1e3533fbb505290eecc4596dc6f2647b8"
+    },
+    {
+      "path": "tests/process-capability-configure.spec.ts",
+      "caseCount": 9,
+      "skipCount": 0,
+      "sha256": "1cbad8d5f2da1907a5c6eb5a3f31ddb1b3fe7700aeea2a3773964cb2551affbf"
+    },
+    {
+      "path": "tests/process-capability-drain.spec.ts",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "76ddcaafc7c80807d5ff3c4f04bb993d86311caaeba72a00dcb0c079c20a2593"
+    },
+    {
+      "path": "tests/process-conversation.spec.ts",
+      "caseCount": 14,
+      "skipCount": 0,
+      "sha256": "8d52f69451689180d7351e8716bd6f977008a47e5fe3ec7fdc76abafab041f97"
+    },
+    {
+      "path": "tests/process-delegation-artifacts.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "3f95d7646ab219fa1233129c8627c182081f8ff4154af6be446eaf0a2572c1b0"
+    },
+    {
+      "path": "tests/process-delegation-races.spec.ts",
+      "caseCount": 62,
+      "skipCount": 0,
+      "sha256": "d8c99b6f3a0c8d65af87b52342fcf7f7d0b0e978d618b7bacb9ca43099fc1c0b"
+    },
+    {
+      "path": "tests/process-delegation.spec.ts",
+      "caseCount": 32,
+      "skipCount": 0,
+      "sha256": "47f477f914d8b701506ff8e9d3d943b0e8f71b875960878634943ac9732f5fdb"
+    },
+    {
+      "path": "tests/process-department-waits.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "7d759810b35c8deb1991bdab0f3fe1f6335f00035b179e3c7c3ead9c29e26040"
+    },
+    {
+      "path": "tests/process-engine-settings.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "9ea4d81e44666786aa265b64ca6b2372af11037bb77ebd6648166b03217e19a3"
+    },
+    {
+      "path": "tests/process-github-draft.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "abbf29554667e5a276b7b89ca664ea6fbfbff66d8f4b75d7c2832bc1c296f905"
+    },
+    {
+      "path": "tests/process-handoff.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "4de423bea2c494103711389be65613f1737ad3f75abbabeefbee975ed044519a"
+    },
+    {
+      "path": "tests/process-legacy-continuation.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "c24095d1940899f4f1b340291dab61dbf5419e5cb2de7aa7e8eb4a0319cf964f"
+    },
+    {
+      "path": "tests/process-live-routing.spec.ts",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "05b3d8e78b76754848640c8a1ba23f27d2498eadb308c22159626ac3da8a2dd7"
+    },
+    {
+      "path": "tests/process-local-draft-recovery.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "61f455b0973478637c4d9f6116e7e2e05c93bec5853a780bc97591eacf549045"
+    },
+    {
+      "path": "tests/process-multilevel-delegation.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "fe4c164ac76807176bc94fcc2407605eba4de98f2f1faca9f80ca7d94963d45b"
+    },
+    {
+      "path": "tests/process-original-config.spec.ts",
+      "caseCount": 13,
+      "skipCount": 0,
+      "sha256": "59984c18ee6a3a7cfab988e34f72ddfb7905ba633d75ec0d93648cc52076bfc4"
+    },
+    {
+      "path": "tests/process-original-runtime.spec.ts",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "7439fdf84bd87dad13dc7506f00aeeb202efb8ec4b1bc0a11fa9bad3f57a2696"
+    },
+    {
+      "path": "tests/process-result-review.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "b3d3b9100e884d6b9314790064f844a9381a5e942f7e015cb7194d58e4ec586d"
+    },
+    {
+      "path": "tests/process-runtime-core.spec.ts",
+      "caseCount": 8,
+      "skipCount": 0,
+      "sha256": "47ed918d6d571c10cba8a7883484b56e30a2fe4d9ce182ac02e712a80389e3c6"
+    },
+    {
+      "path": "tests/process-topology.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "89ddff0dca31d30d36151040de94a9ae510a1d316001a97904dd93e71813186d"
+    },
+    {
+      "path": "tests/prompt-config.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "75979a9f1c654abeaa5d518b3f923f7aa3751bf28fef9926d9dfcdb04836f11c"
+    },
+    {
+      "path": "tests/prompts.spec.ts",
+      "caseCount": 23,
+      "skipCount": 0,
+      "sha256": "e5d7b5468e1b7e1e4b71f084743aa3a9d3d1bc43be02dda064dfd6c94cb2b1f7"
+    },
+    {
+      "path": "tests/queue.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "3271c31da2e00b9d5bc41dd602b3239ca87336c424bef3e45377d9967d2e044d"
+    },
+    {
+      "path": "tests/registry.spec.ts",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "2eb3101a681ff53508c748bff53c9283d3d14421609866e8f1ab27079c097d8c"
+    },
+    {
+      "path": "tests/research-draft-worker.spec.ts",
+      "caseCount": 5,
+      "skipCount": 0,
+      "sha256": "91b9291882675c93ecdaf84fef5daffbfbdb040176cec957c07b83c30c174440"
+    },
+    {
+      "path": "tests/research-receipt.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "28166977c622fefdb109b5df4ce6854a279eddd00bc882f5aa587a60dc6a37fc"
+    },
+    {
+      "path": "tests/research-repair-crash.spec.ts",
+      "caseCount": 10,
+      "skipCount": 0,
+      "sha256": "8d048187e50384cb8b3d3492eb815d3118f332e6c513ddbbeafba4087dffc78f"
+    },
+    {
+      "path": "tests/research-restart.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "79e745341c1cc1344180d097e64e7a67090fe621b853f80b5a68b87d15223b0c"
+    },
+    {
+      "path": "tests/research-source.spec.ts",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "48ebaa74f7f076322a2eb97f08d28999f1014dee4080c23da1df94f6b37308c6"
+    },
+    {
+      "path": "tests/research-verification.spec.ts",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "87fe12c6d560fb64855e306220289d3e43c6e9faa7a8f3729a516a1e4f842e94"
+    },
+    {
+      "path": "tests/result-review-recovery.spec.ts",
+      "caseCount": 20,
+      "skipCount": 0,
+      "sha256": "dc91b8755187e1039cd86f371778bc0e4172638d258df110e6982e91fd8eaf3e"
+    },
+    {
+      "path": "tests/retry-health.spec.ts",
+      "caseCount": 12,
+      "skipCount": 0,
+      "sha256": "a549241ee55f456e7e82676039dd9669d534f43f70655587b5c4a698ba0e4053"
+    },
+    {
+      "path": "tests/role-models.spec.ts",
+      "caseCount": 7,
+      "skipCount": 0,
+      "sha256": "66f3f9eabf7941e574fd0c476c94a4d102b89767a9baadda3e97c70aa5f9be8c"
+    },
+    {
+      "path": "tests/router-turn.spec.ts",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "93c2ed2c851671ee6028daf64066ed5b2cecd6527e287f67937cad9b97f175dc"
+    },
+    {
+      "path": "tests/runtime-concurrency.spec.ts",
+      "caseCount": 68,
+      "skipCount": 0,
+      "sha256": "88d9d37156ed676b3d4470552dfb122fa181a781719364a50a65fb409a625f48"
+    },
+    {
+      "path": "tests/runtime.spec.ts",
+      "caseCount": 103,
+      "skipCount": 0,
+      "sha256": "70917c6a78710f3557ffa06193487489eb8031b54ba0132cbf3e51f4c015b994"
+    },
+    {
+      "path": "tests/service-script.spec.ts",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "4a28c38603c61675f0b03e7b1fa0d16d3922c954df0538e42f6c5788bf5e7322"
+    },
+    {
+      "path": "tests/settings.spec.ts",
+      "caseCount": 9,
+      "skipCount": 0,
+      "sha256": "3d4895380f01b6f334d07ecc14ff6726f52fe6cb3949f939611e2d24092a0bfa"
+    },
+    {
+      "path": "tests/sources.spec.ts",
+      "caseCount": 71,
+      "skipCount": 0,
+      "sha256": "70f59cfbd4534cf92ee4d0f89489f4929d2272b2de4acf955c934d6e494f3791"
+    },
+    {
+      "path": "tests/stage.spec.ts",
+      "caseCount": 3,
+      "skipCount": 0,
+      "sha256": "a2e919744d590c2dde0f5927c599424551967e39d358609f766eda9bf8b2a775"
+    },
+    {
+      "path": "tests/startup-stages.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "e05c8b3671f7115f5af4f2280cd7c1cc3408b0215cc926cdc01424abbd643dcc"
+    },
+    {
+      "path": "tests/store.spec.ts",
+      "caseCount": 18,
+      "skipCount": 0,
+      "sha256": "3adbde350a61b74bfc60f1c9e4773c1fed12ba0a05f406bb5d36006a7742e02e"
+    },
+    {
+      "path": "tests/styles.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "d36eeb02ac1c72f4e3ef77a1821eb5eedd277dc2978f3d3032b0df5c4f812e95"
+    },
+    {
+      "path": "tests/task-files-recovery.spec.ts",
+      "caseCount": 23,
+      "skipCount": 0,
+      "sha256": "8d898e80750989fba720d08bd57a67636f9685a63f7064c7c3219e9ac61d2bc3"
+    },
+    {
+      "path": "tests/task-materials.spec.ts",
+      "caseCount": 11,
+      "skipCount": 0,
+      "sha256": "b9259976c7f3f39c6eaaf2a9da695544066540a6695aba95bd0aef9d7a670b2e"
+    },
+    {
+      "path": "tests/timeline.spec.ts",
+      "caseCount": 4,
+      "skipCount": 0,
+      "sha256": "d7a66e76f09ed1021645fa8af26aaf25f36e447f53489ed15d983efbb91295d8"
+    },
+    {
+      "path": "tests/tools.spec.ts",
+      "caseCount": 50,
+      "skipCount": 0,
+      "sha256": "4b03097127547b7295fb73b09e725e0f137e73b418b53df00036d2c00bcc243e"
+    },
+    {
+      "path": "tests/views.spec.ts",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "977b6750ddb7ba815363ed2dbfcbd95853e54d0c1f53ba0a5c3f6365a331157d"
+    },
+    {
+      "path": "tests/wave1-efficiency.spec.ts",
+      "caseCount": 15,
+      "skipCount": 0,
+      "sha256": "71e1d5b0b7b29d58ce3e56db6a950f11f2fe044888784b97b67cde3c681587b3"
+    },
+    {
+      "path": "tests/windows-deployment.spec.ts",
+      "caseCount": 12,
+      "skipCount": 1,
+      "sha256": "0c78221d582bda83b47c3d55fc4c1291534ec0ae024ea751fbf4012114794777"
+    },
+    {
+      "path": "tests/windows-environment.spec.ts",
+      "caseCount": 11,
+      "skipCount": 1,
+      "sha256": "f0f7e655f6bdb74f590d94ccf492412ae6c5f81695311457bdd5d9e34ef38031"
+    },
+    {
+      "path": "tests/worker-business-review.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "8bf5f13f12beeaa452139d47eb9ae85c892eadc8e5cbae4e20b2d5ec0843217b"
+    },
+    {
+      "path": "tests/worker-first-flow.spec.ts",
+      "caseCount": 1,
+      "skipCount": 0,
+      "sha256": "194245e1d60e700d7b82603fb99357879007f58909ae9344a5633fd2ac3b08dd"
+    },
+    {
+      "path": "tests/worker-help.spec.ts",
+      "caseCount": 45,
+      "skipCount": 0,
+      "sha256": "0d376420567dbb34f97c82ca8f2be7e70e48a8de42b7a0225691a4699ef0e914"
+    },
+    {
+      "path": "tests/worker-local-review.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "8f63ce9c08ddfb7fe80de43177ec13adfcaa15541f5e25ef58e61143a0ac2832"
+    },
+    {
+      "path": "tests/worker-reports-transaction.spec.ts",
+      "caseCount": 2,
+      "skipCount": 0,
+      "sha256": "f923da850ef98427a96730f4e54c10b7de94849eee171692adbfc4a077f81517"
+    }
+  ],
+  "retiredTestMappings": []
+}

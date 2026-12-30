@@ -281,3 +281,13 @@ RSI-2、RSI-3 维持 L3。真实工单查询、研发制品下载、独立原测
 | `OriginalProcess` / `src/executor/dsh.ts` 自主执行自动借用热工作槽与自动发布 `refs/sj/tasks/<workRef>/rN` | **L0**（留作 Wave 2C）。当前常规自主派单仍沿用原 `ticket.execution.directory`，未自动绑定热工作槽 | Wave 2C 接线及真实多部门工单闭环实测 |
 
 组合能力当前证据上限：**Wave 1 + Wave 2 已交付组件为 L3**；包含自动借槽派单的完整端到端愿景因 Wave 2C 尚未接线按最低级记为 **L0**。不宣称 L4–L6 或跨代能力提升。
+
+## 2026-12-29 · v2 核心机制零补丁重构（分支 `feat/v2-zero-patchwork-architecture`）
+
+| 能力 | 本地证据上限 | 仍需验证 / 边界 |
+|---|---|---|
+| 项目画像与迁移 Prompt 宿主机路径脱敏（`scanProjectReferences` + `lib/` + 迁移双端一致） | **L3**。TypeScript 构建（`lib/core-CVniWTsX.js`）+ Vitest `v2-project-profile` 组与关联 6 文件共 `1,073/1,073` 通过 + `v2-migration` 及 Round-24 **Neon**（30/30 + 13/13）与 **Gemini Pro**（34/34 + 12/12）独立只读对抗通过 | 在线 `4318` 升级后真实外部大模型整单联跑（L4） |
+| 原件与禁改约束语法解析、SQLite 持久化及澄清解锁（`jarvis/store.mjs`） | **L3**。内存与 SQLite 实测 `v2-matter-control` + `v2-host-attested-constraints` **479/479** 通过（0 失败、0 新增条件忽略），经 Round-26 **Gemini Pro** 与 **Neon** 一致签发 `FULL V2 APPROVED (0 P0, 0 P1)` | 在线 `4318` 升级后实单对话端到端验收（L4） |
+| 工作区中枢回收一致性与自升级/文案/Hard E2E 闭环 | **L3**。`self-update` + `v2-migration` + `plain-language-copy`（32/32）+ `v2-workspace-reclaim` **187/187** 通过；73 项门禁 **73/73**（工作区 `367` 文件 / `6,260` 用例 / `249` 基线条件标记）；影子预演 **42/42 GO**；Hard E2E **4/4 场景、111/111** 检查通过 | 在线 `4318` 升级交付与原生 Windows 宿主实测（L4） |
+
+组合能力当前证据上限：**v2 核心机制重构已合入组件为 L3**（本地测试、Hard E2E 与双模型终审均以 0 P0 / 0 P1 通过，在线 `4318` 保持未动待用户确认升级后验证 L4；Codex Ultra 完成前 20 轮高强度审查后触及外部 ChatGPT 配额，第 20–26 轮收口由 Neon 与 Gemini Pro 独立完成盲审签发）。

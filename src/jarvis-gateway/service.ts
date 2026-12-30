@@ -103,6 +103,9 @@ export class GatewayService {
     const id = commandId(this.identity, origin)
     const target = 'targetToken' in input ? this.ledger.getTarget(input.targetToken) : undefined
     if ('targetToken' in input && !target) return { status: 'conflict', reason: '任务引用已失效，请重新查询。' }
+    if (target && this.ledger.work(target.workRef)?.conversationId !== origin.conversationId) {
+      return { status: 'denied', reason: '这项工作属于其他对话，请回到原对话操作。' }
+    }
     if (target && origin.selectedWorkRef && origin.selectedWorkRef !== target.workRef) {
       return { status: 'needs_clarification', reason: `当前消息已关联任务 ${origin.selectedWorkRef}，请使用该任务的最新引用。` }
     }
@@ -222,7 +225,10 @@ export class GatewayService {
   private project(work: WorkLink, detail: boolean) {
     const record = this.ledger.command(work.commandId)
     const ticket = work.ticketId && this.backend.available() ? this.backend.ticket(work.ticketId) : undefined
+    const previous = record?.command.predecessorWorkRef
     const head = { workRef: work.workRef, title: work.title, ...(record ? { receivedAt: record.command.receivedAt } : {}),
+      ...(previous && previous !== work.workRef && this.ledger.work(previous)?.conversationId === work.conversationId
+        ? { predecessorWorkRef: previous } : {}),
       ...(detail && work.githubDraftHistory?.length ? { githubDraftHistory: work.githubDraftHistory } : {}) }
     if (!ticket) {
       const reason = record?.consumption?.reason ?? record?.error

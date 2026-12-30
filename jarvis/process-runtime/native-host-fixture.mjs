@@ -1,16 +1,46 @@
 /** Isolated installed-DSH fixture: real registry, loop, prompt, tool pipeline and JSONL persistence; no network/provider credentials. */
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, globSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const installed = process.env.JARVIS_DSH_PACKAGE ?? join(homedir(), 'AppData/Roaming/npm/node_modules/@deepseek-ai/dsh');
 const installedRequire = createRequire(join(installed, 'package.json'));
 const load = name => import(pathToFileURL(installedRequire.resolve(name)));
 export const available = existsSync(join(installed, 'package.json'));
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+
+// Keep relative imports inside the temporary package, including imports made by child processes.
+export function copyJarvisModules(modules) {
+  const patterns = ['jarvis/*.mjs', 'jarvis/{process-runtime,workspace-hub,dsh,operation-logs,model-test}/**/*.mjs'];
+  for (const file of globSync(patterns, { cwd: root, exclude: ['**/node_modules/**'] })) {
+    if (/(?:^|[.-])(?:test|spec|fixture|e2e)(?:[.-]|$)/.test(basename(file))) continue;
+    const target = join(modules, file);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(root, file), target);
+  }
+}
+
+export function copyFixturePackage(modules, dshPackage) {
+  const dependencyRoot = join(modules, 'node_modules');
+  mkdirSync(modules, { recursive: true });
+  if (dshPackage) {
+    mkdirSync(dependencyRoot);
+    symlinkSync(join(dshPackage, 'node_modules/@deepseek-ai'), join(dependencyRoot, '@deepseek-ai'), 'junction');
+    for (const name of ['proper-lockfile', 'zod']) symlinkSync(join(root, 'node_modules', name), join(dependencyRoot, name), 'junction');
+  } else {
+    symlinkSync(join(root, 'node_modules'), dependencyRoot, 'junction');
+  }
+  copyFileSync(join(root, 'package.json'), join(modules, 'package.json'));
+  for (const folder of ['lib', 'src', 'prompts', 'skills', 'jarvis/dsh/prompts']) {
+    cpSync(join(root, folder), join(modules, folder), { recursive: true });
+  }
+  copyJarvisModules(modules);
+}
 
 export async function nativeFixture(t, { managementOnly = false, role = 'worker', allowedTools = ['read', 'todo_write', 'subagent', 'send_message', 'list_agents', 'interrupt_agent'], local = ['subagent'], inherited = ['read', 'write', 'todo_write', 'send_message', 'list_agents', 'interrupt_agent'], nativeTools, businessTool, realCapabilities = false, verificationOnly = false, searchCapabilities = false, bashCapabilities = false, isolatedShell = false, pwshTimeoutMs = 5000 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'original-native-host-'));
@@ -22,17 +52,8 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
     assert.ok(part.startsWith('original-native-host-') && !isAbsolute(part) && !part.includes('..'));
     rmSync(directory, { recursive: true, force: true });
   });
-  const modules = join(directory, 'module'), dependencyRoot = join(modules, 'node_modules'); mkdirSync(dependencyRoot, { recursive: true });
-  copyFileSync(new URL('../../package.json', import.meta.url), join(modules, 'package.json'));
-  symlinkSync(join(installed, 'node_modules/@deepseek-ai'), join(dependencyRoot, '@deepseek-ai'), 'junction');
-  for (const name of ['proper-lockfile', 'zod']) symlinkSync(fileURLToPath(new URL('../../node_modules/' + name, import.meta.url)), join(dependencyRoot, name), 'junction');
-  cpSync(new URL('../../lib/', import.meta.url), join(modules, 'lib'), { recursive: true });
-  symlinkSync(fileURLToPath(new URL('../../prompts/', import.meta.url)), join(modules, 'prompts'), 'junction');
-  symlinkSync(fileURLToPath(new URL('../../skills/', import.meta.url)), join(modules, 'skills'), 'junction');
-  mkdirSync(join(modules, 'jarvis/process-runtime'), { recursive: true });
-  for (const name of ['native-host.mjs', 'native-wire.mjs', 'shell-recovery.mjs', 'native-transport.mjs', 'native-journal.mjs', 'native-environment.mjs', 'credential-execution.mjs', 'worker-execution.mjs', 'ipc.mjs',
-    'manager.mjs', 'model-isolation.mjs', 'worker-catalog.mjs', 'operation-permits.mjs', 'operation-changes.mjs', 'artifact-batch.mjs', 'workspace-boundary.mjs', 'delegation-activity.mjs', 'github-draft.mjs', 'github-draft-pack.mjs', 'control.mjs', 'organization-copy.mjs', 'parent-repository.mjs', 'capability-applications.mjs',
-    'child.mjs', 'dsh-bridge.mjs', 'preparation-deadline.mjs', 'reply-progress.mjs', 'original-adoption.mjs', 'startup-progress.mjs']) copyFileSync(new URL(name, import.meta.url), join(modules, 'jarvis/process-runtime', name));
+  const modules = join(directory, 'module');
+  copyFixturePackage(modules, installed);
   const [cordis, scopeModule, promptModule, toolsModule, agentsModule, sessionModule, projectionModule, loopModule, llmModule, persistence, skillsModule, transportModule, hostModule, coreModule] = await Promise.all([
     load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-scope'), load('@deepseek-ai/dsh-system-prompt'), load('@deepseek-ai/dsh-tools'),
     load('@deepseek-ai/dsh-agent'), load('@deepseek-ai/dsh-session'), load('@deepseek-ai/dsh-session-projection'), load('@deepseek-ai/dsh-agent-loop'),
@@ -57,7 +78,8 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
       yield { type: 'finish', reason: { kind: 'stop' } };
     }
   }
-  ctx.llm.registerAdapter(['fixture'], new Adapter());
+  const model = { provider: 'fixture', model: 'fixture' };
+  ctx.llm.registerAdapter([model.provider], new Adapter());
   ctx.on('agent/error', value => errors.push(value.error));
   ctx.systemPrompt.variable('cwd', context => context.agent?.session.header.cwd);
   await persistence.apply(ctx, { root: join(directory, 'sessions'), compression: 'none' });
@@ -87,7 +109,7 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
       const live = ctx.agents.get(id); if (live) return { agent: live };
       const persisted = await ctx.sessionPersistence.stat(id);
       if (!persisted) return { error: { code: 'session/not-found' } };
-      const handle = await ctx.agents.resume({ resumeSessionId: id, agentOptions: { provider: 'fixture', model: 'fixture' },
+      const handle = await ctx.agents.resume({ resumeSessionId: id, agentOptions: { ...model },
         setup: scope => ctx.agentPresets.mount(scope, persisted.header.agentPreset) });
       controllerHandles.push(handle); return { agent: handle.agent };
     }
@@ -98,7 +120,7 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
         : [...workspaceAccounts.values()].find(value => value.id === request.workspaceId);
       assert.ok(workspace);
       const handle = await ctx.agents.create({ sessionId: request.sessionId, meta: { cwd: workspace.path, agentPreset: request.agentPreset },
-        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: scope => ctx.agentPresets.mount(scope, request.agentPreset) });
+        agentOptions: { ...model }, setup: scope => ctx.agentPresets.mount(scope, request.agentPreset) });
       controllerHandles.push(handle); await workspace.attachSession(handle.agent.id);
       return { sessionId: handle.agent.id, agentPreset: request.agentPreset };
     }
@@ -116,7 +138,9 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
       return { accepted: true };
     }
     async rename(request) { controllerCalls.push({ type: 'rename', ...request }); }
-    async modelCatalog() { return { groups: [], default: { provider: 'fixture', model: 'fixture' } }; }
+    async modelCatalog() {
+      return { groups: [{ id: model.provider, models: [{ id: model.model }] }], default: { ...model } };
+    }
     async inspect(id) { const handle = await ctx.sessionPersistence.open(id, 'read'); try { return { meta: handle.header, events: (await handle.read(0)).events }; } finally { await handle.close(); } }
   }
   class Subprocess extends Service {
@@ -200,7 +224,7 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
   }
   new Presets();
   const workspace = join(directory, 'workspace'), stateDir = join(directory, 'state'); mkdirSync(workspace); mkdirSync(stateDir);
-  const config = { instanceId: 'native-fixture', workspace, stateDir, workerTools: ['read'], workerSkills: [], model: { provider: 'fixture', model: 'fixture' } };
+  const config = { instanceId: 'native-fixture', workspace, stateDir, workerTools: ['read'], workerSkills: [], model: { ...model } };
   const a = new EventEmitter(), b = new EventEmitter(); a.connected = b.connected = true;
   a.send = (value, done) => { queueMicrotask(() => b.emit('message', structuredClone(value))); done?.(); };
   b.send = (value, done) => { queueMicrotask(() => a.emit('message', structuredClone(value))); done?.(); };

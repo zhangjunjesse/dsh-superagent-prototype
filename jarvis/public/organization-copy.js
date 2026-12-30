@@ -66,8 +66,46 @@
 
   function closeCopyDialog() {
     if (copyDialog?.busy || copyDialog?.phase === 'step3') return;
+    const dialog = copyDialog;
     copyDialog = null;
     renderCopyDialog();
+    dialog?.returnToProject?.(dialog.phase === 'step4');
+  }
+
+  function renderTeamProvisionProgress(progress) {
+    const row = modalHost.querySelector('[data-team-provision]');
+    if (!row || !progress) return;
+    const message = {
+      'rolling-back': '创建未完成，正在撤回已做的更改',
+      'rolled-back': '本次更改已撤回，可以重新创建',
+      'rollback-failed': '有些更改还没有撤回，请先核对项目和部门',
+      interrupted: '创建已中断，请核对后继续',
+      complete: progress.projectId ? '项目和团队已保存' : '新团队已保存',
+    }[progress.state] || progress.label || '正在核对结果';
+    row.textContent = message + ' · 已完成 ' + progress.completed + ' / ' + progress.total + ' 步';
+    document.dispatchEvent(new CustomEvent('jarvis:team-progress', { detail: progress }));
+  }
+
+  function pollTeamProvision(dialog) {
+    if (!Array.isArray(helpers().getSnapshot()?.teamProvisions)) return () => {};
+    let timer, stopped = false;
+    async function poll() {
+      if (stopped || copyDialog !== dialog || dialog.phase !== 'step3') return;
+      try {
+        const snapshot = await helpers().apiClient().api('/api/system?view=topology');
+        if (stopped || copyDialog !== dialog) return;
+        const progress = snapshot.teamProvisions?.find(item => item.requestId === dialog.requestId);
+        if (progress) renderTeamProvisionProgress(progress);
+      } catch {
+        if (!stopped && copyDialog === dialog) {
+          const row = modalHost.querySelector('[data-team-provision]');
+          if (row) row.textContent = '暂时读不到准备进度，正在重新连接…';
+        }
+      }
+      if (!stopped) timer = setTimeout(poll, 1000);
+    }
+    timer = setTimeout(poll, 350);
+    return () => { stopped = true; clearTimeout(timer); };
   }
 
   function buildSuggestedNames(units, existingNodes, prefix = '') {
@@ -218,7 +256,7 @@
     };
   }
 
-  async function openCopyDialog(sourceId) {
+  async function openCopyDialog(sourceId, { teamProject, returnToProject } = {}) {
     const h = helpers();
     if (!h || !h.connected() || h.settingsPending() || h.isBusy()) return;
     if (h.isEditorDirty()) {
@@ -230,13 +268,15 @@
 
     const dialog = {
       phase: 'loading',
+      teamProject,
+      returnToProject,
       sourceId,
       includeDescendants: true,
       revision: h.getSnapshot()?.revision ?? 0,
       context: null,
       parentId: src.parent || h.rootId(),
       treeSearch: '',
-      prefixInput: '',
+      prefixInput: teamProject?.name.slice(0, 20) || '',
       names: {},
       repositories: {},
       replacements: [],
@@ -263,7 +303,7 @@
       dialog.context = ctx;
       dialog.revision = ctx.revision;
       dialog.parentId = ctx.defaultParent || src.parent || h.rootId();
-      dialog.names = buildSuggestedNames(ctx.units, h.getNodes());
+      dialog.names = buildSuggestedNames(ctx.units, h.getNodes(), dialog.prefixInput);
       dialog.repositories = Object.fromEntries((ctx.repositories || []).map(repo => [repo, '']));
       dialog.phase = 'step1';
       dialog.error = '';
@@ -273,6 +313,7 @@
       dialog.error = error.message || '暂时无法读取源组织复制信息，请重试。';
     }
     renderCopyDialog();
+    return true;
   }
 
   async function refreshCopyPlan(dialog, moveToStep2 = false) {
@@ -311,7 +352,7 @@
     const h = helpers();
     if (!dialog.plan || dialog.busy || dialog.planLoading) return;
     const validation = validateUnitNames(dialog);
-    if (!validation.valid) {
+    if (dialog.phase !== 'uncertain' && !validation.valid) {
       dialog.error = [...validation.errors.values()][0];
       renderCopyDialog();
       return;
@@ -322,6 +363,7 @@
     }
 
     const attemptRequestId = dialog.requestId;
+    let stopPolling;
     try {
       dialog.phase = 'step3';
       dialog.busy = true;
@@ -329,17 +371,49 @@
       dialog.notice = '';
       renderCopyDialog();
       const payload = buildCopyRequestPayload(dialog);
+      stopPolling = pollTeamProvision(dialog);
       const res = await h.apiClient().api('/api/system', 'PUT', {
         revision: dialog.revision,
         copy: { ...payload, planDigest: dialog.plan.digest },
+        ...(dialog.teamProject && { teamProject: dialog.teamProject }),
       });
       if (copyDialog !== dialog) return;
+      if (dialog.teamProject && (res.saved?.projectId !== dialog.teamProject.id ||
+          res.saved?.teamProvision?.state !== 'complete')) {
+        throw new Error('还无法确认项目和团队是否已保存，请先核对进度。');
+      }
+      renderTeamProvisionProgress(res.saved?.teamProvision);
       h.installSnapshot(res, true);
+      if (dialog.teamProject) {
+        dialog.notice = '已创建项目「' + dialog.teamProject.name + '」并关联负责部门。' +
+          (res.saved.warmup?.offline ? '部分仓库使用了本机版本，请确认是否最新。' : '');
+        document.dispatchEvent(new Event('jarvis:business-updated'));
+      }
       enterStep4(dialog, res.saved?.units || [], res.saved?.followUps || []);
       h.announce(`已复制 ${dialog.savedUnits.length} 个组织。`);
     } catch (error) {
       if (copyDialog !== dialog) return;
-      if (error.status === 409) {
+      if (dialog.teamProject || Array.isArray(h.getSnapshot()?.teamProvisions)) {
+        // A committed subtree does not establish that project and repository
+        // preparation succeeded. Only the journal can confirm the whole request.
+        let snapshot;
+        try { snapshot = await h.apiClient().api('/api/system?view=topology'); } catch {}
+        if (copyDialog !== dialog) return;
+        const progress = snapshot?.teamProvisions?.find(item => item.requestId === attemptRequestId);
+        renderTeamProvisionProgress(progress);
+        dialog.error = error.message || '还无法确认保存结果，请核实后继续。';
+        if ((progress && progress.state !== 'rolled-back') || !snapshot) {
+          dialog.phase = 'uncertain';
+          dialog.error += ' 继续时会先核实已完成的步骤。';
+        } else {
+          dialog.phase = 'step2';
+          dialog.requestId = newRequestId();
+          dialog.revision = snapshot.revision;
+          dialog.planStale = true;
+          if (progress?.state === 'rolled-back') dialog.error += ' 本次更改已撤回。';
+        }
+        return;
+      } else if (error.status === 409) {
         dialog.requestId = newRequestId();
         dialog.phase = 'step2';
         try {
@@ -384,6 +458,7 @@
         dialog.error = error.message || '复制创建失败，请检查输入后重试。';
       }
     } finally {
+      stopPolling?.();
       if (copyDialog === dialog) dialog.busy = false;
       renderCopyDialog();
     }
@@ -1005,7 +1080,7 @@
     const srcName = h.node(dialog.sourceId)?.name || dialog.sourceId;
     modalHost.hidden = false;
 
-    const stepNum = dialog.phase === 'step2' ? 2 : dialog.phase === 'step3' ? 3 : dialog.phase === 'step4' ? 4 : 1;
+    const stepNum = dialog.phase === 'step2' ? 2 : ['step3', 'uncertain'].includes(dialog.phase) ? 3 : dialog.phase === 'step4' ? 4 : 1;
     let body = '';
     let footLeft = '<span class="muted">新建组织默认保持停止，不自动开启未验证来源或凭据。</span>';
     let footActions = '';
@@ -1026,8 +1101,12 @@
       const { valid } = validateUnitNames(dialog);
       footLeft = dialog.planStale ? '<span class="muted">名称已调整，提交前将重新生成摘要确认。</span>' : footLeft;
       footActions = `<button type="button" class="btn secondary" data-action="copy-back-step1"${dialog.planLoading || dialog.busy ? ' disabled' : ''}>上一步</button>${dialog.planStale ? `<button type="button" class="btn secondary" data-action="copy-refresh-plan"${dialog.planLoading || !valid ? ' disabled' : ''}>刷新预览</button>` : ''}<button type="button" class="btn primary" data-action="copy-commit"${dialog.planLoading || dialog.busy || !valid ? ' disabled' : ''}>${dialog.planLoading ? '正在刷新…' : '确认复制并创建'}</button>`;
+    } else if (dialog.phase === 'uncertain') {
+      body = '<p role="status">还没有确认所有步骤的结果。请勿重新创建同一个团队。</p>';
+      footActions = '<button type="button" class="btn primary" data-action="copy-commit">核实并继续</button>';
     } else if (dialog.phase === 'step3') {
-      body = '<p role="status">正在创建新组织并复制配置、权限和技能…</p>';
+      body = '<p role="status" data-team-provision>' + (dialog.teamProject
+        ? '正在提交项目和团队设置，等待确认…' : '正在创建新组织并复制配置、权限和技能…') + '</p>';
       footActions = `<button type="button" class="btn primary" disabled>正在创建…</button>`;
     } else if (dialog.phase === 'step4') {
       body = step4BodyHtml(dialog);
@@ -1040,6 +1119,10 @@
       footActions = `<button type="button" class="btn secondary" data-action="copy-start-batch"${dialog.busy || allStarted || waiting ? ' disabled' : ''}>${dialog.busy ? '正在处理…' : allStarted ? '已全部启动' : startLabel}</button><button type="button" class="btn primary" data-action="copy-dialog-close"${dialog.busy ? ' disabled' : ''}>完成</button>`;
     }
 
+    if (dialog.teamProject && ['step1', 'step2'].includes(dialog.phase)) {
+      body = '<p class="org-copy-notice">将新建项目「' + esc(dialog.teamProject.name) +
+        '」，由新团队负责。下面填写的目标仓库也会加入项目。原团队的登录信息不会复制。</p>' + body;
+    }
     modalHost.innerHTML = `<div class="org-modal-backdrop" role="presentation"><div class="org-modal is-wide" id="org-copy-modal" role="dialog" aria-modal="true" aria-labelledby="org-copy-title"><div class="org-modal-head"><div><h2 id="org-copy-title">复制组织 · ${esc(srcName)}</h2><p class="org-modal-sub">步骤 ${stepNum} / 4 · ${['配置范围与替换', '核对变更预览', '提交创建', '后续接入与启动'][stepNum - 1]}</p></div><button type="button" class="btn quiet" data-action="copy-dialog-close"${dialog.busy || dialog.phase === 'step3' ? ' disabled' : ''}>关闭</button></div><div class="org-modal-body">${body}<p class="field-error" id="org-copy-error" role="alert"${dialog.error && dialog.phase !== 'error' ? '' : ' hidden'}>${esc(dialog.error)}</p></div><div class="org-modal-foot">${footLeft}<div class="org-modal-actions">${footActions}</div></div></div></div>`;
   }
 

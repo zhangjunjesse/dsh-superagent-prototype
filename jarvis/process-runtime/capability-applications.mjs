@@ -6,6 +6,80 @@ const now = () => new Date().toISOString();
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
+/** Query the original host ledger even for stopped departments. Never copy a
+ * request body, target URL, or credentials into a capability snapshot. */
+export function pendingExternalOperations(manager, instanceId) {
+  const runtime = manager.workspaceRuntime;
+  const ledger = runtime?.externalOperationLedger ?? manager.workspaceAllocator?.broker?.ledger;
+  if (!ledger) {
+    if (runtime?.workspaceHub || runtime?.inFlightOperations?.size) throw failure(503, '暂时查不到仓库操作的结果，请稍后重试。');
+    return [];
+  }
+  const pending = new Map();
+  for (const op of ledger.getUnresolvedOperations({ orgId: instanceId, includePrepared: true, includeIncompletePulls: true })) {
+    if (op.orgId !== instanceId || !op.operationId) throw failure(503, '无法确认仓库操作属于哪个部门，请稍后重试。');
+    pending.set(op.operationId, op.state);
+  }
+  // A response can be recorded before its sender has released the request.
+  for (const id of new Set([...ledger.inFlightOpIds ?? [], ...runtime?.inFlightOperations ?? []])) {
+    if (pending.has(id)) continue;
+    const op = ledger.getOperation(id);
+    if (!op?.orgId) throw failure(503, '无法确认仓库操作属于哪个部门，请稍后重试。');
+    if (op.orgId === instanceId) pending.set(id, 'sending');
+  }
+  return [...pending].map(([operationId, state]) => ({ operationId, state }));
+}
+
+/** The reservation precedes the FIFO wait. A completed, idle checkout may
+ * belong to a ticket awaiting a person. Its mere existence is not a job. */
+export function hasInFlightSlotsOrRouteJobs(manager, instanceId) {
+  const owner = manager.instances?.get(instanceId);
+  if (owner?.native?.executionTasks?.size || owner?.management?.native?.executionTasks?.size) return true;
+  const hub = manager.workspaceRuntime?.workspaceHub ?? manager.workspaceAllocator?.store;
+  if (!hub) return false;
+  return !!hub.db.prepare(`SELECT 1 FROM ticket_workspaces w WHERE w.instanceId=? AND w.mountId IS NOT NULL AND (
+    w.ownerPid IS NULL OR
+    NOT EXISTS (SELECT 1 FROM ticket_slot_links l WHERE l.mountId=w.mountId) OR
+    EXISTS (SELECT 1 FROM ticket_slot_links l LEFT JOIN slot_leases s USING(slotId,leaseId,fence)
+      WHERE l.mountId=w.mountId AND (s.status IS NOT 'leased' OR s.workRef IS NOT w.workRef)) OR
+    EXISTS (SELECT 1 FROM ticket_suspend_journal j WHERE j.mountId=w.mountId) OR
+    EXISTS (SELECT 1 FROM candidate_publication p WHERE p.mountId=w.mountId AND p.state='staged') OR
+    EXISTS (SELECT 1 FROM ticket_slot_links l JOIN slot_preparations p USING(leaseId)
+      WHERE l.mountId=w.mountId AND p.status='running')) LIMIT 1`).get(instanceId);
+}
+
+function hostWork(manager, instanceId, confirmed = []) {
+  const work = pendingExternalOperations(manager, instanceId).map(({ operationId, state }) => ({
+    id: 'repository:' + operationId, title: '仓库操作还没确认结果，请先核对。', kind: 'other',
+    status: ['prepared', 'submitted', 'sending'].includes(state) ? '正在处理' : '等待确认', reasons: ['external_operation'],
+  }));
+  // A native tool or a starting Worker already in the owner's manifest can
+  // still be stopped through its original cancellation path. The frozen
+  // configuration and commit checks below never exempt these operations.
+  const tracked = confirmed.some(item => item.kind === 'native-tool' || item.reasons?.includes('workspace_preparing'));
+  if (!tracked && hasInFlightSlotsOrRouteJobs(manager, instanceId)) work.push({
+    id: 'workspace:' + instanceId, title: '还有任务正在准备或执行，请稍后再试。', kind: 'other',
+    status: '正在处理', reasons: ['workspace_job'],
+  });
+  return work;
+}
+
+/** Synchronous, safe to repeat immediately before committing a frozen graph. */
+export function assertWorkspaceDrained(manager, instanceIds) {
+  const blockers = [];
+  for (const id of instanceIds) {
+    const organization = manager.instances?.get(id)?.config?.organizationName ?? id;
+    for (const { kind, title, status } of hostWork(manager, id))
+      blockers.push({ instanceId: id, organization, kind, title, status, ticketId: null });
+  }
+  if (blockers.length) throw Object.assign(failure(409, blockers[0].title), { blockers });
+}
+
+// Native cancellation cannot prove the outcome of a remote write or consume
+// a queued router request. Keep the owner running so it can finish either.
+const mustSettle = work => work.reasons?.some(reason =>
+  ['external_operation', 'workspace_job', 'route_job', 'router_request'].includes(reason));
+
 /** Durable, organization-scoped transitions; the original runtime remains the work authority. */
 export class CapabilityApplications {
   constructor(control, records = []) {
@@ -44,9 +118,30 @@ export class CapabilityApplications {
   pending(id) { return this.records.find(item => active(item) && item.instanceId === id); }
   latest(id) { return this.pending(id) ?? this.records.findLast(item => item.instanceId === id); }
   affected(id) { return this.records.find(item => active(item) && item.affected.includes(id)); }
-  assertUnrelated(ids) {
-    const blocked = this.records.find(item => active(item) && item.affected.some(id => ids.includes(id)));
+  assertUnrelated(ids, topologyIds) {
+    const blocked = this.records.find(item => active(item) && item.affected.some(id => ids.includes(id) || topologyIds?.includes(id)));
     if (blocked) throw failure(409, '相关组织正在应用 Worker 设置，请先完成或取消待生效设置');
+    // A caller with the proposed graph can distinguish a metadata-only save
+    // ([]) from a move and include unchanged descendants in the latter.
+    if (topologyIds !== undefined) {
+      if (topologyIds.length) assertWorkspaceDrained(this.control.manager, new Set([...ids, ...topologyIds]));
+      return;
+    }
+    // Older controls supply only affected ids. Check every possible moved
+    // subtree conservatively. A multi-node metadata edit may also match.
+    if (this.control.saving && !this.busy && ids.length >= 3) {
+      const changed = new Set(ids);
+      const nodes = this.control.nodes ?? [];
+      const existing = nodes.filter(node => changed.has(node.id));
+      const inspect = new Set(existing.filter(node => changed.has(node.parent)).map(node => node.id));
+      if (existing.length === changed.size && inspect.size) {
+        for (let count = -1; count !== inspect.size;) {
+          count = inspect.size;
+          for (const node of nodes) if (inspect.has(node.parent)) inspect.add(node.id);
+        }
+        assertWorkspaceDrained(this.control.manager, new Set([...ids, ...inspect]));
+      }
+    }
   }
   persist(records = this.records, nodes = this.control.nodes) {
     this.control.commitConfiguration({ revision: this.control.revision + 1, nodes, identities: this.control.identities, capabilityApplications: records });
@@ -132,7 +227,7 @@ export class CapabilityApplications {
         if (record.stage !== 'waiting' || record.state === 'applying') throw failure(409, '配置已在应用，请重新读取');
         const covered = await this.coverDelegationLimits(record);
         if (covered !== record) throw failure(409, '受影响的组织已更新，请重新查看并确认需要停止的工作');
-        const activity = await this.control.manager.capabilityActivity(record.affected);
+        const activity = await this.activity(record);
         const confirmation = this.confirmation(record, activity);
         if (!confirmation || input.confirmation !== confirmation) throw failure(409, '相关工作已变化，请重新查看并确认需要停止的工作');
         record = this.update(record.id, { state: 'applying', stage: 'forcing', forceActivity: activity, error: undefined });
@@ -140,9 +235,23 @@ export class CapabilityApplications {
       await this.advance(record.id);
     });
   }
+  async activity(record) {
+    const manager = this.control.manager;
+    const activity = await manager.capabilityActivity(record.affected);
+    if (!Array.isArray(activity?.instances) || activity.instances.length !== record.affected.length ||
+        record.affected.some(id => !activity.instances.some(item => item.instanceId === id && Array.isArray(item.work))))
+      throw failure(503, '还没查清所有相关部门的任务状态，请稍后重试。');
+    // Do not mutate the manager's confirmed snapshot. Host operations cannot
+    // be force-cleared with an earlier business-task confirmation.
+    const instances = activity.instances.map(item => {
+      const work = hostWork(manager, item.instanceId, item.work);
+      return work.length ? { ...item, busy: true, work: [...item.work, ...work] } : item;
+    });
+    return { ...activity, instances, busy: activity.busy || instances.some(item => item.busy || item.error || item.work.length) };
+  }
   confirmation(record, activity) {
     if (!activity || typeof activity.fingerprint !== 'string' || activity.instances.some(item => item.error || item.unknown
-      || item.work?.some(work => work.kind === 'unknown' || work.kind === 'lifecycle'))) return undefined;
+      || item.work?.some(work => work.kind === 'unknown' || work.kind === 'lifecycle' || mustSettle(work)))) return undefined;
     return digest({ id: record.id, tools: record.tools, skills: record.skills, fingerprint: activity.fingerprint });
   }
   async restoreRunning(record, signal) {
@@ -191,6 +300,9 @@ export class CapabilityApplications {
       if (record.stage === 'forcing') {
         const nodes = this.targetNodes(record);
         await control.checkExecution(nodes.find(item => item.id === record.instanceId));
+        const current = await this.activity(record);
+        if (current.instances.some(item => item.work.some(mustSettle)))
+          throw failure(manager.capabilityStopsStarted?.has(id) ? 503 : 409, '还有任务正在处理，请稍后重新核对。');
         await manager.cancelCapabilityWork(record.affected, record.id, record.forceActivity);
         const needsNewScope = manager.affectedInstances(control.runtimeConfig(nodes)).some(instanceId => !record.affected.includes(instanceId));
         record = this.update(id, { state: 'applying', stage: needsNewScope ? 'stopping' : 'configuring', error: undefined });
@@ -206,7 +318,7 @@ export class CapabilityApplications {
         signal?.throwIfAborted();
         await this.restoreRunning(record, signal);
         signal?.throwIfAborted();
-        const activity = await manager.capabilityActivity(record.affected);
+        const activity = await this.activity(record);
         signal?.throwIfAborted();
         if (activity.busy) return;
         await control.checkExecution(this.targetNodes(record).find(item => item.id === record.instanceId), 'validation', signal);
@@ -214,6 +326,10 @@ export class CapabilityApplications {
         if (!await manager.freezeIdleCapabilities(record.affected, id)) return;
         try {
           signal?.throwIfAborted();
+          if (record.affected.some(instanceId => hostWork(manager, instanceId).length)) {
+            await manager.unfreezeCapabilityWork(record.affected, id);
+            return;
+          }
           record = this.update(id, { state: 'applying', stage: 'configuring', error: undefined });
         }
         catch (error) { await manager.unfreezeCapabilityWork(record.affected, id); throw error; }
@@ -222,8 +338,10 @@ export class CapabilityApplications {
         const nodes = this.targetNodes(record);
         await control.checkExecution(nodes.find(item => item.id === record.instanceId), 'validation', signal);
         signal?.throwIfAborted();
+        if (record.affected.some(instanceId => hostWork(manager, instanceId).length)) return;
         await manager.configureCapabilities(record.affected, id, control.runtimeConfig(nodes), () => {
           signal?.throwIfAborted();
+          assertWorkspaceDrained(manager, record.affected);
           record = this.update(id, { state: 'applying', stage: 'committed', committedAt: now(), error: undefined }, nodes);
         });
         signal?.throwIfAborted();
@@ -258,7 +376,7 @@ export class CapabilityApplications {
     if (!record) return undefined;
     let activity;
     if (active(record)) {
-      try { activity = await this.control.manager.capabilityActivity(record.affected); }
+      try { activity = await this.activity(record); }
       catch (error) { activity = { busy: true, instances: record.affected.map(instanceId => ({ instanceId, busy: true, error: error.message })) }; }
     }
     const states = this.control.manager.status().instances;
@@ -268,12 +386,12 @@ export class CapabilityApplications {
         running: status?.phase === 'running', busy: item?.busy ?? false,
         work: clone(item?.work ?? []), ...(item?.error ? { error: item.error } : {}) };
     });
-    const canApplyNow = active(record) && record.stage === 'waiting' && record.state !== 'applying';
+    const confirmation = active(record) && record.stage === 'waiting' && record.state !== 'applying'
+      ? this.confirmation(record, activity) : undefined;
     return { id: record.id, state: record.state, savedAt: record.savedAt,
       ...(record.appliedAt ? { appliedAt: record.appliedAt } : {}), ...(record.error ? { error: record.error } : {}), affected,
       canCancel: active(record) && !['configuring', 'committed', 'releasing', 'forcing'].includes(record.stage),
-      canRetry: record.state === 'failed', canApplyNow,
-      ...(canApplyNow ? { confirmation: this.confirmation(record, activity) } : {}) };
+      canRetry: record.state === 'failed', canApplyNow: !!confirmation, ...(confirmation ? { confirmation } : {}) };
   }
   async close() { this.closed = true; clearTimeout(this.timer); if (this.busy) await this.busy.catch(() => {}); }
 }

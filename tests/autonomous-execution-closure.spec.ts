@@ -438,7 +438,13 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
               { instanceId: 'qa', organizationName: 'SAMPLE-测试验收部', description: 'Verifies predecessor patch', tools: ['read'] },
             ],
           }
-          : { allowedParents: ['management'] }),
+          : {
+            allowedParents: ['management'],
+            // QA prepares the handoff as a coordinator. Its child remains offline.
+            delegationTargets: [
+              { instanceId: 'qa-leaf', organizationName: 'SAMPLE-子测试组', description: 'Sub QA leaf', tools: ['read'] },
+            ],
+          }),
       }
     }
 

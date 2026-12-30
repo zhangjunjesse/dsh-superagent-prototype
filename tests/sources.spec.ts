@@ -6,9 +6,11 @@ import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
 import { runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
-import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
+import { claimPull, observePull, pollSecondaryPulls, pullEndNotices, pullOf, readPull, readTicketPull, ticketBranch,
+  type Pull, type PullContext } from '../src/sources/github-pull.ts'
+import { executorTools, pullBindingWriter, type ExecutorToolsHost } from '../src/app/tools/executor.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
-import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
+import { apply as applyGithub, githubKind, pollFailure, pollRound, processSource } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
@@ -61,7 +63,7 @@ const openTicket = (id: string): Ticket => ({ id, title: id, decisionId: `d-${id
   basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' },
   channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', origin: { triggerId: `source-${id}`, triggerIds: [] } })
 const execution = (name: string) => ({ name, directory: `/w/${name}`, assignment: '' })
-const pulled = (number: number) => ({ follows: [{ thread: `github:${number}`, own: true }] })
+const pulled = (number: number) => ({ follows: [{ thread: `github:${number}`, own: true, repository: 'acme/widgets' }] })
 const endedPull = (number: number, at: string, merged = true): Pull =>
   ({ ...openPull(number), state: 'closed', merged, ...merged ? { merged_at: at } : { closed_at: at } })
 const agentsPull = (number: number, ref: string): Pull =>
@@ -326,6 +328,171 @@ describe('feishu source', () => {
   })
 })
 describe('github source', () => {
+  it.each(['setup pending', 'no source account', 'source disabled'])(
+    'F08 polls a project follow added after startup with %s, without enabling the inbox', async mode => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const board = new HealthBoard()
+      const settings = SettingsSchema.parse({ sources: { github: { enabled: mode !== 'source disabled', config: {} } } })
+      const sources = new SourceRegistry(() => settings, board)
+      healthOf.set(sources, board)
+      const deployment = testDeployment()
+      const h = host({ sources, configured: () => mode !== 'setup pending',
+        deployment: mode === 'no source account' ? { ...deployment, github: undefined } : deployment })
+      const reference = mode === 'source disabled' ? { source: 'github', id: '42' } : { source: 'github-pr', id: 'acme/widgets#42' }
+      const thread = reference.source + ':' + reference.id
+      const read = vi.fn<NonNullable<PullContext['readRepositoryPull']>>()
+        .mockRejectedValueOnce(new Error('permission unavailable'))
+        .mockResolvedValue(endedPull(42, '2026-09-02T00:00:00Z'))
+      const legacy = vi.spyOn(h.commands, 'withSignal')
+      const peer = { handlers: {}, call: vi.fn() }
+      const disposers: (() => unknown)[] = []
+      const context = (kind: typeof githubKind) => ({ ...h.context(kind), readRepositoryPull: read })
+      try {
+        processSource(peer).apply({ orchestrator: { sources, context },
+          effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(h.health.github).toMatchObject({ state: 'paused', code: mode === 'source disabled' ? 'sourceOff' : 'setupPending' })
+        expect(read).not.toHaveBeenCalled()
+        h.store.tickets.save({ ...openTicket('ticket'), follows: [{ thread, own: true, repository: 'acme/widgets', repoId: 'widget' }] })
+        subscribed(h, reference)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(read).toHaveBeenCalledWith(expect.objectContaining({ ticketId: 'ticket', repoId: 'widget', repository: 'acme/widgets', number: 42 }))
+        expect(h.store.threads.get(thread)?.meta.pollError).toContain('permission unavailable')
+        expect(h.store.tickets.get('ticket')?.ended).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(h.store.tickets.get('ticket')?.ended?.outcome).toBe('merged')
+        expect(h.store.threads.get(thread)?.meta.pollError).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(read).toHaveBeenCalledTimes(2)
+        expect(peer.call).not.toHaveBeenCalled()
+        expect(legacy).not.toHaveBeenCalled()
+        expect(h.receive).not.toHaveBeenCalled()
+        expect(h.store.get('github-since')).toBeUndefined()
+      } finally {
+        for (const dispose of disposers.reverse()) await dispose()
+        h.store.close()
+        vi.useRealTimers()
+      }
+    })
+  it('closes a legacy numeric PR only in its original repository, even when another repository has the same number', async () => {
+    const h = host()
+    try {
+      for (const repoId of ['system', 'ui']) h.store.tickets.save({ ...openTicket(repoId),
+        follows: [{ thread: 'github:42', own: true, repoId, repository: 'example/' + repoId }] })
+      const finished = { ...endedPull(42, '2026-09-02T00:00:00Z'), repository: 'Example/UI',
+        html_url: 'https://github.com/Example/UI/pull/42' }
+      const close = vi.spyOn(h.tickets, 'threadClosed')
+      h.engine.threadClosed({ source: 'github', id: '42' }, 'merged', '2026-09-02T00:00:00Z')
+      expect(h.store.tickets.open()).toHaveLength(2)
+      await observePull(h, { ...finished, repoId: 'system' })
+      expect(h.store.tickets.open()).toHaveLength(2)
+      await observePull(h, finished)
+      await observePull(h, finished)
+      expect(close.mock.calls.at(-1)?.[0]).toMatchObject({ source: 'github', id: '42', prNumber: 42, repository: 'Example/UI' })
+      expect(h.store.tickets.get('system')?.follows?.[0]?.closed).toBeUndefined()
+      expect(h.store.tickets.get('ui')?.follows?.[0]?.closed?.outcome).toBe('merged')
+      expect(h.store.tickets.open().map(item => item.id)).toEqual(['system'])
+    } finally { h.store.close() }
+  })
+  it('requires the saved repository ID before backfilling a numeric follow with no slug', async () => {
+    const h = host()
+    try {
+      h.store.tickets.save({ ...openTicket('legacy'), follows: [{ thread: 'github:42', own: true, repoId: 'ui' }] })
+      const pr = { ...endedPull(42, '2026-09-02T00:00:00Z'), repository: 'example/ui',
+        html_url: 'https://github.com/example/ui/pull/42' }
+      await observePull(h, pr)
+      await observePull(h, { ...pr, repoId: 'system' })
+      expect(h.store.tickets.get('legacy')?.follows?.[0]?.closed).toBeUndefined()
+      await observePull(h, { ...pr, repoId: 'ui' })
+      expect(h.store.tickets.get('legacy')?.follows?.[0]).toMatchObject({ repoId: 'ui', repository: 'example/ui', closed: { outcome: 'merged' } })
+    } finally { h.store.close() }
+  })
+  it('F08 polls numeric project PRs by their saved repository ID when neither a slug nor an inbox is available', async () => {
+    const h = host({ configured: () => false })
+    try {
+      const ticket = { ...openTicket('legacy'), follows: [{ thread: 'github:42', own: true, repoId: 'widget' }] }
+      h.store.tickets.save(ticket)
+      const base = { repo: { full_name: 'acme/widgets' } }
+      const read = vi.fn<NonNullable<PullContext['readRepositoryPull']>>()
+        .mockResolvedValueOnce({ ...openPull(42), base, repoId: 'other' })
+        .mockResolvedValueOnce({ ...openPull(42), base })
+        .mockResolvedValueOnce({ ...endedPull(42, '2026-09-02T00:00:00Z'), base })
+      const ctx = { ...h, readRepositoryPull: read, recordPullBinding: pullBindingWriter(h.store.tickets) }
+      await pollRound(ctx)
+      expect(h.store.tickets.get(ticket.id)?.follows).toEqual(ticket.follows)
+      await pollRound(ctx)
+      expect(read.mock.calls[1]![0]).toEqual({ ticketId: ticket.id, repoId: 'widget', number: 42, signal: undefined })
+      expect(h.store.tickets.get(ticket.id)?.follows?.[0]).toMatchObject({ repository: 'acme/widgets', repoId: 'widget' })
+      await pollRound(ctx)
+      expect(h.store.tickets.get(ticket.id)?.ended?.outcome).toBe('merged')
+    } finally { h.store.close() }
+  })
+  it.each([[], ['system', 'ui']])('refuses to infer a numeric PR from the current default with ambiguous birth records %j', async (...repos) => {
+    const h = host()
+    try {
+      const ticket = { ...openTicket('legacy'), execution: { ...execution('legacy'),
+        taskBranchBindings: repos.map(repoId => ({ repoId, repository: 'example/' + repoId, branch: 'task' })) },
+        follows: [{ thread: 'github:42', own: true }] }
+      h.store.tickets.save(ticket)
+      const readRepositoryPull = vi.fn()
+      const ctx = { ...h, readRepositoryPull, deployment: { ...h.deployment, repository: 'example/ui' } }
+      await expect(readPull(ctx, 42)).rejects.toThrow(/唯一仓库/)
+      await expect(readTicketPull(ctx, ticket, 42, new AbortController().signal, 'example/ui')).rejects.toThrow(/唯一仓库/)
+      await pollSecondaryPulls(ctx)
+      await observePull(ctx, { ...endedPull(42, '2026-09-02T00:00:00Z'), repository: 'example/ui',
+        html_url: 'https://github.com/example/ui/pull/42' })
+      expect(readRepositoryPull).not.toHaveBeenCalled()
+      expect(h.store.tickets.get(ticket.id)?.follows).toEqual(ticket.follows)
+      expect(h.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+    } finally { h.store.close() }
+  })
+  it('uses a unique persisted repository to backfill legacy follows after a default switch', async () => {
+    const h = host()
+    try {
+      const repository = 'example/system', repoId = 'system'
+      const ticket = { ...openTicket('legacy'), execution: { ...execution('legacy'),
+        taskBranchBindings: ['one', 'two'].map(branch => ({ repoId, repository, branch })) },
+        follows: [{ thread: 'github:42', own: true }] }
+      h.store.tickets.save(ticket)
+      const readRepositoryPull = vi.fn(async () => ({ ...endedPull(42, '2026-09-02T00:00:00Z'),
+        html_url: 'https://github.com/example/system/pull/42', base: { repo: { full_name: repository } } }))
+      const ctx = { ...h, readRepositoryPull, deployment: { ...h.deployment, repository: 'example/ui' },
+        recordPullBinding: pullBindingWriter(h.store.tickets) }
+      await pollSecondaryPulls(ctx)
+      expect(readRepositoryPull).toHaveBeenCalledWith(expect.objectContaining({ ticketId: ticket.id, repository, repoId, number: 42 }))
+      expect(h.store.tickets.get(ticket.id)?.follows?.[0]).toMatchObject({ repository, repoId, closed: { outcome: 'merged' } })
+    } finally { h.store.close() }
+  })
+  it('accepts a project-bound PR report without default GitHub setup and polls through that same private reader', async () => {
+    const h = host()
+    try {
+      const repository = 'example/ui', repoId = 'ui', login = 'project-bot', branch = 'sj/work/ui'
+      const record = { ...openTicket('project'), assignments: [{ id: 'run', state: 'running' as const, createdAt: '' }],
+        execution: { ...execution('project'), taskBranchBindings: [{ repoId, repository, login, branch }] } }
+      h.store.tickets.save(record)
+      const remote: Pull = { ...openPull(42), user: { login }, html_url: 'https://github.com/example/ui/pull/42',
+        base: { repo: { full_name: repository } }, head: { ref: branch, sha: 'a'.repeat(40), repo: { full_name: repository } } }
+      const readRepositoryPull = vi.fn(async () => remote)
+      const ctx: PullContext = { ...h, configured: () => false, deployment: { ...h.deployment, github: undefined }, readRepositoryPull }
+      const legacy = vi.spyOn(h.commands, 'withSignal')
+      const tools = executorTools({ ...h, github: ctx, sessions: { relay: vi.fn(), notify: vi.fn() },
+        resources: { store: h.store } } as unknown as ExecutorToolsHost, record)
+      const report = tools.find(item => item.name === 'orchestrator_report')!
+      const signal = new AbortController().signal
+      await report.execute({ state: 'progress', summary: '已提交代码', pr_number: 42 }, signal)
+      expect(readRepositoryPull).toHaveBeenCalledWith({ ticketId: record.id, number: 42, repoId, repository, signal })
+      expect(h.store.tickets.get(record.id)?.follows).toEqual([expect.objectContaining({
+        own: true, repoId, repository, verifiedAuthor: login, thread: 'github-pr:example/ui#42' })])
+      expect(claimPull(ctx, record.id, { ...remote, user: { login: 'other' } })).toMatch(/does not belong/)
+      readRepositoryPull.mockRejectedValueOnce(new Error('权限已撤销'))
+      await expect(readTicketPull(ctx, record, 42, signal)).rejects.toThrow('权限已撤销')
+      remote.state = 'closed'
+      remote.merged = true
+      await pollSecondaryPulls(ctx)
+      expect(h.store.tickets.get(record.id)?.follows?.[0]?.closed?.outcome).toBe('merged')
+      expect(legacy).not.toHaveBeenCalled()
+    } finally { h.store.close() }
+  })
   it('normalizes comments and reviews into triggers with review-thread channels, and marks only GitHub Apps and machine accounts as automated', () => {
     const trigger = commentTrigger({ id: 5, body: 'nit', user: { login: 'review-bot[bot]', type: 'Bot' }, html_url: 'https://github.com/acme/widgets/pull/7#discussion_r5', updated_at: '2026-09-01T00:00:00Z' }, { number: 7, isPr: true, prAuthor: 'agent-bot' }, 'inline', 'agent-bot')
     expect(trigger).toMatchObject({ source: 'github', threads: [{ source: 'github', id: '7' }], human: false, channel: { address: { number: '7', url: 'https://github.com/acme/widgets/pull/7#discussion_r5' } }, meta: { commentId: 5, kind: 'inline', prAuthor: 'agent-bot' } })
@@ -454,6 +621,7 @@ describe('github source', () => {
   it('follows a PR it opened again when it reopens, while another PR it opened is open', async () => {
     const h = host()
     h.store.tickets.save({ ...openTicket('t5'), execution: execution('fix-5'),
+      pullRepositories: { 'github:22': { repository: 'acme/widgets' } },
       follows: [{ thread: 'github:21', own: true }, { thread: 'github:22', own: true, closed: { at: '2026-09-02T00:00:00.000Z', outcome: 'closed' } }] })
     await observePull(h, agentsPull(22, 'agent/fix-5'))
     expect(h.store.tickets.get('t5')!.follows).toEqual([{ thread: 'github:21', own: true }, { thread: 'github:22', own: true }])
@@ -729,7 +897,7 @@ describe('github source', () => {
   it('drops an Issue or a ticket\'s PR that GitHub answers 410 for, and keeps a failed PR read on its Thread', async () => {
     const h = host()
     h.store.set('github-since', '2026-09-08T00:00:00.000Z')
-    h.store.tickets.save({ ...openTicket('ticket'), follows: [{ thread: 'github:7', own: true }, { thread: 'github:8', own: true }] })
+    h.store.tickets.save({ ...openTicket('ticket'), follows: [...pulled(7).follows, ...pulled(8).follows] })
     subscribed(h, { source: 'github', id: '5' }, { number: 5, isPr: false, title: 'Gone' })
     h.store.threads.save({ ...h.store.threads.get('github:5')!, lastAt: new Date().toISOString() })
     // The PRs' Threads, which nothing subscribes to, so only the ticket's PR reads reach them.

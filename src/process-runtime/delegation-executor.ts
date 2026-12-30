@@ -1,12 +1,21 @@
 /** Proxy executor: persistent bindings and polling, without occupying a local Worker slot. */
+import { randomUUID } from 'node:crypto'
 import { Engine, REWORK_REASONS, key, latestAssignment, liveTicket, reviewGrantSet, reviewRecovering, withReviewTransport, type Assignment, type ResultReview, type ResultReviewDecision, type ResultRework, type Ticket, type TicketInput, type Trigger, type WorkerReport } from '../core/index.ts'
+import { dispatchAcceptance, VerificationTargetsSchema } from '../core/dispatch.ts'
+import { revalidateCandidate, VerificationReferenceSchema } from '../core/acceptance-spec.ts'
+import { completionContext, reportOnly, trackedPulls } from '../core/completion-policy.ts'
+import { pullRole } from '../core/pull-registry.ts'
+import { checkPullPreflight, type CandidateObservation } from '../core/stage.ts'
+import { readStageObservation, verifyProducerConstraints, type StageQuery, type VerificationHost } from './business-verification.ts'
+import { preflightObserver } from './pr-preflight.ts'
+import { listFinalizedArtifacts, verifyHostAttestedConstraints } from './task-files.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { ResolveHelp } from '../app/help.ts'
 import { ParentHelp, pendingHelp, settleStoppedHelp, verifyHelpSnapshot, type Supply } from './parent-help.ts'
 import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import { DelegationRequestSchema, verifiedArtifactLineages, verifiedCurrentLineages, verifiedDecisionLineages, verifiedWorkerDecisions, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
+import { DelegationRequestSchema, VerifiedArtifactSchema, verifiedArtifactLineages, verifiedCurrentLineages, verifiedDecisionLineages, verifiedWorkerDecisions, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
 import { DelegationSourceInputSchema, DelegationTaskContextSchema, delegationSourceOf, mergeDelegationSourceInputs, safeEnd, type DelegationSourceInput } from '../sources/delegation-context.ts'
 import { acceptsNote, notePrefix, type InboundDelegations } from './delegation-ingress.ts'
 import { isPullTicket } from './pull-policy.ts'
@@ -16,7 +25,7 @@ import { Later } from '../app/effects.ts'
 import { until } from '../executor/background.ts'
 import { buildHistoryIndex, catalogLocators, delegatedSummary, encodeHistory, historyPage, outboundHistory, type HistoryQuery } from './delegation-history.ts'
 import { verifyResearchReceipt } from './research-receipt.ts'
-import { evaluateTaskMaterialAdmission, formatTaskMaterialBlock, MaterialToolSchema, TaskMaterialBundleSchema, TaskMaterialRequirementSchema, taskMaterialBundleForTarget, taskRequirementsForTarget, taskMaterialRequirementsDigest, type TaskMaterialBundle, type TaskMaterialProvider, type TaskMaterialRequirement } from './task-materials.ts'
+import { evaluateTaskMaterialAdmission, formatTaskMaterialBlock, MaterialToolSchema, refreshCodeCoordinates, TaskMaterialBundleSchema, TaskMaterialRequirementSchema, taskMaterialBundleForTarget, taskRequirementsForTarget, taskMaterialRequirementsDigest, type TaskMaterialBindingInput, type TaskMaterialBundle, type TaskMaterialProvider, type TaskMaterialRequirement } from './task-materials.ts'
 
 export interface DelegationBinding {
   request: DelegationRequest; accepted?: boolean; stopped?: boolean; finished?: boolean;
@@ -98,7 +107,11 @@ type ProgressPoll = { name: BindingKey; version: symbol; grant: PollGrant; since
 const taskMaterialBindings = family<TaskMaterialBundle, [string]>('process-delegation:task-materials:')
 // Keep this exact legacy projection recognizable after restart, including rows whose error/hash were already cleared.
 const TRANSPORT_UNAVAILABLE = 'Child connection or command outcome is unavailable. The fixed task will be queried again; no replacement task was created.'
+const INPUT_PENDING = 'Child completed before the newer input was admitted; review the result and pending request.'
 const TOOLS_UNAVAILABLE = '部门执行权限已变更，缺少任务所需的工具，尚未提交该部门的任务。'
+const PREFLIGHT_BLOCKED = '拉取请求还没通过检查，暂时不能交给独立测试或质量审核。请核对目标分支、提交、合并冲突、自动检查和研发自测记录后重试。'
+type PreflightRead = { context: string; candidates: CandidateObservation[]; authors: Set<string>; producerDigest: string }
+type Coordinates = NonNullable<TaskMaterialBundle['codeCoordinates']>
 const NO_CHILD_TICKET = 'The failed child has no receiving ticket. Its pending input could not be delivered.'
 function parallelSection(snapshot: DelegationSnapshot) {
   return { heading: `### Parallel Target: ${snapshot.childInstanceId} (${snapshot.status})\n`,
@@ -114,7 +127,10 @@ type ReviewCoverage = {
     preview: string; chars: number; summary_range_utf16: number[]
   })[]
 }
-type Config = {
+type HelpResolution = ReturnType<ParentHelp['resolve']>
+// Legacy callers can read an immediate decision. An inspection in progress has no decision fields.
+type PendingSupply = Promise<HelpResolution> & { [field in keyof HelpResolution]?: never }
+type Config = VerificationHost & Pick<ConstructorParameters<typeof ParentHelp>[0], 'supplyAction' | 'missingMaterial'> & {
   instanceId: string; workerTools: string[]; delegationTargets?: Capability[]; materialContractRequired?: boolean
   inspectSubmission?: (ticket: Ticket, target: string) => Promise<InspectedTools | undefined>
 }
@@ -254,6 +270,7 @@ export class DelegationExecutor {
   private coordination?: ParentHelp
   enableHelp(sessions: Pick<Sessions, 'relayHelp' | 'promptedId'>): void {
     this.engine.router.help = this.coordination = new ParentHelp({
+      supplyAction: this.config.supplyAction, missingMaterial: this.config.missingMaterial,
       store: this.store, engine: this.engine, sessions, current: row => this.current(row), frozen: this.frozen,
       rows: ticketId => ticketId ? bindingsFor(this.store, ticketId) : this.list(),
       forwarded: (ticket, request) => this.incoming?.handoff(ticket, true, request) ?? [],
@@ -274,9 +291,15 @@ export class DelegationExecutor {
   }
   committedHelp(args: ResolveHelp) { return this.coordination?.committed(args) }
   helpTicket(id: string) { return this.coordination?.ticket(id) }
-  resolveHelp(args: ResolveHelp) {
+  resolveHelp(args: ResolveHelp): HelpResolution | PendingSupply {
     if (!this.coordination) throw new Error('Help coordination is not configured on this Router')
-    return this.coordination.resolve(args)
+    // Keep synchronous validation for legacy coordinators without material inspection.
+    if (!this.config.supplyAction && !this.config.missingMaterial) return this.coordination.resolve(args)
+    return this.resolveWithSupply(args)
+  }
+  private async resolveWithSupply(args: ResolveHelp) {
+    if (!this.coordination) throw new Error('Help coordination is not configured on this Router')
+    return await this.coordination.resolveWithSupply(args)
   }
   /** The index locates the original record, never a cached grant. Duplicate identities cannot choose a recipient. */
   private delegationEntry(id: string, target?: string) {
@@ -340,6 +363,7 @@ export class DelegationExecutor {
         throw new Error('The selected child has no capability within the original task grant')
     }
     const requirements = rawRequirements === undefined ? undefined : rawRequirements.map(item => TaskMaterialRequirementSchema.parse(item))
+    if (requirements?.some(item => item.codeCoordinates)) throw new Error('交接的代码版本只能由已登记的仓库提供。')
     if (prior?.materialRequirements && JSON.stringify(prior.materialRequirements) !== JSON.stringify(requirements ?? []))
       throw new Error('Task material contract is already fixed')
     if (prior) return
@@ -443,7 +467,8 @@ export class DelegationExecutor {
     this.store.setIfChanged(targetGrants(key(ticket.id, id)), { ticketId: ticket.id, target: id, tools })
     const context = request.taskContext
     if (!tools.length || context?.materialRequirements?.some(item => item.required && item.tool && !hasOperationGrant(item.tool, tools))
-      || context?.materialMode === 'pull' && context.handoff?.length && !tools.includes('read')) return false
+      || !tools.includes('read') && (context?.materialMode === 'pull' && context.handoff?.length
+        || context?.materialRequirements?.some(item => item.codeCoordinates))) return false
     const narrowed = DelegationRequestSchema.parse({ ...request, tools })
     const history = outboundHistory(request.delegationId), index = this.store.get(history)
     if (index) {
@@ -453,6 +478,110 @@ export class DelegationExecutor {
     row.request = narrowed
     this.store.setIfChanged(name, row)
     return true
+  }
+  /** A role hint may require a check. Only a verified owner response can
+   * identify the actual PR and the departments allowed to check it. */
+  private verificationRole(ticket: Ticket, id: string) {
+    const target = this.config.delegationTargets?.find(t => t.instanceId === id)
+    const skills = [target?.role, target?.roleSkill, ...target?.roleSkills ?? [], ...target?.workerSkills ?? []]
+    const verifies = (name?: string) => {
+      const role = pullRole(name)
+      return role === 'verifier' || role === 'reviewer' || name === 'read-verify'
+    }
+    if (skills.some(verifies)) return true
+    // Older catalogs used a role as the instance ID. A generic "review"
+    // department on a non-code task is not by itself a PR reviewer.
+    return !skills.some(pullRole) && verifies(id) && !!(ticket.joinBarrier?.length
+      || ticket.acceptanceSpec && ticket.acceptanceSpec.targetMilestone !== 'demo_only'
+      || ticket.completionPolicy?.requiredPulls.length || ticket.pullGrants?.length)
+  }
+  private needsPreflight(ticket: Ticket, targets: readonly string[]): boolean {
+    // Demo QA verifies the original criteria and an independent author in the stage review.
+    if (ticket.acceptanceSpec?.targetMilestone === 'demo_only') return false
+    return targets.some(id => this.verificationRole(ticket, id)
+      || ticket.joinBarrier?.some(item => id === item.qaInstanceId || id === item.reviewInstanceId))
+  }
+  /** Fetch outside the write transaction. A fresh nonce prevents reuse of an earlier read at the same head. */
+  private async readPreflight(ticket: Ticket, assignment: Assignment, coordinates?: Coordinates, signal?: AbortSignal): Promise<PreflightRead | undefined> {
+    const observer = preflightObserver(this.store)
+    if (!observer || !ticket.acceptanceSpec) return
+    try {
+      const current = this.store.tickets.get(ticket.id), active = current && latestAssignment(current)
+      if (!current || !liveTicket(current) || active?.id !== assignment.id || active.state === 'ended'
+        || active.execution?.userCancelled || completionContext(current) !== completionContext(ticket)) return
+      const query: StageQuery = {
+        phase: 'preflight', ticketId: ticket.id, decisionId: ticket.decisionId, assignmentId: assignment.id,
+        reviewId: key('preflight', ticket.id, assignment.id), evidenceRef: randomUUID(),
+        context: completionContext(ticket), revision: ticket.pullRevision ?? 0, producers: this.businessProducers(ticket),
+        acceptanceSpec: ticket.acceptanceSpec, completionPolicy: ticket.completionPolicy, targets: ticket.joinBarrier,
+        projectProfile: ticket.projectProfile,
+        ...(coordinates?.length && { codeCoordinates: coordinates }),
+      }
+      const response = await until(readStageObservation(observer, query), signal, 30_000)
+      if (!response || preflightObserver(this.store) !== observer
+        || !Array.isArray(response.observation?.candidates)) return
+      // Neither previous verdicts nor a release approval from this read are usable for acceptance.
+      const authors = new Set(response.sources.filter(source => query.producers.some(p =>
+        p.instanceId === source.instanceId && p.ticketId === source.ticketId && p.assignmentId === source.assignmentId))
+        .map(source => source.instanceId))
+      return { context: query.context, candidates: response.observation.candidates, authors, producerDigest: fingerprint(query.producers) }
+    } catch {
+      // The repository adapter can return credentials or HTTP details. Report only the failed check.
+      return
+    }
+  }
+  /** The coordinator may have been created before development opened a PR.
+   * Match the host's current published targets to an independent handoff,
+   * registered grant or original dispatch. A bare subscription is not proof. */
+  private publishedTargets(ticket: Ticket, observation: PreflightRead, coordinates?: Coordinates) {
+    const published = VerificationTargetsSchema.parse(observation.candidates.map(candidate => candidate.target))
+    const assigned = [...ticket.completionPolicy?.requiredPulls ?? [], ...ticket.pullGrants ?? []]
+    const changed = coordinates?.filter(c => c.prNumber || c.baseSha !== c.headSha) ?? []
+    if (changed.some(c => published.filter(t => t.repoId === c.repoId
+      && (c.prNumber === undefined || t.prNumber === c.prNumber)).length !== 1)) return
+    if (published.some(t => !observation.authors.has(t.authorInstanceId)
+      && !assigned.some(p => p.repoId === t.repoId && p.prNumber === t.prNumber)
+      && !changed.some(c => c.repoId === t.repoId && (c.prNumber === undefined || c.prNumber === t.prNumber)))) return
+    return published
+  }
+  /** Re-read the exact owner inside the binding/submit transaction. One bad PR stops the entire group. */
+  private checkPreflight(ticket: Ticket, assignment: Assignment, targets: string[], observation: PreflightRead | undefined,
+    coordinates?: Coordinates): Assignment['verificationCandidates'] | false {
+    try {
+      if (!this.needsPreflight(ticket, targets)) return observation || assignment.verificationCandidates ? false : undefined
+      if (!observation || observation.context !== completionContext(ticket) || assignment.execution?.userCancelled
+        || observation.producerDigest !== fingerprint(this.businessProducers(ticket))) return false
+      const expected = ticket.joinBarrier?.length ? ticket.joinBarrier : this.publishedTargets(ticket, observation, coordinates)
+      if (!expected?.length || observation.candidates.length !== expected.length) return false
+      const verifier = (id: string) => expected.some(t => t.qaInstanceId === id || t.reviewInstanceId === id)
+      if (!targets.some(verifier) || targets.some(id => !verifier(id) && (!ticket.joinBarrier?.length || this.verificationRole(ticket, id)))) return false
+      const matches = (item: { repoId: string; prNumber: number }) =>
+        expected.some(t => t.repoId === item.repoId && t.prNumber === item.prNumber)
+      if (new Set(expected.map(t => JSON.stringify([t.repoId, t.prNumber]))).size !== expected.length
+        || ticket.completionPolicy?.requiredPulls.some(item => !matches(item))
+        || ticket.pullGrants?.some(item => !matches(item))
+        || trackedPulls(ticket).some(item => item.follow.closed || !matches(item))
+        || coordinates?.some(c => c.prNumber && !matches({ repoId: c.repoId, prNumber: c.prNumber }))) return false
+      const bindings = []
+      for (const target of expected) {
+        const actors = [target.authorInstanceId, target.qaInstanceId, target.reviewInstanceId]
+        const candidate = observation.candidates.find(c =>
+          c.target.repoId === target.repoId && c.target.prNumber === target.prNumber)
+        if (!candidate || candidate.mergedCommit || candidate.merge || candidate.released
+          || typeof target.isSelfRepo !== 'boolean' || new Set(actors).size !== actors.length
+          || actors.some(id => !VerificationReferenceSchema.safeParse(id).success)) return false
+        const binding = checkPullPreflight({ ...ticket, joinBarrier: expected }, candidate)
+        if (!revalidateCandidate(binding, candidate.currentRemoteState)
+          || coordinates?.some(c => c.repoId === binding.repoId && (c.prNumber === undefined || c.prNumber === target.prNumber)
+            && (c.baseSha !== binding.baseSha || c.headSha !== binding.headSha))) return false
+        bindings.push({ ...binding, prNumber: target.prNumber })
+      }
+      if (assignment.verificationCandidates && fingerprint(assignment.verificationCandidates) !== fingerprint(bindings)) return false
+      // Saved with verificationCandidates and the outbound submissions in
+      // the same transaction, never on a failed or stale observation.
+      if (!ticket.joinBarrier?.length) ticket.joinBarrier = expected
+      return bindings
+    } catch { return false }
   }
   private async admit(ticket: Ticket, assignment: Assignment, signal?: AbortSignal, inspected?: InspectedTools): Promise<void> {
     if (signal?.aborted) throw new Later('Delegation admission is suspended')
@@ -470,13 +599,22 @@ export class DelegationExecutor {
       return
     }
     const inherited = this.incoming?.forward(ticket, assignment)
-    // A descendant may only inherit the original host-issued contract. A new
-    // provider is consulted for a root outbound binding, never for a child
-    // request that could otherwise widen or replace its parent's contract.
+    // Descendants inherit all material grants. The one new observation they
+    // may request is the Git manifest of a completed predecessor.
     const declaredRequirements = !inherited ? this.materialRequirementsFor(ticket.origin.triggerId) : undefined
     let providerFailed = false
     let produced: TaskMaterialBundle | undefined
-    if (!inherited && !isPullTicket(this.store, ticket) && this.taskMaterials) {
+    const pull = isPullTicket(this.store, ticket)
+    const workspaceProtocol = process.env.SUPERJARVIS_WORKSPACE_PROTOCOL === '1'
+    const workspaceOrigin = workspaceProtocol ? inherited?.workspaceOrigin : undefined
+    const original = !inherited && pull && workspaceProtocol
+      ? this.store.triggers.get(ticket.origin.triggerId) : undefined
+    const context = original?.source === 'jarvis' ? delegationSourceOf(original).userContext : undefined
+    const codeCoordinatesOnly = !!(workspaceOrigin || context?.tags?.some(item => item.kind === 'project' || item.kind === 'matter')
+      || context?.requirements || context?.requirementsBatch?.length)
+    if (codeCoordinatesOnly && !this.taskMaterials) throw new Error('无法核对交接的代码版本，请检查项目仓库。')
+    if (((!inherited && !pull) || codeCoordinatesOnly) && this.taskMaterials) {
+      if (!this.authorizeDispatch(ticket, assignment)) return
       try {
         const bundleOrPromise = this.taskMaterials({
           // Keep the host IPC request bounded. The adapter receives stable
@@ -487,17 +625,28 @@ export class DelegationExecutor {
             strength: ticket.mandate.strength, originTriggerId: ticket.origin.triggerId, ...(ticket.execution?.name ? { executionName: ticket.execution.name } : {}) },
           assignment: { id: assignment.id, state: assignment.state, ...(assignment.executionTarget ? { executionTarget: assignment.executionTarget } : {}),
             ...(assignment.executionTargets ? { executionTargets: assignment.executionTargets } : {}) },
-          targetInstanceIds: targetIds, ...(declaredRequirements ? { declaredRequirements } : {}) })
+          targetInstanceIds: targetIds, ...(workspaceOrigin && { workspaceOrigin }),
+          ...(codeCoordinatesOnly ? { codeCoordinatesOnly: true } : { declaredRequirements }) })
         const bundle = bundleOrPromise && typeof (bundleOrPromise as Promise<unknown>).then === 'function'
           ? await until(Promise.resolve(bundleOrPromise), signal) : bundleOrPromise
         produced = bundle === undefined ? undefined : TaskMaterialBundleSchema.parse(bundle)
+        if (codeCoordinatesOnly && !produced) throw new Error('未能读取交接的代码版本。')
       } catch {
         // Adapter details can contain credentials or remote error bodies. Keep
         // them out of the ticket while making the admission failure durable.
+        if (codeCoordinatesOnly) throw new Error('无法核对交接的代码版本，请检查项目仓库。')
         providerFailed = true
       }
     }
     if (signal?.aborted) throw new Later('Delegation admission is suspended')
+    let observation: PreflightRead | undefined
+    const coordinates = produced?.codeCoordinates ?? (inherited?.materialRequirements ?? produced?.requirements)
+      ?.flatMap(item => item.codeCoordinates ?? [])
+    if (this.needsPreflight(ticket, targetIds)) {
+      if (!this.authorizeDispatch(ticket, assignment)) return
+      observation = await this.readPreflight(ticket, assignment, coordinates, signal)
+      if (signal?.aborted) throw new Later('Delegation admission is suspended')
+    }
     // The host may have been awaiting IPC during a cancellation or a replacement.
     // Re-read all grants, source inputs and the exact assignment in the binding transaction.
     this.store.atomic(() => {
@@ -505,11 +654,46 @@ export class DelegationExecutor {
       if (!current || !liveTicket(current) || current.decisionId !== ticket.decisionId || !active || active.id !== assignment.id || active.state === 'ended') return
       this.assertReplacement(current, active)
       if (fingerprint(this.targets(current, active)) !== fingerprint(targetIds)) throw new Error('The delegation targets changed during host admission')
-      this.bind(current, active, targetIds, declaredRequirements, produced, providerFailed, inspected)
+      this.bind(current, active, targetIds, declaredRequirements, produced, providerFailed, inspected, workspaceOrigin, observation)
     })
   }
+  private dispatchSpec(ticket: Ticket, assignment: Assignment) {
+    const source = this.store.triggers.get(ticket.origin.triggerId)
+    if (!source) throw new Error('A delegated task requires its actual original source record')
+    const spec = dispatchAcceptance(undefined, ticket.acceptanceSpec)
+    const digest = spec.acceptanceSpec?.acceptanceSpecDigest
+    if (dispatchAcceptance(undefined, assignment.acceptanceSpec).acceptanceSpec?.acceptanceSpecDigest !== digest
+      || source.dispatch?.acceptanceSpec && dispatchAcceptance(undefined, source.dispatch.acceptanceSpec).acceptanceSpec?.acceptanceSpecDigest !== digest)
+      throw new Error('验收要求已经改变，请重新核对。')
+    return spec
+  }
+  /** Pin the original before creating a binding and recheck it after asynchronous inspection. */
+  private authorizeDispatch(ticket: Ticket, assignment: Assignment, pending?: DelegationRequest) {
+    const summary = '无法核实需要沿用的原件或验收要求，已暂停交办。'
+    if (assignment.report?.summary === summary && ticket.attention && !ticket.attention.answeredBy) return
+    try {
+      const spec = this.dispatchSpec(ticket, assignment)
+      if (pending && dispatchAcceptance(undefined, pending.acceptanceSpec).acceptanceSpec?.acceptanceSpecDigest
+        !== spec.acceptanceSpec?.acceptanceSpecDigest) throw new Error('验收要求已经改变，请重新核对。')
+      verifyHostAttestedConstraints(this.config, { stage: 'dispatch', instanceId: this.config.instanceId,
+        ticketId: ticket.id, assignmentId: assignment.id })
+      return spec
+    } catch {
+      // Keep the parent visible even when this is called inside Tickets.create.
+      this.store.afterCommit(() => {
+        const current = this.store.tickets.get(ticket.id), active = current && latestAssignment(current)
+        if (current && liveTicket(current) && current.decisionId === ticket.decisionId && active?.id === assignment.id
+          && active.state !== 'ended' && (!current.attention || current.attention.answeredBy))
+          this.report(current, { state: 'blocked', summary, question: '请提供原件并确认验收要求，是否继续？',
+            questionBinding: key('material', ticket.id, assignment.id) })
+      })
+    }
+  }
   private bind(ticket: Ticket, assignment: Assignment, targetIds: string[], declaredRequirements: TaskMaterialRequirement[] | undefined,
-    produced: TaskMaterialBundle | undefined, providerFailed: boolean, inspected?: InspectedTools): void {
+    produced: TaskMaterialBundle | undefined, providerFailed: boolean, inspected?: InspectedTools,
+    workspaceOrigin?: TaskMaterialBindingInput['workspaceOrigin'], observation?: PreflightRead): void {
+    const acceptance = this.authorizeDispatch(ticket, assignment)
+    if (!acceptance) return
     const selected = ticket.assignments[0]?.id === assignment.id ? this.selection(ticket.origin.triggerId)?.inspected : undefined
     const isParallel = targetIds.length > 1
     const resolved = targetIds.map(targetId => {
@@ -526,6 +710,9 @@ export class DelegationExecutor {
     const source = this.store.triggers.get(ticket.origin.triggerId)
     if (!source) throw new Error('A delegated task requires its actual original source record')
     const inherited = this.incoming?.forward(ticket, assignment)
+    if (workspaceOrigin && (inherited?.workspaceOrigin?.originInstanceId !== workspaceOrigin.originInstanceId
+      || inherited?.workspaceOrigin?.originTriggerId !== workspaceOrigin.originTriggerId))
+      throw new Error('交办这项任务的组织已改变，请重新核对。')
     const pull = isPullTicket(this.store, ticket)
     if (inherited && pull !== (inherited.materialMode === 'pull')) throw new Error('Material protocol changed during delegation')
     const sourceInputs = mergeDelegationSourceInputs(inherited?.sourceInputs ?? [],
@@ -555,7 +742,7 @@ export class DelegationExecutor {
       const actual = issued.get(item.id)
       return !actual || taskMaterialRequirementsDigest([item]) !== taskMaterialRequirementsDigest([actual])
     })
-    const saved = !inherited ? this.store.get(taskMaterialBindings(ticket.id)) : undefined
+    const saved = !inherited && !pull ? this.store.get(taskMaterialBindings(ticket.id)) : undefined
     // A persisted bundle is an immutable contract identity, never a cache of
     // authorization evidence. Every new root admission must obtain fresh host
     // facts so an adapter outage cannot dispatch against stale checkout or CI
@@ -579,7 +766,6 @@ export class DelegationExecutor {
     const rootMaterials = inherited
       ? { requirements: inherited.materialRequirements ?? [], facts: inherited.materialFacts ?? [] }
       : produced
-    if (!inherited && produced && !saved) this.store.set(taskMaterialBindings(ticket.id), produced)
     if (!pull && !inherited && targetIds.length && this.config.materialContractRequired
       && (!rootMaterials || rootMaterials.requirements.length === 0)) {
       const summary = 'Delegation admission is blocked. The host did not issue a material contract for this child task.'
@@ -593,9 +779,24 @@ export class DelegationExecutor {
     }
     const handoff = this.handoffFor?.(ticket) ?? []
     const catalogs = pull ? undefined : catalogLocators(this.store, ticket, encoded?.decoded, handoff)
+    const contract = pull ? { requirements: inherited?.materialRequirements ?? declaredRequirements ?? [], facts: [] } : rootMaterials
+    const bundle = contract && (pull || inherited ? refreshCodeCoordinates(contract, produced?.codeCoordinates) : contract)
+    const coordinates = bundle?.codeCoordinates ?? bundle?.requirements.flatMap(item => item.codeCoordinates ?? [])
+    const candidates = this.checkPreflight(ticket, assignment, targetIds, observation, coordinates)
+    if (candidates === false) {
+      this.store.afterCommit(() => {
+        const current = this.store.tickets.get(ticket.id), active = current && latestAssignment(current)
+        if (current && liveTicket(current) && current.decisionId === ticket.decisionId && active?.id === assignment.id
+          && active.state !== 'ended' && !active.execution?.userCancelled && active.report?.summary !== PREFLIGHT_BLOCKED)
+          this.report(current, { state: 'blocked', summary: PREFLIGHT_BLOCKED })
+      })
+      return
+    }
+    if (!inherited && !pull && produced && !saved) this.store.set(taskMaterialBindings(ticket.id), produced)
     const contexts = resolved.map(({ capability, tools }) => {
-      const materials = pull ? { requirements: taskRequirementsForTarget(inherited?.materialRequirements ?? declaredRequirements ?? [], capability.instanceId), facts: [] }
-        : rootMaterials && taskMaterialBundleForTarget(rootMaterials, capability.instanceId, targetIds.length)
+      const materials = bundle && taskMaterialBundleForTarget(bundle, capability.instanceId, targetIds.length)
+      if (!tools.includes('read') && materials?.requirements.some(item => item.codeCoordinates))
+        throw new Error('接收部门没有读取交接仓库的权限。')
       const inputs = pull ? sourceInputs.filter(input => input.operation !== 'answer' ||
         bindingsFor(this.store, ticket.id, capability.instanceId).some(row =>
           Object.values(row.commands).some(c => c.request.inputContext?.commandId === input.commandId))) : sourceInputs
@@ -623,6 +824,10 @@ export class DelegationExecutor {
       })
       return
     }
+    if (candidates && !assignment.verificationCandidates) {
+      assignment.verificationCandidates = candidates
+      this.store.tickets.save(ticket)
+    }
     for (const { capability, tools, taskContext } of contexts) {
       const parallelTarget = isParallel ? capability.instanceId : undefined
       const name = this.name(ticket.id, assignment.id, parallelTarget)
@@ -631,7 +836,7 @@ export class DelegationExecutor {
       const delegationId = isParallel
         ? key('delegation', this.config.instanceId, ticket.id, assignment.id, capability.instanceId)
         : key('delegation', this.config.instanceId, ticket.id, assignment.id)
-      const request: DelegationRequest = DelegationRequestSchema.parse({ targetInstanceId: capability.instanceId, delegationId, parentTicketId: ticket.id,
+      const request: DelegationRequest = DelegationRequestSchema.parse({ ...acceptance, targetInstanceId: capability.instanceId, delegationId, parentTicketId: ticket.id,
         parentAssignmentId: assignment.id, parentDecisionId: ticket.decisionId, operation: 'submit', commandId: key(delegationId, 'submit'),
         text: ticket.title, tools, path: inherited?.path ?? [this.config.instanceId], lineage: inherited?.lineage ?? [], taskContext })
       const index = buildHistoryIndex(request, encoded?.decoded, inherited?.history, catalogs)
@@ -1242,6 +1447,7 @@ export class DelegationExecutor {
     if (reasons.size) throw new Error('Rework must reference the latest completed reports for the selected parallel targets')
   }
   authorizeReview(ticket: Ticket, assignment: Assignment, decision: ResultReviewDecision): void {
+    if (decision.kind === 'accept') verifyProducerConstraints(this.config, ticket, assignment, () => this.businessProducers(ticket))
     const ceiling = this.toolsFor?.(ticket) ?? this.config.workerTools
     if (!ceiling.length) throw new Error('The original task has no remaining execution capability')
     if (this.remote(ticket, assignment)) {
@@ -1814,7 +2020,7 @@ export class DelegationExecutor {
     }
     if (snapshot.status === 'completed' && unsettled) {
       if (row.reportHash !== hash) {
-        this.report(ticket, { state: 'blocked', summary: 'Child completed before the newer input was admitted; review the result and pending request.',
+        this.report(ticket, { state: 'blocked', summary: INPUT_PENDING,
           ...(expired && { question: null }) })
       }
       row.reportHash = hash
@@ -1836,14 +2042,37 @@ export class DelegationExecutor {
         ...(snapshot.researchVerification && { researchVerification: snapshot.researchVerification }),
         ...(snapshot.githubDraftReceipt && { githubDraftReceipt: snapshot.githubDraftReceipt }),
         ...(snapshot.githubDraftFileVerification && { githubDraftFileVerification: snapshot.githubDraftFileVerification }) })
-      const priorReport = latestAssignment(ticket)?.report
-      const recovery = snapshot.status === 'completed' && priorReport?.state === 'blocked' && priorReport.summary === TRANSPORT_UNAVAILABLE
+      const assignment = latestAssignment(ticket)!, priorReport = assignment.report, previous = currentReview(assignment)
+      // A child may complete on the first poll after a follow-up, with no
+      // intermediate running report to retire the old blocker. Match the
+      // question or the exact blocked review and the consumed input.
+      const answer = !rejected && snapshot.status === 'completed' && ticket.attention?.id === row.question?.parentId
+        && answeredQuestion(row, snapshot) && ticket.attention?.answeredBy
+      const holdAnswer = answer && reportOnly(ticket.completionPolicy) && !ticket.acceptanceSpec && !ticket.joinBarrier
+        && !trackedPulls(ticket).length
+      const appended = !rejected && previous && previous.id === row.reviewId && !previous.decision && previous.evidenceRef !== evidence
+        && ticket.inputs.some(input => {
+          const id = key(row.request.delegationId, 'input', input.id), command = row.commands[id]
+          return input.at >= previous.at && command?.inputId === input.id && command.request.operation === 'append'
+            && command.settled && !command.superseded && consumed(snapshot, id)
+        })
+      const recovery = snapshot.status === 'completed' && priorReport?.state === 'blocked'
+        && (priorReport.summary === TRANSPORT_UNAVAILABLE || priorReport.summary === INPUT_PENDING && !rejected
+          || expired || appended || answer && !holdAnswer)
         ? { ...priorReport, state: 'blocked' as const } : undefined
       // Identical child evidence can follow a new input or permission change. Let Core compare the
       // full review context before publishing either the report or its relay, as for parallel results.
-      const reviewReport = snapshot.status === 'completed' ? (expired ? { state: 'waiting' as const, summary, question: null } : undefined)
+      const reviewReport = snapshot.status === 'completed'
+        ? (expired || answer ? { state: holdAnswer ? 'blocked' as const : 'waiting' as const, summary, question: null } : undefined)
         : { state: (snapshot.status === 'blocked' ? 'blocked' : 'failed') as 'blocked' | 'failed', summary, question: null }
       row.reviewId = this.stageReview(ticket, assignmentId, evidence, summary, recovery, reviewReport).id
+      if (holdAnswer) {
+        const current = this.current(row)!, review = latestAssignment(current)!.resultReviews!.at(-1)!
+        if (review.id === row.reviewId && !review.decision && !review.answeredTriggerId) {
+          review.answeredTriggerId = answer.triggerId
+          this.store.tickets.save(current)
+        }
+      }
     } else if (repeated) return
     else if (question || ['blocked', 'failed', 'stopped'].includes(snapshot.status)) {
       const hasPendingControl = !!snapshot.ticketId && Object.values(row.commands).some(command => !command.settled)
@@ -1858,9 +2087,13 @@ export class DelegationExecutor {
         ...(question && !mapped && { questionBinding: key(row.request.delegationId, snapshot.assignmentId!, question.id) }) })
       const attention = this.store.tickets.get(ticket.id)?.attention
       if (question && attention) row.question = { parentId: attention.id, childId: question.id }
-    } else this.report(ticket, { state: 'waiting', summary: snapshot.departmentWaits?.length
-      ? `Waiting for required departments: ${snapshot.departmentWaits.map(wait => wait.responsibility).join('; ')}`
-      : snapshot.ticketId ? 'Child accepted the task and is executing.' : 'Waiting for child admission.', question: null })
+    } else {
+      // Keep the original question mapping until the child reports its result.
+      const answering = row.question && ticket.attention?.id === row.question.parentId && ticket.attention.answeredBy
+      if (!answering || answeredQuestion(row, snapshot)) this.report(ticket, { state: 'waiting', summary: snapshot.departmentWaits?.length
+        ? `Waiting for required departments: ${snapshot.departmentWaits.map(wait => wait.responsibility).join('; ')}`
+        : snapshot.ticketId ? 'Child accepted the task and is executing.' : 'Waiting for child admission.', question: answering ? undefined : null })
+    }
     row.reportHash = hash
   }
   /** A terminal rejection without a child ticket cannot consume a later append. Its human author can resume the original work. */
@@ -2134,6 +2367,14 @@ export class DelegationExecutor {
         // then recheck ownership and cancellation without holding a transaction across host IPC.
         const inspect = this.config.inspectSubmission
         const inspected = inspect ? await inspect(owner, targetId) : undefined
+        // Admission and transport can be separated by a restart. A missing child still requires
+        // a fresh remote read before the first submit, even when a peer already started work.
+        const coordinates = pending.request.taskContext?.materialRequirements?.flatMap(item => item.codeCoordinates ?? [])
+        let observation: PreflightRead | undefined
+        if (!pending.supply && this.needsPreflight(owner, this.targets(owner))) {
+          if (!this.authorizeDispatch(owner, latestAssignment(owner)!, pending.request)) return
+          observation = await this.readPreflight(owner, latestAssignment(owner)!, coordinates)
+        }
         const allowed = this.store.atomic(() => {
           row = reload()
           if (superseded(row) || row.stopped || this.frozen() || row.submitAttempted !== pending.submitAttempted
@@ -2143,6 +2384,18 @@ export class DelegationExecutor {
           checkSupply(active)
           if (inspect && !inspected?.has(targetId)) return false
           if (!this.narrowPending(name, row, active, inspected)) return false
+          if (!this.authorizeDispatch(active, latestAssignment(active)!, row.request)) return
+          if (!row.supply) {
+            const assignment = latestAssignment(active)!
+            const targets = this.targets(active)
+            if (observation && !targets.includes(targetId)) throw new Later(PREFLIGHT_BLOCKED)
+            const candidates = this.checkPreflight(active, assignment, targets, observation, coordinates)
+            if (candidates === false) throw new Later(PREFLIGHT_BLOCKED)
+            if (candidates && !assignment.verificationCandidates) {
+              assignment.verificationCandidates = candidates
+              this.store.tickets.save(active)
+            }
+          }
           row.submitAttempted = true
           this.store.setIfChanged(name, row)
           return true
@@ -2254,7 +2507,8 @@ export class DelegationExecutor {
       const preserve = assignment?.resultReviews?.at(-1)?.decision?.kind === 'accept'
         || report && ['blocked', 'failed'].includes(report.state) && report.summary !== TRANSPORT_UNAVAILABLE
       if (ticket && !latest.supply && !preserve && latest.error !== message)
-        this.report(ticket, { state: 'blocked', summary: error instanceof Later && error.message === TOOLS_UNAVAILABLE ? TOOLS_UNAVAILABLE : TRANSPORT_UNAVAILABLE })
+        this.report(ticket, { state: 'blocked', summary: error instanceof Later && [TOOLS_UNAVAILABLE, PREFLIGHT_BLOCKED].includes(error.message)
+          ? error.message : TRANSPORT_UNAVAILABLE })
       delete latest.reportHash
       const failures = (latest.failures ?? 0) + 1
       this.store.setIfChanged(name, { ...latest, error: message, failures, retryAt: Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) })
@@ -2365,29 +2619,44 @@ export class DelegationExecutor {
       throw new Error('请先核实全部交付部门的实际作业已结束，报告版本与当前指派一致')
   }
   businessProducers(ticket: Ticket) {
+    // A rework request retires that department's prior evidence immediately,
+    // including while the replacement is blocked. Unchanged siblings keep
+    // their completed observations. SQLite row order is not the round order.
+    const latest = latestAssignment(ticket)
+    const rounds = new Map<string, number>()
+    const active = new Map<string, number>()
+    for (const [index, item] of ticket.assignments.entries()) {
+      if (item !== latest && item.endedReason !== 'continuedAfterReview') continue
+      rounds.set(item.id, index)
+      const targets = this.targets(ticket, item)
+      for (const id of targets.length ? targets : [this.config.instanceId]) active.set(id, index)
+    }
     const producers = bindingsFor(this.store, ticket.id).flatMap(row => {
+      const round = rounds.get(row.request.parentAssignmentId)
       if (row.supply || row.error || row.stopped || row.snapshot?.status !== 'completed'
-        || row.request.parentDecisionId !== ticket.decisionId
-        || !ticket.assignments.some(item => item.id === row.request.parentAssignmentId
-          && (item.id === latestAssignment(ticket)?.id || item.endedReason === 'continuedAfterReview' && row.handoff?.stopped?.executionStopped))) return []
+        || row.request.parentDecisionId !== ticket.decisionId || round === undefined
+        || row.request.parentAssignmentId !== latest?.id && !row.handoff?.stopped?.executionStopped) return []
       this.verify(row, row.snapshot)
       const paths = verifiedCurrentLineages(row.snapshot)
       return paths.flatMap(path => {
         const leaf = path.at(-1)
         if (!leaf || paths.some(other => other.some(step => step.parentTicketId === leaf.childTicketId
           && step.parentAssignmentId === leaf.childAssignmentId && step.parentInstanceId === leaf.childInstanceId))) return []
-        return [{ instanceId: leaf.childInstanceId, ticketId: leaf.childTicketId, assignmentId: leaf.childAssignmentId }]
+        // A nested department may also be reached through a coordinator.
+        active.set(leaf.childInstanceId, Math.max(round, active.get(leaf.childInstanceId) ?? -1))
+        return [{ instanceId: leaf.childInstanceId, ticketId: leaf.childTicketId, assignmentId: leaf.childAssignmentId, round }]
       })
     })
     for (const item of ticket.assignments) {
-      if (this.remote(ticket, item)) continue
+      const round = rounds.get(item.id)
+      if (round === undefined || this.remote(ticket, item)) continue
       const review = item.resultReviews?.at(-1)
       if (!review || review.evidenceRef !== key('local-result', item.id, 'ready', review.summary, '')
         || item.report?.state === 'blocked' || item.report?.state === 'failed') continue
-      if (item.id === latestAssignment(ticket)?.id || item.endedReason === 'continuedAfterReview')
-        producers.push({ instanceId: this.config.instanceId, ticketId: ticket.id, assignmentId: item.id })
+      producers.push({ instanceId: this.config.instanceId, ticketId: ticket.id, assignmentId: item.id, round })
     }
-    return [...new Map(producers.map(item => [fingerprint(item), item])).values()]
+    const current = producers.filter(item => active.get(item.instanceId) === item.round).map(({ round: _, ...item }) => item)
+    return [...new Map(current.map(item => [fingerprint(item), item])).values()]
   }
   decisionLineages(ticketId: string) {
     const paths = bindingsFor(this.store, ticketId).flatMap(row => {
@@ -2402,23 +2671,54 @@ export class DelegationExecutor {
     })
     return [...new Map(paths.map(path => [fingerprint(path), path])).values()]
   }
+  /** Only the receiving assignment's current grants may outlive a producer. */
+  private listFinalizedArtifacts(ticket: Ticket) {
+    const assignment = latestAssignment(ticket)
+    if (!assignment || !this.config.materialGrants) return []
+    return listFinalizedArtifacts(this.config.materialGrants, {
+      receiver: this.config.instanceId, ticketId: ticket.id, assignmentId: assignment.id,
+    })
+  }
   artifactLineages(ticketId: string) {
+    const granted = this.config.materialGrants && this.artifacts(ticketId)
     const paths = bindingsFor(this.store, ticketId).filter(row => !row.supply && row.snapshot).flatMap(row => {
       this.verify(row, row.snapshot!)
-      const snapshot = row.snapshot!, artifacts = verifiedDelegationArtifacts(snapshot)
+      const snapshot = row.snapshot!, artifacts = granted ?? verifiedDelegationArtifacts(snapshot)
       return [...verifiedCurrentLineages(snapshot), ...verifiedArtifactLineages(snapshot)].filter(path => {
         const leaf = path.at(-1)
-        return leaf && artifacts.some(item => item.instanceId === leaf.childInstanceId && item.ticketId === leaf.childTicketId)
+        return leaf && artifacts.some(item => item.instanceId === leaf.childInstanceId && item.ticketId === leaf.childTicketId
+          && (!granted || item.assignmentId === leaf.childAssignmentId))
       })
     })
     return [...new Map(paths.map(path => [fingerprint(path), path])).values()]
   }
   artifacts(ticketId: string, releasedOnly = false): VerifiedArtifact[] {
     const artifacts = new Map<string, VerifiedArtifact>()
+    const ticket = this.config.materialGrants && this.store.tickets.get(ticketId)
+    if (this.config.materialGrants && !ticket) return []
+    const finalized = ticket && this.listFinalizedArtifacts(ticket)
     for (const { row } of bindingEntriesFor(this.store, ticketId, 'rowid')) {
-      if (row.supply || !row.snapshot || releasedOnly && (row.snapshot.status !== 'completed' || !(row.snapshot.executionStopped || row.handoff?.stopped?.executionStopped))) continue
-      this.verify(row, row.snapshot!)
-      for (const artifact of verifiedDelegationArtifacts(row.snapshot!)) artifacts.set(artifact.url, artifact)
+      const snapshot = row.snapshot
+      if (row.supply || !snapshot) continue
+      if (!finalized && releasedOnly && (snapshot.status !== 'completed' || !(snapshot.executionStopped || row.handoff?.stopped?.executionStopped))) continue
+      this.verify(row, snapshot)
+      const reported = verifiedDelegationArtifacts(snapshot)
+      if (!finalized) {
+        for (const artifact of reported) artifacts.set(artifact.url, artifact)
+        continue
+      }
+      if (ticket?.decisionId !== row.request.parentDecisionId || !ticket.assignments.some(a => a.id === row.request.parentAssignmentId)) continue
+      const sources = [snapshot, ...[...verifiedCurrentLineages(snapshot), ...verifiedArtifactLineages(snapshot)]
+        .map(path => path.at(-1)!).map(leaf => ({ childInstanceId: leaf.childInstanceId, ticketId: leaf.childTicketId,
+          assignmentId: leaf.childAssignmentId }))]
+      for (const artifact of finalized) {
+        const { instanceId, ticketId, assignmentId, version } = artifact
+        if (!sources.some(item => item.childInstanceId === instanceId && item.ticketId === ticketId && item.assignmentId === assignmentId)) continue
+        const path = version.path.split('/').map(encodeURIComponent).join('/')
+        const url = `/jarvis/api/system/${encodeURIComponent(instanceId)}/artifacts/${encodeURIComponent(ticketId)}/@version/${encodeURIComponent(assignmentId)}/${version.bundle}/${path}`
+        const title = reported.find(item => item.url === url)?.title ?? version.path
+        artifacts.set(url, VerifiedArtifactSchema.parse({ ...artifact, title, url, downloadUrl: url + '?download=1' }))
+      }
     }
     return [...artifacts.values()]
   }

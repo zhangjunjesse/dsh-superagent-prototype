@@ -18,6 +18,7 @@
   const nodes = new Map();
   const taskCards = new Map(), taskItems = new Map(), taskErrors = new Map(), taskDetails = new Map(), taskDetailRequests = new Map();
   const artifactDrawers = new Map();
+  let artifactPreview = null;
   const taskRecords = new Map(), taskRecordRequests = new Map(), taskRecordsRead = new Set();
   const taskStatuses = new Set(['queued', 'routing', 'running', 'waiting', 'blocked', 'failed', 'completed', 'stopped', 'rejected', 'unknown', 'unavailable']);
   let taskBinding = null, tasksAvailable = false, taskEpoch = 0, taskTimer, taskRequest = null, taskRequestedRefs = '';
@@ -397,13 +398,18 @@
       if (!value?.workRef) continue;
       const previous = refs.get(value.workRef);
       if (value.inactive && previous?.actionable) continue;
-      refs.set(value.workRef, { ...previous, ...bound(value), actionable: !value.inactive });
+      refs.set(value.workRef, { ...previous, ...bound(value), inactive: !!value.inactive, actionable: !value.inactive });
     }
     return [...refs.values()];
   }
   const currentTaskRefs = () => [...new Set(turns.flatMap(turn => taskReferences(turn).map(ref => ref.workRef)))];
+  function selectableWork(ref) {
+    return (!ref.conversationId || ref.conversationId === taskBinding?.conversationId) &&
+      (ref.actionable || !ref.questionId || isWorkTerminal(ref.workRef));
+  }
   function resetTaskContext(binding = null) {
     appliedEtag = undefined;
+    clearArtifactPreview();
     followLatest();
     if (taskBinding) {
       discardSuggestion();
@@ -778,9 +784,14 @@
       if (detail.open && !wasOpen) { if (tasksAvailable) refreshTask(ref.workRef); else readTaskRecords(ref); }
     });
     const actions = taskNode('div', 'chat-task-actions');
-    if (ref.actionable) {
-      const action = taskNode('button', 'work-reference', ref.questionId ? `回答问题 · ${ref.workRef}` : `继续此任务 · ${ref.workRef}`); action.type = 'button';
-      action.addEventListener('click', () => { if (epoch === taskEpoch && element.isConnected) selectWork(ref); }); actions.append(action);
+    if (selectableWork(ref)) {
+      const question = ref.actionable && ref.questionId && !isWorkTerminal(ref.workRef);
+      const action = taskNode('button', 'work-reference', `${question ? '回答问题' : '继续此任务'} · ${ref.workRef}`);
+      action.type = 'button';
+      action.addEventListener('click', () => {
+        if (epoch === taskEpoch && element.isConnected) selectHistoricalWorkLineage(ref);
+      });
+      actions.append(action);
     }
     const refresh = taskNode('button', 'chat-task-refresh', '刷新状态'); refresh.type = 'button';
     refresh.addEventListener('click', () => { if (tasksAvailable) refreshTask(ref.workRef); else readTaskRecords(ref); });
@@ -2065,6 +2076,94 @@
     }
     return [...unique.values()];
   }
+  function clearArtifactPreview() {
+    artifactPreview?.controller.abort();
+    artifactPreview = null;
+  }
+  function isArtifactReadRequest(text) {
+    if (!jarvis.state?.projectsMatters || text.length > 120 || /[\u0000-\u001f\u007f]/.test(text)) return false;
+    const normalized = text.normalize('NFKC');
+    const query = normalized.replace(/\s+/g, '').replace(/[。!?]$/, '');
+    // Allow a named artifact, but never consume a second instruction as part of its name.
+    if (!/^[\p{L}\p{N}._+()《》「」“”【】\-]+$/u.test(query) ||
+        /不要|不用|别|能否|是否|怎么|如何|然后|顺便|并|同时|之后|接着|再帮|给他|给她|转发/.test(query) ||
+        /改|修|编辑|润色|调整|优化|更新|新增|增加|添加|补充|补齐|完善|纠正|生成|创建|新建|制作|做|写|重构|替换|删|移除|上传|提交|推送|发布|部署|上线|上生产|回滚|重启|重跑|执行|安装|打包|同步|导入|导出|保存/.test(query) ||
+        /(?<![a-z])(?:edit|modify|rewrite|fix|patch|update|create|delete|upload|commit|push|merge|publish|deploy|release|rollback)(?![a-z])/i.test(normalized)) return false;
+    const content = query.replace(/^(?:请|麻烦)?(?:帮我)?(?:把|将|给我|我想|我要)?/, '');
+    const named = content.replace(/^(?:看(?:看|一下)?|查看|预览|打开|下载|发给我|发我)/, '')
+      .replace(/(?:发给我|发我|给我|拿来)?(?:看(?:看|一下)?|查看|预览|下载|打开)?$/, '');
+    return named !== content && /(?:demo|演示|原型|成果|产物|文件|报告|报表|文档|截图|样稿|原稿|原件|清单|表格|幻灯片|视频|\.(?:html?|pdf|docx?|xlsx?|pptx?|csv|png|jpe?g|zip))(?:文件|版本)?[》」”】]?$/i.test(named);
+  }
+  function previewFile(file) {
+    const match = /^\/jarvis\/api\/system\/[a-z][a-z0-9-]{0,47}\/artifacts\/([^/?#]+)\/@version\/([^/?#]+)\/[0-9a-f]{64}\/([^?#]+)$/.exec(file.url);
+    if (!match || typeof file.name !== 'string') return false;
+    try {
+      if (decodeURIComponent(match[2]) !== file.assignmentId) return false;
+      return [match[1], match[2], ...match[3].split('/')].every(segment => {
+        const decoded = decodeURIComponent(segment);
+        return decoded && !['.', '..'].includes(decoded) && !/[\u0000-\u001f\u007f/\\:]/.test(decoded) &&
+          encodeURIComponent(decoded) === segment;
+      });
+    } catch { return false; }
+  }
+  async function previewArtifactVersion(query, tags) {
+    const candidates = prefix => tags.filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length));
+    const projects = candidates('proj:'), matters = candidates('matter:');
+    if (projects.length > 1 || matters.length > 1) {
+      feedback.textContent = '请先选定一个项目或事项，再查看成果。';
+      return;
+    }
+    clearArtifactPreview();
+    const controller = new AbortController(), scope = sendScope();
+    const preview = { controller, query, message: '正在查找已有成果…', files: [] };
+    artifactPreview = preview;
+    const body = { query, projectId: projects[0], matterId: matters[0], workRef: selection?.selectedWorkRef };
+    const draft = draftRevision, selected = selectionRevision;
+    feedback.textContent = '';
+    followLatest();
+    render();
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('查找成果超时，请重试。'));
+      }, 2000);
+    });
+    try {
+      const result = await Promise.race([jarvis.api('/api/artifacts/preview', 'POST', body, controller.signal), deadline]);
+      if (artifactPreview !== preview || scope !== sendScope() || controller.signal.aborted) return;
+      if (!['ready', 'choose', 'empty'].includes(result?.status)) throw new Error('没有收到可用的成果，请稍后再试。');
+      const files = result.status === 'empty' ? [] : validTurnArtifacts(result.artifacts).filter(previewFile);
+      if (result.status !== 'empty' && !files.length) throw new Error('无法核对文件版本，请刷新后重试。');
+      preview.files = files.map(file => ({ ...file, title: [file.title, file.at, file.version, file.workRef].filter(Boolean).join(' · ') }));
+      preview.message = result.message || (files.length > 1 ? '请选择要看的版本。' : files.length ? '找到了以下成果。' : '没有找到匹配的成果。');
+      if (draft === draftRevision && selected === selectionRevision && query === input.value.trim()) {
+        input.value = '';
+        input.dispatchEvent(new Event('input'));
+      }
+    } catch (error) {
+      preview.message = controller.signal.aborted ? '查找成果超时，请重试。' : error.message || '暂时无法查看成果，请稍后再试。';
+    } finally {
+      clearTimeout(timer);
+      if (artifactPreview === preview && scope === sendScope()) render();
+    }
+  }
+
+  function renderArtifactPreview() {
+    const { query, message: result, files } = artifactPreview;
+    const user = message('user', query);
+    user.article.dataset.chatKey = 'preview-request';
+    const reply = message('jarvis', '');
+    reply.article.dataset.chatKey = 'preview-result';
+    reply.content.setAttribute('role', 'status');
+    reply.content.textContent = result;
+    const cards = taskReportFiles(files);
+    if (cards) reply.body.append(cards);
+    const close = taskNode('button', 'work-reference', '关闭预览');
+    close.type = 'button';
+    close.addEventListener('click', () => { clearArtifactPreview(); render(); input.focus(); });
+    reply.body.append(close);
+  }
   function createArtifactsDrawer(turn, artifacts) {
     const epoch = taskEpoch;
     const drawer = document.createElement('details');
@@ -2128,13 +2227,14 @@
     return svg;
   }
   function matterStatusPresentation(matter, kind = window.jarvisProjectsMatters?.attentionKind?.(matter)) {
+    if (matter.control?.state === 'paused_unknown') return { text: '暂停待核实', cta: '查看事项 →' };
     if (matter.status === 'attention') {
       if (kind === 'accept' || kind === 'manual_accept') return { text: '待你验收', cta: '去验收 →' };
       if (kind === 'clarify') return { text: '待你澄清', cta: '去澄清 →' };
       if (kind === 'decide') return { text: '待你决定', cta: '去决定 →' };
       return { text: '待你确认', cta: '去确认 →' };
     }
-    if (matter.status === 'blocked') return { text: '受阻', cta: '查看事项 →' };
+    if (matter.status === 'blocked' || matter.status === 'failed') return { text: '受阻', cta: '查看事项 →' };
     if (matter.status === 'paused') return { text: '已暂停', cta: '查看事项 →' };
     if (matter.status === 'done') return { text: '已完成', cta: '查看事项 →' };
     if (matter.status === 'cancelled') return { text: '已取消', cta: '查看事项 →' };
@@ -2211,7 +2311,35 @@
   function matterLinkForTurn(turn, pm, state) {
     const matter = pm?.findMatterForTurn?.(turn) ||
       (!state?.loaded && turn.matterSummary ? { ...turn.matterSummary, workRefs: [] } : null);
-    return { matter, shared: sharesTurnWork(turn, matter, state?.matters) };
+    const references = new Set(taskReferences(turn).map(item => item.workRef));
+    if (turn.workRef) references.add(turn.workRef);
+    const owners = (state?.matters || []).filter(row =>
+      (!turn.conversationId || !row.conversationId || turn.conversationId === row.conversationId) &&
+      (references.has(row.activeWorkRef) || row.workRefs?.some(ref => references.has(ref))));
+    return { matter, shared: sharesTurnWork(turn, matter, state?.matters),
+      related: owners.length > 1 ? owners.filter(item => item.id !== matter?.id) : [] };
+  }
+  function updateRelatedMatterLinks(body, related) {
+    let row = body.querySelector('.chat-related-matters');
+    if (!related.length) {
+      row?.remove();
+      return;
+    }
+    if (!row) {
+      row = taskNode('div', 'chat-related-matters pm-inline-btns');
+      body.append(row);
+    }
+    const active = document.activeElement;
+    const focusId = row.contains(active) && active.dataset.relatedMatter;
+    row.replaceChildren(taskNode('span', 'pm-meta-label', '关联事项'));
+    for (const item of related) {
+      const button = taskNode('button', 'pm-btn-ghost', item.title);
+      button.type = 'button';
+      button.dataset.relatedMatter = item.id;
+      button.addEventListener('click', () => window.jarvisProjectsMatters?.openMatter?.(item.id));
+      row.append(button);
+      if (item.id === focusId) button.focus({ preventScroll: true });
+    }
   }
   // Reuse the focused button, but submit the exact record last rendered on it.
   const anchorAcceptTargets = new WeakMap();
@@ -2326,6 +2454,7 @@
         return render();
       }
       if (anchor) updateMatterAnchorBarNode(anchor, turn, link);
+      updateRelatedMatterLinks(body, link.related);
     }
     scheduleReading();
   }
@@ -2340,7 +2469,56 @@
       (target || drawer.querySelector('summary'))?.focus({ preventScroll: true });
     }
   }
-  document.addEventListener('jarvis:matters-updated', syncAnchorBarsInPlace);
+  function renderReleaseMergeConfirm(message, releaseCandidate, matterId) {
+    // A chat card can outlive the work or version that was displayed.
+    const fields = ['repository', 'prNumber', 'action', 'baseRef', 'baseSha', 'headSha', 'candidateTreeSha', 'acceptanceSpecDigest'];
+    const current = () => {
+      const pm = window.jarvisProjectsMatters;
+      const latest = pm?.releaseCandidateFor?.(pm.getMatter?.(matterId));
+      return releaseCandidate && latest && fields.every(key => releaseCandidate[key] != null && releaseCandidate[key] === latest[key]);
+    };
+    return Boolean(current() && window.confirm(message) === true && current());
+  }
+  jarvis.renderReleaseMergeConfirm = renderReleaseMergeConfirm;
+
+  function renderMatterAttentionBar() {
+    const pm = window.jarvisProjectsMatters;
+    const view = pm?.getState?.();
+    if (!view?.loaded || !window.jarvisLayout?.renderMatterAttentionBar) return;
+    const items = [];
+    for (const ghostWork of view.ghostWorks || []) {
+      const { reason, workRef, title, matterId, organizationName } = ghostWork;
+      items.push({
+        key: `ghost:${matterId}:${workRef}`,
+        message: [organizationName || ghostWork.department, title, workRef, reason || '这项任务仍在进行', '请重新打开事项或停止任务。'].filter(Boolean).join(' · '),
+        actions: [['重新打开', 'reopen'], ['立即停止', 'cancel']].map(([label, action]) => ({
+          label, run: () => pm.controlGhostWork(ghostWork, action), disabled: pm.isSaving(),
+        })),
+      });
+    }
+    for (const m of view.matters) {
+      const control = pm.controlReason?.(m.control);
+      const blocked = ['blocked', 'failed'].includes(m.status);
+      const grant = pm.needsAutonomyConfirmation?.(m) && !['done', 'cancelled'].includes(m.status);
+      if (!blocked && !control && !grant && m.status !== 'attention') continue;
+      const department = m.organizationName || m.department || pm.getLiveProgress?.(m.activeWorkRef)?.department;
+      const reason = control || (blocked && pm.blockerReason?.(m)) || (grant && '需要你重新确认自动推进') ||
+        m.needAction || pm.attentionPresentation?.(m)?.title;
+      const next = m.nextStep || (m.control?.state === 'paused_unknown' ? '继续前会先核实外部结果。'
+        : m.control?.state === 'waiting' ? '请等待当前操作结束。'
+          : grant ? '请在原事项的对话中确认。' : m.activeQuestionId ? '请答复团队。' : '请查看事项。');
+      items.push({
+        key: m.id,
+        message: [department || '负责部门待确认', m.title, reason, next].filter(Boolean).join(' · '),
+        actions: [{ label: '查看事项', run: () => pm.openMatter(m.id) }],
+      });
+    }
+    window.jarvisLayout.renderMatterAttentionBar(items);
+  }
+  document.addEventListener('jarvis:matters-updated', () => {
+    syncAnchorBarsInPlace();
+    renderMatterAttentionBar();
+  });
   function waitingForReply(turn) {
     // A regenerated or manually tagged message is not a new project dispatch.
     return activeStream?.projectDispatch && activeStream.entry.payload.id === turn.id
@@ -2386,8 +2564,8 @@
       if (turn.local) continue;
       for (const artifact of validTurnArtifacts(turn.artifacts)) lastArtifactTurn.set(artifact.url, turn.id);
     }
-    byId('conversation-page').classList.toggle('is-empty', !projection.length);
-    if (!projection.length) {
+    byId('conversation-page').classList.toggle('is-empty', !projection.length && !artifactPreview);
+    if (!projection.length && !artifactPreview) {
       const empty = document.createElement('div'); empty.className = 'chat-empty';
       const orb = document.createElement('div'); orb.className = 'assistant-orb'; orb.setAttribute('aria-hidden', 'true');
       const title = document.createElement('h2'); title.textContent = '今天想一起推进什么？';
@@ -2478,6 +2656,12 @@
           for (const ref of taskReferences(turn)) {
             const row = document.createElement('div'); row.className = 'pm-legacy-ref-row';
             row.append(document.createTextNode(`历史任务 ${ref.workRef}`));
+            if (selectableWork(ref)) {
+              const use = taskNode('button', 'work-reference', '接着讨论');
+              use.type = 'button';
+              use.addEventListener('click', () => { if (use.isConnected) selectHistoricalWorkLineage(ref); });
+              row.append(use);
+            }
             const item = taskItems.get(ref.workRef)?.item;
             const traceId = item?.logs?.traceId || (!tasksAvailable ? taskReceiptTrace(ref) : null);
             if (traceId) {
@@ -2490,6 +2674,7 @@
           }
           appendArtifactsDrawer(turn, turnArtifacts, node.body, drawerFocus);
         }
+        updateRelatedMatterLinks(node.body, link.related);
       } else {
         for (const ref of taskReferences(turn)) {
           const element = createTaskCard(turn, ref);
@@ -2508,6 +2693,7 @@
       }
       nodes.set(turn.id, node);
     }
+    if (artifactPreview) renderArtifactPreview();
     if (pendingPrompt && !pendingPrompt.panel.isConnected) closePrompt();
     if (actionFocus?.isConnected) actionFocus.focus({ preventScroll: true });
     if (messageSizes) for (const article of thread.children) messageSizes.observe(article);
@@ -2746,6 +2932,13 @@
     return Boolean(item && item.canSubmit !== true && ['completed', 'stopped', 'rejected', 'merged', 'closed', 'dropped'].includes(item.status));
   }
   jarvis.isWorkTerminal = isWorkTerminal;
+  function selectHistoricalWorkLineage(ref, candidates) {
+    if (!ref?.workRef || (candidates && !candidates.includes(ref.workRef)) ||
+        (ref.conversationId && ref.conversationId !== taskBinding?.conversationId)) return;
+    const questionId = ref.actionable === false || ref.inactive || isWorkTerminal(ref.workRef) ? undefined : ref.questionId;
+    selectWork({ workRef: ref.workRef, questionId });
+  }
+  jarvis.selectHistoricalWorkLineage = selectHistoricalWorkLineage;
   function selectWork(ref) {
     if (!ref?.workRef) { clearSelection({ dismiss: true }); return; }
     selectionRevision++; restoredDraftId = null; cancelReplyContext = false;
@@ -2764,11 +2957,13 @@
     const seen = new Set(), items = [];
     for (let index = turns.length - 1; index >= 0; index--) {
       for (const ref of taskReferences(turns[index])) {
-        if (!ref.actionable || seen.has(ref.workRef)) continue;
+        if (seen.has(ref.workRef) || !selectableWork(ref)) continue;
         seen.add(ref.workRef);
         const item = taskItems.get(ref.workRef)?.item;
-        if (item && ['completed', 'stopped', 'rejected'].includes(item.status)) continue;
-        items.push({ workRef: ref.workRef, ...(ref.questionId ? { questionId: ref.questionId } : {}), title: item?.ticketTitle || item?.summary || '' });
+        const historical = !ref.actionable || isWorkTerminal(ref.workRef);
+        const title = item?.ticketTitle || item?.summary || '';
+        items.push({ workRef: ref.workRef, ...(!historical && ref.questionId ? { questionId: ref.questionId } : {}),
+          title: historical ? ['历史任务', title].filter(Boolean).join(' · ') : title });
       }
     }
     return items;
@@ -3266,6 +3461,11 @@
     if (!text) return;
     const restored = outbox.get(restoredDraftId);
     const contextTagIds = jarvis.contextTags?.getSelectedIds?.() || [];
+    if (!restored && isArtifactReadRequest(text)) {
+      void previewArtifactVersion(text, contextTagIds);
+      return;
+    }
+    clearArtifactPreview();
     const matchesRestored = restored?.scope === sendScope() && restored.payload.text === text
       && JSON.stringify(restored.payload.contextTagIds || []) === JSON.stringify(contextTagIds);
     submit(matchesRestored ? restored.payload : { id: crypto.randomUUID(), text, ...selection,
@@ -3339,6 +3539,7 @@
   syncReplyContext(jarvis.state.replyContext);
   jarvis.contextTags?.onChange?.(() => { draftRevision++; restoredDraftId = null; syncSuggestions(); });
   controls(); render();
+  renderMatterAttentionBar();
   appliedEtag = jarvis.stateEtag?.(jarvis.state);
   readSuggestions();
   if (busy || visiblePending().length) followActive(); else scheduleStatePoll();

@@ -7,20 +7,23 @@ import {
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, matchesGlob, resolve } from 'node:path';
+import { basename, dirname, join, matchesGlob, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 import { buildEnv, latestLaunchUrl, readLaunchConfig, redactTokens, startService, stopService } from './macos-control.mjs';
+import * as dependencyStore from './dependency-store.mjs';
 import {
-  UPDATER_PROTECTED_FILES, computeDependencyHash, computeSnapshotIntegrity, detectRunningRelease,
+  SELF_UPDATE_DIR_NAME, UPDATER_PROTECTED_FILES, computeDependencyHash, computeSnapshotIntegrity, detectRunningRelease,
   registerStagedRelease, resolveNode24Executable, resolveSelfUpdatePaths, verifyNode24Executable,
   verifySnapshotIntegrity, writeJsonAtomic,
 } from './self-update.mjs';
 
 const packageHealth = fileURLToPath(new URL('../../scripts/rsi-package-health.mjs', import.meta.url));
 const updaterScripts = ['scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs'];
+const migrationScript = 'scripts/migrate-v2-architecture.mjs';
+const migrationSources = 'src/**/*.ts';
 const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
 
 function run(cwd, command, args, env = process.env, timeout = 30_000) {
@@ -102,32 +105,50 @@ function usableDependencies(owner, pkg) {
   });
 }
 
-export function assembleSnapshot(sourceDir, snapshotPath, current, nodePath) {
+export function assembleSnapshot(sourceDir, snapshotPath, current, nodePath, managed) {
   sourceDir = realpathSync(sourceDir);
   const pkg = readJson(join(sourceDir, 'package.json'));
-  if (pkg.name !== 'dsh-superagent' || !Array.isArray(pkg.files)) throw new Error('无法识别 SuperJarvis 的发布文件清单。');
+  if (pkg.name !== 'dsh-superagent' || !Array.isArray(pkg.files) || pkg.files.some(name => typeof name !== 'string')) {
+    throw new Error('无法识别 SuperJarvis 的发布文件清单。');
+  }
   const exclusions = pkg.files.filter(name => name.startsWith('!')).map(name => name.slice(1));
-  const copy = name => {
-    if (exclusions.some(pattern => matchesGlob(name, pattern)) || /(?:\.test|fixture[^/]*)\.mjs$/i.test(name)) return;
+  const copied = new Set();
+  const copy = (name, pattern) => {
+    if (exclusions.some(excluded => matchesGlob(name, excluded)) || /(?:\.test|fixture[^/]*)\.mjs$/i.test(name)) return;
+    if (name.includes('\\') || name.split('/').some(part => !part || part === '.' || part === '..')) {
+      throw new Error('发布文件路径无效，请检查 ' + name + '。');
+    }
     const source = join(sourceDir, name), target = join(snapshotPath, name);
     const stat = lstatSync(source);
     if (stat.isSymbolicLink() || realpathSync(source) !== source) throw new Error(`发布文件不能通过链接读取。请检查 ${name}。`);
+    if (name === migrationScript && !stat.isFile()) throw new Error('迁移脚本必须是普通文件。');
     if (stat.isDirectory()) {
       if (['node_modules', '.git', '.artifacts'].includes(name.split('/').at(-1))) return;
-      mkdirSync(target, { recursive: true });
-      for (const child of readdirSync(source)) copy(name + '/' + child);
+      if (!pattern) mkdirSync(target, { recursive: true });
+      for (const child of readdirSync(source)) copy(name + '/' + child, pattern);
       return;
     }
+    if (pattern && !matchesGlob(name, pattern)) return;
     if (!stat.isFile()) throw new Error(`无法复制发布文件 ${name}。`);
+    if (copied.has(name)) return;
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(source, target);
     chmodSync(target, stat.mode & 0o555);
+    copied.add(name);
   };
   mkdirSync(snapshotPath);
   for (const name of pkg.files) {
     if (name.startsWith('!') || updaterScripts.includes(name)) continue;
     if (name === 'locale/*.json') {
       for (const file of readdirSync(join(sourceDir, 'locale'))) if (file.endsWith('.json')) copy('locale/' + file);
+    } else if (name === migrationSources) {
+      // Start only at the fixed source root. Check each directory before
+      // descending, including those that don't themselves match the glob.
+      copy('src', migrationSources);
+      if (![...copied].some(file => file.startsWith('src/'))) throw new Error('发布包缺少迁移需要的 TypeScript 文件。');
+    } else if (name === migrationScript) {
+      copy(name);
+      if (!copied.has(name)) throw new Error('发布包缺少迁移脚本，请检查 ' + name + '。');
     } else {
       if (!/^(?:lib|cordis\.patch\.yml|prompts|skills|README\.md|jarvis\/(?:dsh|model-test|process-runtime|operation-logs|workspace-hub|public|DSH-INTEGRATION\.md|[\w.-]+\.mjs)|scripts\/rsi-[\w.-]+\.mjs)$/.test(name)) {
         throw new Error(`发布清单中有未核对的路径，请检查 ${name}。`);
@@ -141,18 +162,48 @@ export function assembleSnapshot(sourceDir, snapshotPath, current, nodePath) {
     copy(script);
     if (!existsSync(join(snapshotPath, script))) throw new Error(`发布包缺少更新命令，请检查 ${script}。`);
   }
+  // The launcher needs these modules even with an older package file list.
+  for (const file of UPDATER_PROTECTED_FILES) {
+    if (existsSync(join(snapshotPath, file)) || !existsSync(join(sourceDir, file))) continue;
+    copy(file);
+    if (!existsSync(join(snapshotPath, file))) throw new Error(`发布包缺少更新程序所需的文件，请检查 ${file}。`);
+  }
   for (const file of readdirSync(join(sourceDir, 'scripts'))) {
     const path = 'scripts/' + file;
     if (/^rsi-[\w.-]+\.mjs$/.test(file) && !/\.(?:test|e2e|native|fixture)\.mjs$/.test(file) && !pkg.files.includes(path)) copy(path);
   }
-  const hash = computeDependencyHash(snapshotPath), owner = dependencyOwner(current);
-  if (owner && computeDependencyHash(owner) === hash && usableDependencies(owner, pkg)) {
-    symlinkSync(join(owner, 'node_modules'), join(snapshotPath, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
-    return { dependencyHash: hash, dependencyMode: 'shared' };
+  // These are the actual relative paths covered by snapshot integrity.
+  // packageHealth.files remains the list of HTTP resources checked at boot.
+  const contents = {
+    files: [...copied].sort(), integritySha256: computeSnapshotIntegrity(snapshotPath),
+    dependencyHash: computeDependencyHash(snapshotPath),
+  };
+  const env = buildEnv({}, process.env, nodePath);
+  const install = dir => run(dir, 'pnpm', ['install', '--frozen-lockfile'], env, 600_000);
+  const parent = dirname(dirname(snapshotPath));
+  if (!managed && basename(snapshotPath) === 'snapshot' && basename(parent) === 'releases' &&
+      basename(dirname(parent)) === SELF_UPDATE_DIR_NAME) {
+    managed = { rootDir: dirname(parent), releaseId: basename(dirname(snapshotPath)) };
   }
-  run(snapshotPath, 'pnpm', ['install', '--frozen-lockfile'], buildEnv({}, process.env, nodePath), 600_000);
+  if (managed) {
+    const runtime = realpathSync(nodePath) === realpathSync(process.execPath)
+      ? { platform: process.platform, arch: process.arch, nodeAbi: process.versions.modules }
+      : JSON.parse(run(snapshotPath, nodePath, ['-p',
+        'JSON.stringify({platform:process.platform,arch:process.arch,nodeAbi:process.versions.modules})'], env));
+    runtime.packageManager = pkg.packageManager ?? 'pnpm@' + run(snapshotPath, 'pnpm', ['--version'], env).trim();
+    const lease = dependencyStore.acquireDependencyLease({ ...managed, runtime, install });
+    return { ...contents, ...lease };
+  }
+  // The standalone assembler also supports exports outside a managed home.
+  // Those have no release ID, retention policy or dependency lease.
+  const owner = dependencyOwner(current);
+  if (owner && computeDependencyHash(owner) === contents.dependencyHash && usableDependencies(owner, pkg)) {
+    symlinkSync(join(owner, 'node_modules'), join(snapshotPath, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+    return { ...contents, dependencyMode: 'shared' };
+  }
+  install(snapshotPath);
   if (!usableDependencies(snapshotPath, pkg)) throw new Error('安装后仍缺少运行所需的依赖，请检查依赖版本。');
-  return { dependencyHash: hash, dependencyMode: 'installed' };
+  return { ...contents, dependencyMode: 'installed' };
 }
 
 async function loopbackPort() {
@@ -422,13 +473,13 @@ export async function stageRelease({
   mkdirSync(releaseDir);
   try {
     writeJsonAtomic(marker, { pid: process.pid });
-    const dependencies = assembleSnapshot(sourceDir, snapshotPath, current, nodePath);
+    const { files, integritySha256, ...dependencies } = assembleSnapshot(sourceDir, snapshotPath, current, nodePath, { rootDir, releaseId });
     const protectedFiles = protectedChanges(snapshotPath, current, allowUpdaterSelfEdit);
     if (!isDeepStrictEqual(metadata.protectedChanges, protectedFiles) || dependencies.dependencyHash !== metadata.dependencyHash ||
         !isDeepStrictEqual(metadata, collectReleaseMetadata(sourceDir, current, { allowDirty, allowUpdaterSelfEdit }))) {
       throw new Error('检查期间源文件有改动，请重新准备更新。');
     }
-    const integritySha256 = computeSnapshotIntegrity(snapshotPath);
+    verifySnapshotIntegrity(snapshotPath, integritySha256);
     // Run the verifier shipped with the updater, never a replacement supplied by the candidate.
     const health = JSON.parse(run(snapshotPath, nodePath, [packageHealth, snapshotPath], env));
     if (!health.files?.includes('/jarvis/') || !health.digest) throw new Error('未能确认发布包里的工作台文件完整。');
@@ -445,7 +496,7 @@ export async function stageRelease({
     if (current?.releaseId !== detectRunningRelease(homePath)?.releaseId) throw new Error('检查期间运行的版本已切换，请重新准备更新。');
     const stagedAt = new Date().toISOString();
     const manifest = {
-      ...metadata, ...dependencies, releaseId, snapshotPath, integritySha256, stagedAt, createdAt: stagedAt,
+      ...metadata, ...dependencies, releaseId, snapshotPath, files, integritySha256, stagedAt, createdAt: stagedAt,
       stagedFromReleaseId: current?.releaseId ?? null,
       title: title || run(sourceDir, 'git', ['log', '-1', '--format=%s', metadata.commit]).trim(),
       summary: summary ?? '', isLegacyBaseline: false,
@@ -467,6 +518,7 @@ export async function stageRelease({
     else {
       rmSync(releaseDir, { recursive: true, force: true });
       rmSync(metaDir, { recursive: true, force: true });
+      dependencyStore.pruneDependencyStore(rootDir, new Set(), releaseId);
     }
   }
 }

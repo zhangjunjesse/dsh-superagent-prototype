@@ -13,7 +13,7 @@ import { KV } from '../kv.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
-import type { Deployment, Machine } from '../deployment.ts'
+import { GithubAccountsSchema, type Deployment, type Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -163,6 +163,7 @@ const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().no
 const GithubConnectionRequest = z.object({
   revision: z.number().int().nonnegative(), repository: z.string().trim().max(2048),
   method: z.enum(['token', 'existing']), token: z.string().max(8192).optional(), cli: z.string().trim().max(4096).optional(),
+  accessMode: GithubAccountsSchema.shape.accessMode,
 }).strict()
 
 function routes(runtime: HttpHost): Routes {
@@ -275,8 +276,9 @@ function routes(runtime: HttpHost): Routes {
     'GET models': () => runtime.models(),
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {
-      const request = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative() }).parse(await promptBody(input))
-      return savePrompts(runtime, request.config, request.baseRevision, 'panel')
+      const request = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative(),
+        restoreFromRevision: z.number().int().nonnegative().optional() }).parse(await promptBody(input))
+      return savePrompts(runtime, request.config, request.baseRevision, 'panel', request.restoreFromRevision)
     },
     'POST prompts/preview': async input => runtime.prompts.preview(await promptBody(input)),
   }

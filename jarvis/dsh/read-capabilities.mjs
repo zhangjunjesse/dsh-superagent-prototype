@@ -1,6 +1,10 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { UserError } from '../config.mjs';
+import { isWorkRef, PROJECTS_MATTERS_SETTING_ID } from '../projects-matters.mjs';
+import { artifactTitle, parseArtifactUrl } from '../operation-logs/timeline-artifacts.mjs';
+import { protectedFeedback } from './credential-guard.mjs';
 
 // Brain-owned read capabilities. Search execution stays with the installed tool.
 export const organizationDirectoryName = 'jarvis_organization_directory';
@@ -178,17 +182,25 @@ export function bindDailyGlob(agent, workspace) {
   return bindings;
 }
 
+export const artifactPreviewFields = {
+  query: { type: 'string', maxLength: 120, description: '成果名称或用户的查看要求，例如“把昨天的 Demo 发我看看”。' },
+  projectId: { type: 'string', maxLength: 80, description: '只查这个项目。' },
+  matterId: { type: 'string', maxLength: 80, description: '只查这个事项。' },
+  workRef: { type: 'string', maxLength: 80, description: '只查这个任务编号。' },
+  organizationId: { type: 'string', maxLength: 80, description: '只查这个部门。' },
+  version: { type: 'string', description: '已知版本时原样填写成果卡片上的完整版本编号。' },
+  date: { type: 'string', description: '按组织时区查交付日期，格式为 YYYY-MM-DD。' },
+  limit: { type: 'integer', minimum: 1, maximum: 10, default: 5, description: '最多返回几条，默认 5 条。' },
+};
+
 export const readCapabilityDefinitions = Object.freeze([
   { name: organizationDirectoryName, description: '查询集团已保存的组织层级、部门名称、大脑名称、职责与能力标签，以及当前能否作为集团 Router 的委派候选。查询分工时使用，停止的部门仍可负责相应工作。',
     parameters: { type: 'object', additionalProperties: false, properties: {} } },
-  { name: recentReportsReadName, description: '快速查看本次对话和项目事项中已保存的近期部门汇报、任务进展和成果名称。只查记录，不会启动部门或安排新任务。',
+  { name: recentReportsReadName, description: '快速查看本次对话和项目事项中已保存的近期部门汇报、任务进展和成果名称。只查记录，不会启动部门或安排新任务。查看已有成果时请设 preview 为 true，直接提供返回的打开和下载链接。有多个版本时请用户选择，不要另建任务。',
     parameters: { type: 'object', additionalProperties: false, properties: {
+      ...artifactPreviewFields,
+      preview: { type: 'boolean', description: '设为 true 时查找已交付的文件并返回可打开和下载的版本。' },
       query: { type: 'string', maxLength: 120, description: '按项目、事项、部门、任务编号、汇报内容或近期记录搜索。' },
-      projectId: { type: 'string', maxLength: 80, description: '只查这个项目。' },
-      matterId: { type: 'string', maxLength: 80, description: '只查这个事项。' },
-      workRef: { type: 'string', maxLength: 80, description: '只查这个任务编号。' },
-      organizationId: { type: 'string', maxLength: 80, description: '只查这个部门。' },
-      limit: { type: 'integer', minimum: 1, maximum: 10, default: 5, description: '最多返回几条，默认 5 条。' },
     } } },
   { name: 'current_time', description: '读取真实当前时间，可指定 IANA 时区；不修改系统时间。',
     parameters: { type: 'object', additionalProperties: false, properties: {
@@ -338,7 +350,13 @@ export function executeReadCapability(name, args, options = {}) {
     fields(args, []);
     return options.readOrganizationDirectory();
   }
-  if (name === recentReportsReadName) return options.readRecentReports(args);
+  if (name === recentReportsReadName) {
+    if (args?.preview === false) {
+      const { preview, ...filters } = args;
+      return options.readRecentReports(filters);
+    }
+    return options.readRecentReports(args === undefined ? {} : args);
+  }
   if (name === 'current_time') return currentTime(args, options);
   if (name !== 'calculate') invalid('未知的只读工具');
   fields(args, ['operation', 'expression', 'value', 'from', 'to', 'start', 'end', 'date', 'amount', 'unit'], ['operation']);
@@ -346,4 +364,229 @@ export function executeReadCapability(name, args, options = {}) {
   if (args.operation === 'convert') return convert(args);
   if (args.operation === 'date_difference' || args.operation === 'date_add') return dateCalculation(args);
   invalid('不支持该计算操作');
+}
+
+function previewFilter(args, timeZone, now) {
+  const invalidQuery = () => { throw new UserError('请核对要查看的项目、事项、日期和成果版本。'); };
+  if (!args || typeof args !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(args))) invalidQuery();
+  for (const [key, value] of Object.entries(args)) {
+    if (key === 'preview' && value === true) continue;
+    if (key === 'limit' && Number.isInteger(value) && value >= 1 && value <= 10) continue;
+    const field = artifactPreviewFields[key];
+    if (!Object.hasOwn(artifactPreviewFields, key) || field.type !== 'string' || typeof value !== 'string' ||
+        !value.trim() || value.length > (field.maxLength ?? 64) || /[\u0000-\u001f\u007f]/.test(value)) invalidQuery();
+  }
+  if (args.workRef && !isWorkRef(args.workRef) || args.version && !/^[a-f0-9]{64}$/.test(args.version)) invalidQuery();
+  const calendar = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const query = (args.query ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+  const when = /昨天|昨日|今天|今日|前天|\d{4}-\d{2}-\d{2}/.exec(query)?.[0];
+  const day = args.date ?? (when?.includes('-') ? when : when && new Date(instant(calendar.format(now)) -
+    (when === '前天' ? 2 : when.startsWith('昨') ? 1 : 0) * 86400000).toISOString().slice(0, 10));
+  if (day) {
+    try { if (day.length !== 10 || !Number.isFinite(instant(day))) invalidQuery(); }
+    catch { invalidQuery(); }
+  }
+  const name = query.replace(/^(?:请|麻烦)?(?:帮我)?(?:把|将|给我|我想|我要)?(?:看(?:看|一下)?|查看|预览|打开|下载|发给我|发我)?/u, '')
+    .replace(when ?? '', '').replace(/^(?:最近|最新|上次|刚才|之前)?的?/u, '')
+    .replace(/(?:发给我|发我|给我|拿来)?(?:看(?:看|一下)?|查看|预览|下载|打开)?[。!?]?$/u, '')
+    .replace(/^[《「“【]|[》」”】]$/gu, '');
+  const demo = /^(.*?)(?:交互)?(?:demo|演示|原型)(?:文件|版本)?$/.exec(name);
+  return (item, parsed) => {
+    if (day && (!Number.isFinite(Date.parse(item.at)) || calendar.format(new Date(item.at)) !== day)) return false;
+    if (!name || /^(?:成果|产物|文件)(?:文件|版本)?$/.test(name)) return true;
+    const compact = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+    const file = compact(parsed.name), text = [file, compact(item.title), compact(item.matter), compact(item.task)].join('\n');
+    if (demo) return (['html', 'htm'].includes(parsed.ext) || /demo|演示|原型/.test(file)) && text.includes(demo[1]);
+    return text.includes(name) || name === '截图' && parsed.kind === 'image' ||
+      name === '报告' && /report|报告/.test(text);
+  };
+}
+
+function previewLinks(store, state, conversationId, args) {
+  const links = new Map(), matters = new Map();
+  for (const matter of state.matters) {
+    if (matter.conversationId && matter.conversationId !== conversationId ||
+        args.projectId && matter.projectId !== args.projectId || args.matterId && matter.id !== args.matterId) continue;
+    matters.set(matter.id, matter);
+    for (const ref of new Set(matter.workRefs ?? [])) {
+      if (!isWorkRef(ref) || args.workRef && args.workRef !== ref) continue;
+      if (!links.has(ref)) links.set(ref, []);
+      links.get(ref).push(matter);
+    }
+  }
+  // The short work list in a matter can omit older, still linked versions.
+  const resolved = new Set();
+  return ref => {
+    if (!resolved.has(ref)) {
+      resolved.add(ref);
+      const related = new Set(links.get(ref));
+      for (const id of store.mattersForWork?.(ref, conversationId) ?? []) if (matters.has(id)) related.add(matters.get(id));
+      if (related.size) links.set(ref, [...related]);
+    }
+    return links.get(ref);
+  };
+}
+
+const sessionViewers = new WeakSet();
+export const usesSessionMaterialGrants = system => sessionViewers.has(system?.materialConsumer);
+const canPreview = runtime => [recentReportsReadName, 'jarvis_work_query', 'jarvis_projects_read'].every(name => runtime.allowed(name));
+const sessionDenied = () => new UserError('请在当前对话中重新查看这份成果。', 403);
+
+// Keep browser reads distinct from the live Worker that produced an artifact.
+// The hub rechecks the session, profile, project and durable matter link on
+// each grant lookup, including during a streamed download.
+export function bindSessionMaterialGrants(system, runtime) {
+  if (!runtime.openWorkspaceHub || system.materialConsumer !== undefined) return;
+  if (system.materialGrants === undefined) Object.defineProperty(system, 'materialGrants', {
+    get: () => system.manager?.materialGrants ?? runtime.workspaceHub?.materialGrants,
+  });
+  system.materialConsumer = function sessionViewer(req, artifact, { origin, preview } = {}) {
+    const session = runtime.store.sessionBinding();
+    if (session?.status !== 'ready' || !session.conversationId || !session.dshSessionId || !canPreview(runtime)) throw sessionDenied();
+    if (req) {
+      const connection = runtime.ctx.connection, peer = connection?.admit?.(req)?.peer;
+      if (!peer || peer !== connection.browserPeer || peer.principal?.kind !== 'owner') throw sessionDenied();
+    } else if (!preview || origin?.source !== 'user' || origin.autonomy || !origin.userMessageId ||
+        origin.conversationId !== session.conversationId || origin.sessionId !== session.dshSessionId ||
+        origin.generation !== session.generation) throw sessionDenied();
+    const grants = system.materialGrants;
+    // Never accept a consumer supplied by a request or a model. The registered
+    // producer and the live conversation are the only inputs to this lookup.
+    const binding = grants.authenticatedConsumer(undefined, artifact);
+    if (binding.receiver !== '@conversation') throw sessionDenied();
+    if (!preview) return binding;
+    // Reuse existing grants, including those created at publication. Recovery
+    // for earlier versions must never recreate a revoked or expired grant.
+    const [grantId] = grants.issueBoundMaterialGrants(binding, { artifacts: [artifact], writable: false });
+    if (!grantId) throw sessionDenied();
+    return { ...binding, grantId };
+  };
+  sessionViewers.add(system.materialConsumer);
+}
+
+// Pin the same grant that artifact-http checks on open/download.
+async function checkMaterialGrant(system, grants, req, origin, row) {
+  try {
+    const artifact = grants.resolveArtifactVersion(row);
+    if (artifact.instanceId !== row.instanceId || artifact.ticketId !== row.ticketId ||
+        artifact.assignmentId !== row.assignmentId || artifact.version?.path !== row.path ||
+        artifact.version.bundle !== row.bundle) return null;
+    const { receiver, ticketId, assignmentId, grantId } = await system.materialConsumer(req, artifact, { origin, preview: true });
+    const request = { receiver, ticketId, assignmentId, artifact, grantId };
+    const grant = grants.authorizeMaterialGrant(request);
+    if (!grant?.grantId || !grant.readOnlyPath || grant.copyMs !== 0 || grant.copiedBytes !== 0) return null;
+    return { ...request, grantId: grant.grantId };
+  } catch (error) {
+    if (error.code === 'MATERIAL_DENIED' || error.status === 403) return null;
+    throw new UserError('暂时无法核对文件的来源和查看权限，请稍后重试。', 503);
+  }
+}
+
+function registeredCard(row, matter, task, matches) {
+  const { instanceId, ticketId, assignmentId, path, bundle, workRef, finalizedAt } = row;
+  const url = '/jarvis/api/system/' + instanceId + '/artifacts/' + encodeURIComponent(ticketId) +
+    '/@version/' + encodeURIComponent(assignmentId) + '/' + bundle + '/' + path.split('/').map(encodeURIComponent).join('/');
+  const file = parseArtifactUrl(url);
+  if (!file?.assignmentId || file.organizationId !== instanceId || file.ticketId !== ticketId || file.assignmentId !== assignmentId)
+    return;
+  const at = new Date(finalizedAt).toISOString(), title = artifactTitle(file.name, file.name);
+  if (!matches({ at, title, matter: matter?.title, task: task.title }, file)) return;
+  return { ...file, title, url, downloadUrl: url + '?download=1', workRef, projectId: matter?.projectId,
+    matterId: matter?.id, at, version: bundle };
+}
+
+const unavailable = () => new UserError('暂时无法核对成果和查看权限，请稍后重试。', 503);
+const materialStore = system => system?.materialGrants ?? system?.manager?.materialGrants;
+
+// The immutable registry is the source of dates and versions, independent of the
+// producer's current bundle or checkout. A candidate is never a permission. Only
+// inspect work from the current conversation; never wake a department or create
+// an assignment to answer a read request.
+export async function previewArtifactVersion(runtime, args, { tasks, checkAccess, signal, req, now = Date.now() } = {}) {
+  const deadline = performance.now() + 1850;
+  const matches = previewFilter(args, runtime.config?.timeZone ?? 'Asia/Shanghai', now);
+  const binding = runtime.store.sessionBinding(), system = tasks?.system;
+  if (binding?.status !== 'ready' || !binding.conversationId || !binding.dshSessionId) throw sessionDenied();
+  const sessionReader = usesSessionMaterialGrants(system);
+  if (sessionReader && !req && !checkAccess) throw sessionDenied();
+  const grants = materialStore(system) ?? (sessionReader && (await runtime.openWorkspaceHub())?.materialGrants);
+  const consumer = system?.materialConsumer;
+  const verify = () => {
+    signal?.throwIfAborted();
+    const current = runtime.store.sessionBinding(), origin = checkAccess?.();
+    if (current?.status !== 'ready' || !binding?.conversationId || current.conversationId !== binding.conversationId ||
+        current.generation !== binding.generation || current.dshSessionId !== binding.dshSessionId ||
+        checkAccess && (origin?.source !== 'user' || origin.autonomy || !origin.userMessageId || origin.conversationId !== binding.conversationId ||
+          origin.sessionId !== binding.dshSessionId || origin.generation !== binding.generation))
+      throw new UserError('对话已切换，请重新查看成果。', 403);
+    if (!canPreview(runtime))
+      throw new UserError('请先允许查看项目、任务和近期汇报。', 403);
+    if (!tasks?.list || !grants?.db?.isOpen || typeof consumer !== 'function' || system.materialConsumer !== consumer ||
+        tasks.system !== system || materialStore(system) !== grants) throw unavailable();
+    return origin;
+  };
+  verify();
+  const { conversationId } = binding;
+  const { value: state, revision } = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
+  const links = previewLinks(runtime.store, state, conversationId, args);
+  const scoped = Boolean(args.projectId || args.matterId);
+  const artifacts = [], pins = [], limit = args.limit ?? 5;
+  let cursor = 0, partial = false, timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new UserError('查询时间较长，请指定项目或事项再试。', 503)), Math.max(0, deadline - performance.now()));
+  });
+  try {
+    const candidates = grants.db.prepare(`SELECT workRef,matterId,instanceId,ticketId,assignmentId,bundle,path,finalizedAt
+      FROM artifact_versions WHERE (? IS NULL OR workRef=?) AND (? IS NULL OR bundle=?) AND (? IS NULL OR instanceId=?)
+      ORDER BY finalizedAt DESC,id LIMIT 20 OFFSET ?`);
+    while (!partial) {
+      if (performance.now() >= deadline - 150) { partial = true; break; }
+      const rows = candidates.all(args.workRef ?? null, args.workRef ?? null, args.version ?? null, args.version ?? null,
+        args.organizationId ?? null, args.organizationId ?? null, cursor);
+      const refs = new Set(rows.map(row => row.workRef).filter(ref => isWorkRef(ref) && (!scoped || links(ref))));
+      if (refs.size) {
+        const params = new URLSearchParams({ conversationId, limit: '20' });
+        for (const ref of refs) params.append('workRef', ref);
+        const page = tasks.list(params);
+        if (!page.available) throw unavailable();
+        const owned = new Map(page.items.filter(item => item.conversationId === conversationId &&
+          item.owner?.instanceId === 'root' && item.ticketId && refs.has(item.workRef)).map(item => [item.workRef, item]));
+        for (const row of rows) {
+          if (!owned.has(row.workRef)) continue;
+          const matter = links(row.workRef)?.find(item => item.id === row.matterId);
+          if (scoped && !matter) continue;
+          const card = registeredCard(row, matter, owned.get(row.workRef), matches);
+          if (!card) continue;
+          if (performance.now() >= deadline - 100) { partial = true; break; }
+          const pin = await Promise.race([checkMaterialGrant(system, grants, req, verify(), row), timeout]);
+          if (!pin) continue;
+          if (artifacts.length === limit) { partial = true; break; }
+          pins.push(pin);
+          artifacts.push(card);
+        }
+      }
+      if (rows.length < 20) break;
+      cursor += rows.length;
+    }
+    if (artifacts.length) {
+      const blocked = () => { throw Object.assign(new UserError(protectedFeedback, 403), { code: 'JARVIS_CREDENTIAL_PROTECTED' }); };
+      const protectedContent = await Promise.race([Promise.resolve().then(() =>
+        runtime.credentials.includesSecret(artifacts)).catch(blocked), timeout]);
+      if (protectedContent !== false) blocked();
+    }
+    verify();
+    if (runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).revision !== revision)
+      throw new UserError('项目记录已变化，请重新查看成果。', 409);
+    for (const pin of pins) {
+      if (grants.authorizeMaterialGrant(pin)?.grantId !== pin.grantId) throw unavailable();
+    }
+  } catch (error) {
+    if (error instanceof UserError || signal?.aborted) throw error;
+    throw unavailable();
+  } finally { clearTimeout(timer); }
+  const status = !artifacts.length ? 'empty' : artifacts.length === 1 && !partial ? 'ready' : 'choose';
+  const message = partial ? '只查到部分记录，请指定项目或事项缩小范围。'
+    : status === 'choose' ? '有多份成果，请选择要查看的版本。'
+    : status === 'ready' ? '已找到成果，可以直接打开或下载。' : '没有找到你能查看的成果，请核对名称或日期。';
+  return { status, message, artifacts, ...(partial && { partial }) };
 }
