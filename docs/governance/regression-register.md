@@ -802,3 +802,13 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 - **根因**：切版由运行中版本的升级程序执行，它用自己的 `startService` 判断新版是否启动成功：25 秒内在 `server.log` 中找到带令牌的登录地址。v2 为防令牌泄露，不再把令牌写进 `server.log`，改走私有通道，旧程序因此一直等不到。打包时的隔离试跑用的是新版自己的启动检查，没有覆盖「旧版升级程序 + 新版本」这个组合。
 - **永久防线**：打包时改用运行中版本自己的 `startService` 启动隔离副本（`startWithRunningUpdater`，加载前核对版本目录和完整性），与正式切版的调用方式一致。启动不了时默认拒绝登记（`RUNNING_UPDATER_INCOMPATIBLE`）；显式加 `--allow-updater-bootstrap` 才登记，并标记 `requiresUpdaterBootstrap`，之后只能在终端用新版的 `scripts/self-update-control.mjs apply` 切换。新版网页对带此标记的版本不显示升级按钮，服务端返回 409 `SELF_UPDATE_NEEDS_BOOTSTRAP`；同一提交更早的登记记录不能覆盖这个标记。
 - **回归测试**：`jarvis/dsh/self-update.test.mjs`（运行中版本启动成功、超时、缺少导出、语法错误、代码被改、链接指向版本目录外、链接目标缺失，以及重复登记时保留标记）、`jarvis/dsh/self-update-api.test.mjs`（网页切换返回 409，不创建切换任务）、`jarvis/self-update-ui.test.mjs`（隐藏按钮并说明原因）。Gemini Pro 独立只读复查两轮：第一轮 3 项 P1，修复后第二轮通过（0 P0 / 0 P1）。
+
+## 2026-12-30 · v2 首次切换 4318 集团启动失败与兼容预检防线
+
+- **现象**：在线 4318（PR #60）经终端切换至 v2（PR #61 + PR #62）时，新进程启动通过但 `verifying` 阶段自动退回 PR #60，界面与更新状态只显示泛化错误「集团启动失败，请检查运行日志。」，丢失 `root` 实际阻塞原因。
+- **隔离复现与四项根因**：基于 4318 实时快照及备份 `backup-6b8f02aa` 在隔离副本 `4391`（`.artifacts/jarvis-rpr/home`，独立 `SUPERJARVIS_DATA_DIR`）完整复现，定位四类根因并全部闭环修复（不删规则、不改弱校验）：
+  1. `src/app/skill-files.ts`：`readCard` / `validateReferencePath` 原仅允许单层 `references/<file>.md`，拦截了历史工作区技能卡中安全的嵌套引用（如 `references/methods/pstack/skills/...`）。已改为对已打包卡保持单层限制，对工作区本地卡放行安全的 `references/.../*.md` 嵌套路径并逐级核查目录无符号链接逃逸与硬链接唯一性。
+  2. `src/app/prompts.ts`：`scopedSkills` 按映射后规范名过滤历史技能别名（如 `sj-group-intake` → `sj-coordinator`）；`checkOverride` 剥离显式否定的 `pr_number` 参数禁用句，仅对非指令式、严格受条件授权的创建/更新 PR 文本（如 `获准创建/更新PR才外发`、`在授权内建或更新 PR`、`授权终点包含创建/更新 PR`）放行，同时保持对裸命令（`git push` / `gh pr create` / `gh pr merge`）、宽泛前缀（`触发`/`条件`）及无授权 `推送`/`合并` 句式的严格拦截。
+  3. `jarvis/process-runtime/manager.mjs` 与 `jarvis/dsh/self-update-worker.mjs`：`#startVerification` 异常分支保留已有 `item.error` 并补落盘新错误；`rootRunning` 与 `childReadiness` 透传脱敏后的 `error` / `startup.error` 明细，不再在退回时丢弃具体启动报错。
+  4. `src/process-runtime/runtime.ts`、`jarvis/dsh/self-update-stage.mjs` 与 `scripts/self-update-stage.mjs`：新增纯只读 `checkStoredStartupPrompts`（复用 `verificationDatabase` 的只读与侧文件门禁、`settings()` 只读适配，并按 `OriginalProcess` 镜像规则将 `sj-qa-verifier`/`sj-quality-reviewer` 匹配至 `'read-verify'`）及 `checkLiveHomeCompatibility`（校验 `original-adoption.json`、`HealthInspector` SQLite/工作区/技能、`root` 与运行中子部门提示词兼容），在打包阶段即拦截不兼容，并将已停止旧版部门的自定义提示词差异列为脱敏提示。
+- **独立复查结果**：Gemini Pro 两轮只读盲审：首轮检出 3 项 P1 与 6 项 P2；已修复全部 3 项 P1 及 5 项 P2（保留离线 `HealthInspector` 不接宿主机扩展目录的 fail-closed 边界），第二轮正式签收 **`APPROVED`**（0 P0 / 0 P1 / 2 非阻塞 P2）。

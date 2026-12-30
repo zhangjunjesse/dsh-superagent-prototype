@@ -506,3 +506,15 @@ git diff --cached --quiet
 | 独立盲审签发（26 轮对抗） | Neon + Gemini Pro（Rounds 20–26；Codex Ultra 因外部配额于第 20 轮后退出） | 两位评审在 Round 26 均一致签发 **`FULL V2 APPROVED (0 P0, 0 P1)`** |
 
 - **验收等级与部署状态**：上述实证全部在本机与受控隔离工作区跑通，严格按证据准则评定为 **L3**。在线 `4318` 实例（`.artifacts/jarvis-dsh`）保持原状未动，用户确认后可按标准自升级流程切换并开启 L4 实机验收。
+
+### 2026-12-30 · 4318 真实数据启动修复、回退诊断与兼容预检专项验收
+
+1. **构建与核心回归验证（修改后实测）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `pnpm exec vitest run --maxWorkers=2 tests/v2-role-skills.spec.ts tests/v2-dynamic-prompts.spec.ts tests/prompts.spec.ts tests/v2-project-profile.spec.ts tests/docs.spec.ts tests/class-docs.spec.ts tests/role-template-purity.spec.ts`：**7/7 文件，1,080/1,080 通过**（0 失败、0 跳过）。
+   - `npm run test:self-update`：**325/325 通过**（0 失败、0 跳过），覆盖打包实时兼容预检（`sj-qa-verifier` 子部门、已停止与运行中子部门提示词处理、半截 `-wal`、`-journal`、符号链接库、非法部门编号与损坏 `original-adoption.json` 拦截）及 `root` / 子部门回退失败原因脱敏保留。
+   - `node --test jarvis/v2-self-update.test.mjs jarvis/self-update.test.mjs jarvis/v2-health-inspector.test.mjs jarvis/plain-language-copy.test.mjs`：**142/142 通过**（0 失败、0 跳过）。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,267` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `2d77eb9ad700fe2d3445fdb4081125bf61dfbb43927b1136b16b78b3156f9aca`）。
+2. **在线数据只读预检与隔离克隆 `4391` 启动核实**：
+   - `checkLiveHomeCompatibility` 只读扫描 `.artifacts/jarvis-dsh/home`：返回 `status: "passed"`（`root` 及其余 14 个部门零错误零告警，3 个已停止历史 TTJF 部门以脱敏告警提示）。
+   - 隔离克隆副本 `4391`（`.artifacts/jarvis-rpr/home`，独立 `SUPERJARVIS_DATA_DIR=.artifacts/jarvis-rpr/hub`，复写克隆副本压缩会话头与目录名并恢复 `backup-6b8f02aa` 的 `processes.json`）在当前修复代码上启动成功（PID `59260`）：`hostPid` 匹配、`root.phase === "running"`、`root.startup.state === "ready"`、`root.error === null`、`/jarvis/api/health` HTTP `200`（`ready: true`）、`/jarvis/api/system?view=topology` HTTP `200`（`18` 个组织节点），随后安全停止且未影响在线 `4318`。

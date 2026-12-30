@@ -567,4 +567,42 @@ describe('requirements analysis and legacy role selections', () => {
       'C:\\skills\\sj-development', 'old/../sj-developer', 'old/sj-developer/other.md'])
       expect(() => resolvePromptSkills([], [value])).toThrow()
   })
+
+  it('allows safe nested reference paths for workspace cards while still blocking traversal, missing files and nested symlink escapes', () => {
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'role-nested-ref-')))
+    const skillDir = join(workspace, '.dsh', 'skills', 'sj-group-intake')
+    const nestedDir = join(skillDir, 'references', 'methods', 'pstack', 'skills', 'check')
+    try {
+      mkdirSync(nestedDir, { recursive: true })
+      const nestedTarget = 'references/methods/pstack/skills/check/SKILL.md'
+      writeFileSync(join(skillDir, nestedTarget), '# 核对清单\n')
+      writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: sj-group-intake\ndescription: 协调\n---\n\n[核对](' + nestedTarget + ')\n')
+      const { cards, missing } = resolveSkillFiles(['sj-group-intake'], { workspace })
+      expect(missing).toEqual([])
+      const card = cards.get('sj-coordinator')!
+      expect(card.references).toEqual([nestedTarget])
+      expect(readSkillReference(card, nestedTarget)).toBe('# 核对清单\n')
+
+      // Traversal, non-md and missing nested target are still rejected.
+      writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: sj-group-intake\ndescription: 协调\n---\n\n[越界](references/methods/../SKILL.md)\n')
+      expect(() => resolveSkillFiles(['sj-group-intake'], { workspace })).toThrow('技能参考文件路径无效')
+      writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: sj-group-intake\ndescription: 协调\n---\n\n[脚本](references/methods/run.sh)\n')
+      expect(() => resolveSkillFiles(['sj-group-intake'], { workspace })).toThrow('技能参考文件路径无效')
+      writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: sj-group-intake\ndescription: 协调\n---\n\n[缺失](references/methods/missing.md)\n')
+      expect(() => resolveSkillFiles(['sj-group-intake'], { workspace })).toThrow('技能文件无效')
+
+      // Swapping an intermediate directory for a symlink is blocked on load and readSkillReference.
+      writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: sj-group-intake\ndescription: 协调\n---\n\n[核对](' + nestedTarget + ')\n')
+      const outside = realpathSync(mkdtempSync(join(tmpdir(), 'role-outside-')))
+      try {
+        mkdirSync(join(outside, 'skills/check'), { recursive: true })
+        writeFileSync(join(outside, 'skills/check/SKILL.md'), '# 外部文件\n')
+        const realPstack = join(skillDir, 'references', 'methods', 'pstack')
+        rmSync(realPstack, { recursive: true, force: true })
+        symlinkSync(outside, realPstack, process.platform === 'win32' ? 'junction' : 'dir')
+        expect(() => resolveSkillFiles(['sj-group-intake'], { workspace })).toThrow('技能参考文件路径无效')
+        expect(() => readSkillReference(card, nestedTarget)).toThrow('技能参考文件路径无效')
+      } finally { rmSync(outside, { recursive: true, force: true }) }
+    } finally { rmSync(workspace, { recursive: true, force: true }) }
+  })
 })

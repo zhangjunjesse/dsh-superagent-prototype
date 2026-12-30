@@ -34,6 +34,10 @@ try {
       console.log(release.dependencyMode === 'shared' ? '已复用相同版本的依赖。' : '已安装并保存这个版本需要的依赖。');
       if (release.browser.status !== 'passed') console.log(release.browser.status === 'unavailable'
         ? '没有找到 Chrome，未检查浏览器页面。' : '已按要求跳过 Chrome 检查。');
+      if (release.liveCompatibilityWarnings?.length) {
+        console.log('注意：以下停止中的部门仍保留旧版定制提示词，在无仓库权限下恢复可能触发提示词校验：\n' +
+          release.liveCompatibilityWarnings.map(w => `  - ${w.name}（${w.orgId}）: ${redactTokens(w.message)}`).join('\n'));
+      }
       if (release.requiresUpdaterBootstrap) console.log(`当前运行版本无法从网页切换到这个版本。请在本仓库执行\nnode scripts/self-update-control.mjs apply --home ${JSON.stringify(values.home)} --release ${release.releaseId}`);
     }
   }

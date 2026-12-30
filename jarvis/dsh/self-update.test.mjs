@@ -22,8 +22,10 @@ import {
   updateTransactionMode, UPDATER_PROTECTED_FILES, verifyPrecisionBackup, verifySnapshotIntegrity, waitForRuntimeWriters, writeDrainProbe, writeJsonAtomic,
 } from './self-update.mjs';
 import {
-  assembleSnapshot, chromeLaunchArgs, collectReleaseMetadata, createChromeDiagnostics, stageRelease, startWithRunningUpdater,
+  assembleSnapshot, checkLiveHomeCompatibility, chromeLaunchArgs, collectReleaseMetadata, createChromeDiagnostics,
+  stageRelease, startWithRunningUpdater,
 } from './self-update-stage.mjs';
+import { checkStoredStartupPrompts } from '../../lib/process-runtime.js';
 
 function workspace(t) {
   const home = mkdtempSync(join(tmpdir(), 'superjarvis-update-'));
@@ -1544,4 +1546,115 @@ test('registering a surrounding workspace does not move or duplicate gateway bac
   assert.equal(message(file), 'before');
   assert.equal(existsSync(file + '-shm'), false);
   assert.equal(readFileSync(sibling, 'utf8'), 'personal');
+});
+
+test('live compatibility preflight skips unconfigured homes, blocks on broken skill/root prompts and passes valid layouts', async t => {
+  const home = workspace(t), snap = process.cwd();
+  assert.deepEqual(checkLiveHomeCompatibility(home, snap), { status: 'skipped', warnings: [] });
+
+  const { rootDir } = resolveRuntimePaths(home);
+  const rootWs = join(rootDir, 'workspaces', 'root'), rootState = join(rootDir, 'instances', 'root', 'state');
+  mkdirSync(join(rootWs, '.dsh/skills/sj-group-intake/references/nested'), { recursive: true });
+  mkdirSync(rootState, { recursive: true });
+  writeFileSync(join(rootWs, '.jarvis-workspace-root'), '');
+  writeFileSync(join(rootWs, '.dsh/skills/sj-group-intake/references/nested/guide.md'), '# 指南\n');
+  writeFileSync(join(rootWs, '.dsh/skills/sj-group-intake/SKILL.md'),
+    '---\nname: sj-group-intake\ndescription: 协调\n---\n\n[指南](references/nested/guide.md)\n');
+  const safeCfg = { communication: 'c', scope: 's', delivery: 'd', skills: { 'sj-group-intake': '- **PR及发布**：获准创建/更新PR才外发' } };
+  const seedDb = (stateDir, cfg) => {
+    mkdirSync(stateDir, { recursive: true });
+    const db = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'));
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ticket (id TEXT PRIMARY KEY, value TEXT, open INT, active INT); CREATE TABLE IF NOT EXISTS effect (kind TEXT, key TEXT, generation INT); CREATE TABLE IF NOT EXISTS disposition (id TEXT PRIMARY KEY, value TEXT);');
+    db.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').run('schema', '12');
+    db.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').run('prompt-revision', '1');
+    db.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').run('prompt-version:1', JSON.stringify({ revision: 1, previousRevision: 0, savedAt: '2026-12-30T00:00:00Z', source: 'panel', config: cfg }));
+    db.close();
+  };
+  seedDb(rootState, safeCfg);
+  const qaWs = join(rootDir, 'workspaces', 'qa'), qaState = join(rootDir, 'instances', 'qa', 'state');
+  mkdirSync(qaWs, { recursive: true });
+  writeFileSync(join(qaWs, '.jarvis-workspace-root'), '');
+  seedDb(qaState, { communication: 'c', scope: 's', delivery: 'd', skills: {} });
+  writeJsonAtomic(join(rootDir, 'system-config.json'), {
+    nodes: [
+      { id: 'root', name: '集团中枢', parent: null, workspace: rootWs, workerSkills: ['sj-group-intake'] },
+      { id: 'qa', name: '测试验收部', parent: 'root', workspace: qaWs, workerSkills: ['sj-qa-verifier'] },
+    ],
+  });
+  assert.deepEqual(checkLiveHomeCompatibility(home, snap), { status: 'passed', warnings: [] });
+
+  // Stopped child with custom prompt conflict surfaces redacted non-blocking warning; running child blocks.
+  const warnDb = new DatabaseSync(join(qaState, 'orchestrator.sqlite'));
+  warnDb.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').run('prompt-version:1', JSON.stringify({
+    revision: 1, previousRevision: 0, savedAt: '2026-12-30T00:00:00Z', source: 'panel',
+    config: { communication: 'c', scope: 's', delivery: '立即执行 git push origin HEAD ?token=' + 't'.repeat(43), skills: {} },
+  }));
+  warnDb.close();
+  const withWarn = checkLiveHomeCompatibility(home, snap);
+  assert.equal(withWarn.status, 'passed');
+  assert.equal(withWarn.warnings.length, 1);
+  assert.equal(withWarn.warnings[0].orgId, 'qa');
+  assert.doesNotMatch(withWarn.warnings[0].message, /t{20}/);
+
+  writeJsonAtomic(join(rootDir, 'processes.json'), {
+    instances: [{ instanceId: 'root', phase: 'running' }, { instanceId: 'qa', phase: 'running' }],
+  });
+  assert.throws(() => checkLiveHomeCompatibility(home, snap), err =>
+    err.code === 'LIVE_COMPATIBILITY_FAILED' && err.issues.some(i => i.orgId === 'qa' && i.code === 'startup-prompt'));
+  rmSync(join(rootDir, 'processes.json'));
+  seedDb(qaState, { communication: 'c', scope: 's', delivery: 'd', skills: {} });
+
+  // Broken root prompt (unguarded git push) blocks compatibility preflight.
+  const badDb = new DatabaseSync(join(rootState, 'orchestrator.sqlite'));
+  badDb.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').run('prompt-version:1', JSON.stringify({
+    revision: 1, previousRevision: 0, savedAt: '2026-12-30T00:00:00Z', source: 'panel',
+    config: { ...safeCfg, skills: { 'sj-group-intake': '立即执行 git push origin HEAD。' } },
+  }));
+  badDb.close();
+  assert.throws(() => checkLiveHomeCompatibility(home, snap), err => err.code === 'LIVE_COMPATIBILITY_FAILED' && /startup-prompt/.test(err.message));
+
+  // Unrecovered half-WAL DB fails sqlite check without running checkStoredStartupPrompts on it.
+  writeFileSync(join(rootState, 'orchestrator.sqlite-wal'), 'partial-wal');
+  assert.throws(() => checkLiveHomeCompatibility(home, snap), err =>
+    err.code === 'LIVE_COMPATIBILITY_FAILED' &&
+    err.issues.some(i => i.orgId === 'root' && i.code === 'sqlite') &&
+    !err.issues.some(i => i.code === 'startup-prompt'));
+  rmSync(join(rootState, 'orchestrator.sqlite-wal'));
+
+  // Corrupted original-adoption.json blocks cleanly.
+  writeFileSync(join(rootState, 'original-adoption.json'), '{not-json');
+  assert.throws(() => checkLiveHomeCompatibility(home, snap), err =>
+    err.code === 'LIVE_COMPATIBILITY_FAILED' && err.issues.some(i => i.code === 'original-adoption'));
+  rmSync(join(rootState, 'original-adoption.json'));
+
+  // Direct checkStoredStartupPrompts rejects symlinked DBs, -journal, and half-WAL sidecars.
+  const isolated = join(home, 'direct-db-guards');
+  seedDb(isolated, safeCfg);
+  writeFileSync(join(isolated, 'orchestrator.sqlite-wal'), 'partial-wal');
+  assert.throws(() => checkStoredStartupPrompts(isolated, ['sj-group-intake']), /recovery/);
+  rmSync(join(isolated, 'orchestrator.sqlite-wal'));
+  writeFileSync(join(isolated, 'orchestrator.sqlite-journal'), 'journal');
+  assert.throws(() => checkStoredStartupPrompts(isolated, ['sj-group-intake']), /recovery/);
+  rmSync(join(isolated, 'orchestrator.sqlite-journal'));
+  const symDir = join(home, 'sym-db');
+  mkdirSync(symDir, { recursive: true });
+  symlinkSync(join(isolated, 'orchestrator.sqlite'), join(symDir, 'orchestrator.sqlite'));
+  assert.throws(() => checkStoredStartupPrompts(symDir, ['sj-group-intake']), /Unexpected organization database/);
+
+  // Invalid node.id is rejected cleanly before constructing instance state path.
+  const sysPath = join(rootDir, 'system-config.json');
+  const prevCfg = readFileSync(sysPath, 'utf8');
+  writeJsonAtomic(sysPath, { nodes: [{ id: '../evil', name: '非法', parent: null, workspace: rootWs }] });
+  assert.throws(() => checkLiveHomeCompatibility(home, snap), err =>
+    err.code === 'LIVE_COMPATIBILITY_FAILED' && err.issues.some(i => i.code === 'node-id'));
+  writeFileSync(sysPath, prevCfg);
+
+  // Restore safe prompt, then remove workspace marker -> blocked by HealthInspector workspace check.
+  const okDb = new DatabaseSync(join(rootState, 'orchestrator.sqlite'));
+  okDb.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').run('prompt-version:1', JSON.stringify({
+    revision: 1, previousRevision: 0, savedAt: '2026-12-30T00:00:00Z', source: 'panel', config: safeCfg,
+  }));
+  okDb.close();
+  rmSync(join(rootWs, '.jarvis-workspace-root'));
+  assert.throws(() => checkLiveHomeCompatibility(home, snap), err => err.code === 'LIVE_COMPATIBILITY_FAILED' && /workspace/.test(err.message));
 });
