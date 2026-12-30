@@ -11,7 +11,7 @@ const base = { id: 'm-test', title: '小程序设置', status: 'active', project
 const candidate = action => ({ repository: 'team/mini-app', prNumber: 42, action, baseRef: 'main',
   baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40), candidateTreeSha: 'c'.repeat(40), acceptanceSpecDigest: 'd'.repeat(64) });
 
-async function page(t, matter = {}, { ghostWorks = [], turns = [], contextTags = false } = {}) {
+async function page(t, matter = {}, { ghostWorks = [], turns = [], contextTags = false, projectHub = false } = {}) {
   const { window: w } = new JSDOM(source('index.html'), {
     url: 'http://localhost/jarvis/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
@@ -46,7 +46,7 @@ async function page(t, matter = {}, { ghostWorks = [], turns = [], contextTags =
     chat.push(payload);
     return new Response(JSON.stringify({ type: 'done', turn: { ...payload, user: payload.text, assistant: '收到', status: 'complete' } }) + '\n');
   };
-  for (const name of ['layout', 'projects-matters', ...(contextTags ? ['context-tags'] : []), 'chat']) await w.eval(source(name + '.js'));
+  for (const name of ['layout', 'projects-matters', ...(contextTags ? ['context-tags'] : []), ...(projectHub ? ['project-hub'] : []), 'chat']) await w.eval(source(name + '.js'));
   await setImmediate();
   const pm = w.jarvisProjectsMatters;
   assert.equal(pm.getState().loaded, true);
@@ -550,4 +550,157 @@ test('a failed read never starts work, keeps the draft, and does not reuse a lin
   assert.doesNotMatch(find('#thread').textContent, /过期的结果/);
   assert.equal(find('#input').value, '下载今天的成果');
   assert.equal(chat.length, 0);
+});
+
+test('non-release clarification reply submits cleanly even on 更新生产 milestone, while release text still blocks without a candidate', async t => {
+  const { pm, w, view, find, requests, confirms } = await page(t, {
+    status: 'attention',
+    actionType: 'clarify',
+    targetMilestone: '更新生产',
+    requiresReleaseConfirmation: true,
+    activeQuestionId: 'q-close',
+    options: [],
+    needAction: '家长端版本号与更新时间已在生产上线（同版生产实测 32/32 通过），请确认：是否同意按「产品已上线且事项已人工完成」结束本工单？',
+  });
+  pm.openMatter('m-test');
+  const input = find('#pm-direct-response');
+  input.value = '同意';
+  input.dispatchEvent(new w.Event('input'));
+  input.form.requestSubmit();
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/matters/m-test/answer');
+  assert.equal(requests[0].body.answer, '同意');
+  assert.equal(requests[0].body.questionId, 'q-close');
+  assert.equal(requests[0].body.confirmedRelease, undefined);
+  assert.equal(confirms.length, 0);
+
+  // Active release confirmation prompt in needAction without a releaseCandidate still blocks '同意'.
+  Object.assign(view.matters[0], { activeQuestionId: 'q-active-rel', needAction: '请确认合并 PR #5' });
+  await pm.refresh();
+  const relInput = find('#pm-direct-response');
+  relInput.value = '同意';
+  relInput.dispatchEvent(new w.Event('input'));
+  relInput.form.requestSubmit();
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  assert.match(find('#pm-toast').textContent, /还不能核对要合并或发布的版本/);
+
+  // Explicit merge/deploy text in a clarification reply still checks for a verified release candidate.
+  Object.assign(view.matters[0], { activeQuestionId: 'q-next', needAction: '请补充说明' });
+  await pm.refresh();
+  const nextInput = find('#pm-direct-response');
+  nextInput.value = '发布到生产';
+  nextInput.dispatchEvent(new w.Event('input'));
+  nextInput.form.requestSubmit();
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  assert.match(find('#pm-toast').textContent, /还不能核对要合并或发布的版本/);
+});
+
+test('ended attention matter without open question shows followup安排 prompts and preserves shortSub beside autonomy note', async t => {
+  const { pm, view, find, click, requests } = await page(t, {
+    status: 'attention',
+    actionType: 'clarify',
+    activeQuestionId: null,
+    activeWorkCanSubmit: false,
+    options: [],
+    involvement: 'auto',
+    autonomyGranted: false,
+    shortSub: '当前工单有取消、失败或未测记录',
+    needAction: '当前工单有取消、失败或未测记录，暂时还不能验收。你可以去对话让团队补齐实测证据后重新提交，或者先暂停、取消这件事。',
+  }, {
+    turns: [{ id: 'turn-1', user: '续推报表', assistant: '已停止', workRefs: [current], status: 'complete' }],
+  });
+
+  assert.match(find('.pm-row-sub').textContent, /当前工单有取消、失败或未测记录.*需要你重新确认自动推进/);
+  assert.equal(find('.pm-row-cta').textContent, '去安排 ›');
+  assert.equal(find('.anchor-status').textContent, '待你安排');
+  assert.equal(find('.anchor-cta').textContent, '去安排 →');
+  assert.match(find('#matter-attention-bar').textContent, /当前工单有取消、失败或未测记录.*需要你重新确认自动推进/);
+
+  pm.openMatter('m-test');
+  assert.equal(find('.pm-decision-label').textContent, '上次任务已结束，待你安排下一步');
+  assert.match(find('.pm-decision-prompt').textContent, /当前工单有取消、失败或未测记录.*当前没有需要你回答的问题/);
+  // P2-4: generated requireVerification needAction is not duplicated as 上次记录.
+  assert.equal(find('.pm-sheet-action-col .pm-audit-note'), null);
+  assert.equal(find('#pm-direct-response'), null);
+  assert.equal(find('#pm-reply-in-chat-btn').textContent, '去对话继续安排 →');
+  assert.equal(find('#pm-cancel-btn').textContent, '取消事项');
+
+  // Legacy distinct needAction IS shown cleanly as 上次记录; shortSub already containing autonomy hint is not duplicated.
+  Object.assign(view.matters[0], {
+    shortSub: '当前工单有取消、失败或未测记录 · 需要你重新确认自动推进',
+    needAction: '请核对当前工单的原验收标准、实测版本和未完成项',
+  });
+  await pm.refresh();
+  assert.equal(find('.pm-row-sub').textContent.match(/需要你重新确认自动推进/g)?.length, 1);
+  assert.equal(find('#matter-attention-bar').textContent.match(/需要你重新确认自动推进/g)?.length, 1);
+  assert.match(find('.pm-sheet-action-col .pm-audit-note').textContent, /^上次记录：请核对当前工单的原验收标准/);
+
+  // P2-3: workless clarify matter without workRefs stays 'clarify', not 'followup'.
+  Object.assign(view.matters[0], { activeWorkRef: null, workRefs: [], activeWorkCanSubmit: undefined, shortSub: '待补充范围', needAction: '请提供详细说明' });
+  await pm.refresh();
+  assert.equal(pm.attentionKind(pm.getMatter('m-test')), 'clarify');
+  assert.equal(find('.pm-row-cta').textContent, '澄清 ›');
+
+  // Restore followup state and exercise cancel button.
+  Object.assign(view.matters[0], { activeWorkRef: current, workRefs: [current], activeWorkCanSubmit: false, shortSub: '当前工单有取消、失败或未测记录' });
+  await pm.refresh();
+  await click('#pm-cancel-btn');
+  await click('#pm-confirm-cancel-btn');
+  assert.equal(requests.at(-1).path, '/api/matters/m-test/cancel');
+});
+
+test('project-hub drawer mirrors followup copy, hides duplicate note, and gates cancel confirmation and verified status', async t => {
+  const { w, view, d, find, options, confirms, requests } = await page(t, {
+    status: 'attention',
+    actionType: 'clarify',
+    activeQuestionId: null,
+    activeWorkCanSubmit: false,
+    options: [],
+    shortSub: '当前工单有取消、失败或未测记录',
+    needAction: '当前工单有取消、失败或未测记录，暂时还不能验收。你可以去对话让团队补齐实测证据后重新提交，或者先暂停、取消这件事。',
+  }, { projectHub: true });
+
+  w.projectHubUI.enter('#projects/p/p-test');
+  await setImmediate();
+  const rowBtn = find('[data-ph-item-id="m-test"] button') || find('[data-ph-item-id="m-test"]');
+  assert.ok(rowBtn);
+  rowBtn.click();
+  await setImmediate();
+
+  assert.equal(find('.ph-decision-title').textContent, '上次任务已结束，待你安排下一步');
+  assert.match(find('.ph-decision-prompt').textContent, /当前工单有取消、失败或未测记录.*当前没有需要你回答的问题/);
+  assert.equal(find('.ph-decision-box .pm-audit-note'), null);
+
+  const buttons = [...d.querySelectorAll('.ph-decision-actions button')];
+  assert.deepEqual(buttons.map(btn => btn.textContent), ['去对话继续安排 →', '取消事项']);
+
+  // Cancel requires confirm first.
+  options.confirm = false;
+  buttons[1].click();
+  await setImmediate();
+  assert.equal(confirms.length, 1);
+  assert.equal(requests.length, 0);
+
+  // If server did not settle status === 'cancelled', warn instead of claiming success.
+  options.confirm = true;
+  buttons[1].click();
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/matters/m-test/cancel');
+  assert.match(find('.ph-toast').textContent, /还没有确认取消结果/);
+
+  // Settled cancel succeeds and reports '已取消该事项'.
+  const origReply = options.reply;
+  options.reply = req => {
+    view.matters[0].status = 'cancelled';
+    return origReply(req);
+  };
+  const nextCancelBtn = [...d.querySelectorAll('.ph-decision-actions button')].find(btn => btn.textContent === '取消事项');
+  nextCancelBtn.click();
+  await setImmediate();
+  assert.equal(requests.length, 2);
+  assert.match(find('.ph-toast').textContent, /已取消该事项/);
 });

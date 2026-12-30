@@ -2612,7 +2612,7 @@ async function managedReleaseTicket(t, { multiple = false, deploy = false, follo
   const { RepoRegistry } = await import('./workspace-hub/repo-registry.mjs');
   const { registerMatterControl } = await import('./dsh/matter-control.mjs');
   const { TaskVisibility } = await import('./dsh/task-visibility.mjs');
-  const { runtime, store, system, request, binding: { conversationId }, calls } = await setup(t, {
+  const { runtime, store, system, request, binding: { conversationId }, calls, info } = await setup(t, {
     status: 'attention', actionType: 'accept', activeWorkRef: ref, workRefs: [ref], targetMilestone: deploy ? '合并 main' : '提交待审 PR' });
   const projectId = 'shop', repoId = 'repo-shop', repository = 'team/shop', prNumber = 5;
   await mutateProject(store, { action: 'create', revision: 2, id: projectId, name: '商店', mode: 'sj' });
@@ -2699,7 +2699,7 @@ async function managedReleaseTicket(t, { multiple = false, deploy = false, follo
     core.tickets.save(ticket);
     return matterControlView(runtime, view).matters[0];
   };
-  return { card, store, request, calls, review, verifiedGateReceipts, repoId, repository, prNumber, binding, ticket };
+  return { card, store, request, calls, review, verifiedGateReceipts, repoId, repository, prNumber, binding, ticket, info };
 }
 
 test('active release approval reads the current managed ticket and rejects stale reviews and changed evidence', async t => {
@@ -2948,4 +2948,138 @@ test('upgrading single-PR approvals preserves the original binding and never ext
   store = new Store(file);
   for (const item of approved) assert.equal(store.findReleaseApproval(item).binding.headSha, item.headSha);
   assert.equal(store.findReleaseApproval({ ...approved[1], prNumber: 7 }), undefined);
+});
+
+test('non-release clarification answers succeed without releaseCandidate while explicit release replies or pending release prompts still require exact candidates', async t => {
+  // 1 & 2: Production milestone / background needAction wording without a pending releaseCandidate
+  // allows plain clarification answers ('同意') while still blocking explicit merge/deploy text.
+  const plain = await setup(t, {
+    activeWorkRef: ref,
+    workRefs: [ref],
+    status: 'attention',
+    actionType: 'clarify',
+    targetMilestone: '更新生产',
+    options: [],
+    activeQuestionId: 'q-close',
+    needAction: '家长端版本号与更新时间已在生产上线，是否同意按「产品已上线且事项已人工完成」结束本工单？',
+  });
+  plain.info.question = { id: 'q-close', text: plain.read().needAction };
+  assert.equal((await plain.request('answer', { answer: '合并 PR 42', questionId: 'q-close', requestId: 'ans-merge' })).status, 409);
+  assert.equal((await plain.request('answer', { answer: '发布到生产', questionId: 'q-close', requestId: 'ans-deploy' })).status, 409);
+  assert.equal(plain.calls.length, 0);
+  const ok = await plain.request('answer', { answer: '同意', questionId: 'q-close', requestId: 'ans-plain' });
+  assert.equal(ok.status, 200, JSON.stringify(ok));
+  assert.equal(plain.calls.length, 1);
+  assert.equal(plain.calls[0].raw.operation, 'answer');
+  assert.equal(plain.calls[0].raw.request.quote, '同意');
+  assert.equal(plain.calls[0].origin.selectedQuestionId, 'q-close');
+  assert.equal(plain.store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, 0);
+
+  // 3: When a verified releaseCandidate is pending AND needAction asks to confirm merge, '同意' STILL requires confirmedRelease + exact candidate.
+  const withRelease = await managedReleaseTicket(t);
+  const releaseCandidate = withRelease.card().releaseCandidate;
+  {
+    const { revision, value } = withRelease.store.setting('projects-matters');
+    Object.assign(value.matters[0], {
+      actionType: 'clarify',
+      targetMilestone: '更新生产',
+      options: [],
+      activeQuestionId: 'q-rel',
+      needAction: '请确认合并 PR #5',
+    });
+    withRelease.store.save('projects-matters', revision, value);
+    withRelease.info.question = { id: 'q-rel', text: '请确认合并 PR #5' };
+  }
+  assert.equal((await withRelease.request('answer', { answer: '同意', questionId: 'q-rel', requestId: 'ans-missing-confirm' })).status, 409);
+  assert.equal(withRelease.calls.length, 0);
+  const confirmed = await withRelease.request('answer', {
+    answer: '同意', questionId: 'q-rel', requestId: 'ans-confirmed', confirmedRelease: true, releaseCandidate,
+  });
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed));
+  assert.equal(withRelease.calls.length, 1);
+  assert.equal(withRelease.store.findReleaseApproval(releaseCandidate)?.action, 'merge');
+  assert.equal(withRelease.store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, 1);
+
+  // 4: An unrelated clarification question on a pending releaseCandidate succeeds without recording release approvals.
+  const unrelated = await managedReleaseTicket(t);
+  {
+    const { revision, value } = unrelated.store.setting('projects-matters');
+    Object.assign(value.matters[0], {
+      actionType: 'clarify',
+      targetMilestone: '更新生产',
+      options: [],
+      activeQuestionId: 'q-code',
+      needAction: '请问变量命名要用 camelCase 吗？',
+    });
+    unrelated.store.save('projects-matters', revision, value);
+    unrelated.info.question = { id: 'q-code', text: '请问变量命名要用 camelCase 吗？' };
+  }
+  const codeReply = await unrelated.request('answer', { answer: 'camelCase', questionId: 'q-code', requestId: 'ans-code' });
+  assert.equal(codeReply.status, 200, JSON.stringify(codeReply));
+  assert.equal(unrelated.calls.length, 1);
+  assert.equal(unrelated.calls[0].raw.request.quote, 'camelCase');
+  assert.equal(unrelated.store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, 0);
+
+  // 5 (P1-1 fail-closed): active release/merge prompt in needAction STILL blocks '同意' even when no candidate is resolved.
+  for (const [tag, promptText] of [['merge', '请确认合并 PR #5'], ['deploy', '请确认发布到生产']]) {
+    const missing = await setup(t, {
+      activeWorkRef: ref,
+      workRefs: [ref],
+      status: 'attention',
+      actionType: 'clarify',
+      targetMilestone: '更新生产',
+      options: [],
+      activeQuestionId: 'q-' + tag,
+      needAction: promptText,
+    });
+    missing.info.question = { id: 'q-' + tag, text: promptText };
+    assert.equal((await missing.request('answer', { answer: '同意', questionId: 'q-' + tag, requestId: 'ans-missing-' + tag })).status, 409);
+    assert.equal(missing.calls.length, 0);
+  }
+
+  // 6 (P2-1 fail-closed): stale/generic matter.needAction while live info.question.text asks to merge PR #5 fails closed.
+  const staleNeedAction = await managedReleaseTicket(t);
+  {
+    const { revision, value } = staleNeedAction.store.setting('projects-matters');
+    Object.assign(value.matters[0], {
+      actionType: 'clarify',
+      targetMilestone: '更新生产',
+      options: [],
+      activeQuestionId: 'q-live-rel',
+      needAction: '请补充说明',
+    });
+    staleNeedAction.store.save('projects-matters', revision, value);
+    staleNeedAction.info.question = { id: 'q-live-rel', text: '请确认合并 PR #5' };
+  }
+  assert.equal((await staleNeedAction.request('answer', {
+    answer: '同意', questionId: 'q-live-rel', requestId: 'ans-stale-needaction',
+  })).status, 409);
+  assert.equal(staleNeedAction.calls.length, 0);
+
+  // 7 (Round 2 P1-1 & P2-2): PR number mismatch or merge/deploy mismatch between matter.needAction and live info.question.text fails closed.
+  const prMismatch = await managedReleaseTicket(t);
+  const candidatePr5 = prMismatch.card().releaseCandidate;
+  {
+    const { revision, value } = prMismatch.store.setting('projects-matters');
+    Object.assign(value.matters[0], {
+      actionType: 'clarify',
+      targetMilestone: '更新生产',
+      options: [],
+      activeQuestionId: 'q-pr-mismatch',
+      needAction: '请确认合并 PR #5',
+    });
+    prMismatch.store.save('projects-matters', revision, value);
+    prMismatch.info.question = { id: 'q-pr-mismatch', text: '请确认合并 PR #99' };
+  }
+  assert.equal((await prMismatch.request('answer', {
+    answer: '同意', questionId: 'q-pr-mismatch', requestId: 'ans-pr-mismatch',
+    confirmedRelease: true, releaseCandidate: candidatePr5,
+  })).status, 409);
+  prMismatch.info.question = { id: 'q-pr-mismatch', text: '请确认发布到生产' };
+  assert.equal((await prMismatch.request('answer', {
+    answer: '同意', questionId: 'q-pr-mismatch', requestId: 'ans-action-mismatch',
+    confirmedRelease: true, releaseCandidate: candidatePr5,
+  })).status, 409);
+  assert.equal(prMismatch.calls.length, 0);
+  assert.equal(prMismatch.store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, 0);
 });

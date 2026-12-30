@@ -2258,68 +2258,109 @@
     if (attention) {
       const box = el('div', 'ph-decision-box');
       box.append(el('div', 'ph-decision-title', attention.title));
-      if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
-      if (attention.acceptance) {
-        const checks = pmBridge().acceptanceReport(item);
-        const ul = el('ul', 'ph-accept-checks');
-        for (const c of checks) ul.append(el('li', '', c));
-        box.append(ul);
+      const options = Array.isArray(item.options) ? item.options : [];
+      if (attention.followup && options.length === 0) {
+        const sub = typeof item.shortSub === 'string' ? item.shortSub.trim() : '';
+        const copy = pmBridge()?.followupCopy?.(item) || {
+          prompt: sub
+            ? `${sub}。当前没有需要你回答的问题，你可以在对话里让团队重新处理，或者直接暂停、取消这件事。`
+            : '上次任务已结束，当前没有需要你回答的问题。你可以在对话里让团队重新处理，或者直接暂停、取消这件事。',
+          note: '',
+        };
+        box.append(el('div', 'ph-decision-prompt', copy.prompt));
+        if (copy.note) box.append(el('div', 'pm-audit-note', copy.note));
         const acts = el('div', 'ph-decision-actions');
-        const passBtn = el('button', 'ph-btn ph-btn-sm pm-btn-solid emerald', '验收通过，事项完成');
-        passBtn.id = 'pm-accept-done-btn';
-        passBtn.type = 'button';
-        passBtn.disabled = isBusy();
-        passBtn.addEventListener('click', async () => {
-          passBtn.disabled = true;
-          try {
-            await commitDrawerAction(() => pmBridge().acceptDoneOnMatter(item));
-          } finally {
-            passBtn.disabled = isBusy();
-          }
-        });
-        acts.append(passBtn);
-        const curIdx = MILESTONES.indexOf(item.targetMilestone || '方案设计');
-        const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
-        if (!isInquiry && nextMs) {
-          const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', `通过，进入「${nextMs}」`);
-          advBtn.type = 'button';
-          advBtn.disabled = isBusy();
-          advBtn.addEventListener('click', async () => {
-            await commitDrawerAction(() => pmBridge()?.acceptAdvanceOnMatter?.(item, nextMs));
-          });
-          acts.append(advBtn);
-        }
-        const rejBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '退回修改');
-        rejBtn.type = 'button';
-        rejBtn.addEventListener('click', () => {
-          closeDrawer();
-          location.hash = '';
-          pmBridge()?.openInMainChatWithTag?.(item, '退回修改：', { bindWork: Boolean(item.activeWorkRef) });
-          setTimeout(() => document.getElementById('input')?.focus(), 0);
-        });
-        acts.append(rejBtn);
-        box.append(acts);
-      } else {
-        const acts = el('div', 'ph-decision-actions');
-        const options = Array.isArray(item.options) ? item.options : [];
-        options.forEach((opt, idx) => {
-          const btn = el('button', `ph-btn ph-btn-sm ${opt.recommended ? 'ph-btn-primary' : 'ph-btn-soft-amber'}`, opt.title);
-          btn.type = 'button';
-          btn.disabled = isBusy();
-          btn.addEventListener('click', async () => {
-            await commitDrawerAction(() => pmBridge()?.confirmOptionOnMatter?.(item, idx));
-          });
-          acts.append(btn);
-        });
-        const chatBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '去对话讨论');
+        const chatBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '去对话继续安排 →');
         chatBtn.type = 'button';
         chatBtn.addEventListener('click', () => {
           closeDrawer();
           location.hash = '';
-          pmBridge()?.openInMainChatWithTag?.(item, '', { bindWork: Boolean(item.activeWorkRef) });
+          pmBridge()?.openInMainChatWithTag?.(item);
         });
         acts.append(chatBtn);
+        if (!['done', 'cancelled'].includes(item.status)) {
+          const cancelBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '取消事项');
+          cancelBtn.type = 'button';
+          cancelBtn.disabled = isBusy();
+          cancelBtn.addEventListener('click', async () => {
+            if (window.confirm(`确定取消事项「${item.title}」吗？已有成果和历史记录会保留。`) !== true) return;
+            await commitDrawerAction(async () => {
+              const res = await runMutation('/api/projects-matters/matters', { action: 'cancel', id: item.id }, '', item);
+              if (!res.ok) return res;
+              if (pmBridge()?.getMatter?.(item.id)?.status !== 'cancelled') {
+                showToast('还没有确认取消结果，请核对最新状态。');
+                return { ...res, ok: false };
+              }
+              showToast('已取消该事项');
+              return res;
+            });
+          });
+          acts.append(cancelBtn);
+        }
         box.append(acts);
+      } else {
+        if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
+        if (attention.acceptance) {
+          const checks = pmBridge().acceptanceReport(item);
+          const ul = el('ul', 'ph-accept-checks');
+          for (const c of checks) ul.append(el('li', '', c));
+          box.append(ul);
+          const acts = el('div', 'ph-decision-actions');
+          const passBtn = el('button', 'ph-btn ph-btn-sm pm-btn-solid emerald', '验收通过，事项完成');
+          passBtn.id = 'pm-accept-done-btn';
+          passBtn.type = 'button';
+          passBtn.disabled = isBusy();
+          passBtn.addEventListener('click', async () => {
+            passBtn.disabled = true;
+            try {
+              await commitDrawerAction(() => pmBridge().acceptDoneOnMatter(item));
+            } finally {
+              passBtn.disabled = isBusy();
+            }
+          });
+          acts.append(passBtn);
+          const curIdx = MILESTONES.indexOf(item.targetMilestone || '方案设计');
+          const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
+          if (!isInquiry && nextMs) {
+            const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', `通过，进入「${nextMs}」`);
+            advBtn.type = 'button';
+            advBtn.disabled = isBusy();
+            advBtn.addEventListener('click', async () => {
+              await commitDrawerAction(() => pmBridge()?.acceptAdvanceOnMatter?.(item, nextMs));
+            });
+            acts.append(advBtn);
+          }
+          const rejBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '退回修改');
+          rejBtn.type = 'button';
+          rejBtn.addEventListener('click', () => {
+            closeDrawer();
+            location.hash = '';
+            pmBridge()?.openInMainChatWithTag?.(item, '退回修改：', { bindWork: Boolean(item.activeWorkRef) });
+            setTimeout(() => document.getElementById('input')?.focus(), 0);
+          });
+          acts.append(rejBtn);
+          box.append(acts);
+        } else {
+          const acts = el('div', 'ph-decision-actions');
+          options.forEach((opt, idx) => {
+            const btn = el('button', `ph-btn ph-btn-sm ${opt.recommended ? 'ph-btn-primary' : 'ph-btn-soft-amber'}`, opt.title);
+            btn.type = 'button';
+            btn.disabled = isBusy();
+            btn.addEventListener('click', async () => {
+              await commitDrawerAction(() => pmBridge()?.confirmOptionOnMatter?.(item, idx));
+            });
+            acts.append(btn);
+          });
+          const chatBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '去对话讨论');
+          chatBtn.type = 'button';
+          chatBtn.addEventListener('click', () => {
+            closeDrawer();
+            location.hash = '';
+            pmBridge()?.openInMainChatWithTag?.(item, '', { bindWork: Boolean(item.activeWorkRef) });
+          });
+          acts.append(chatBtn);
+          box.append(acts);
+        }
       }
       body.append(box);
     }

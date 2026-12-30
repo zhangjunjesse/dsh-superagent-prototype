@@ -826,3 +826,11 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 - **现象与实单定位**：PR #64 合并至 `main`（`3bc1189f`）后，对在线 `4318`（中断交易 `88fafba3`，冷备 `backup-88fafba3`）执行 `recover` 时，其余 63/64 个库全部核对通过，仅 `root/state/orchestrator.sqlite` 的 `kv['native-transport:events:root']` 因 `NativeTransport.consume` 消费了同目录 `native-host.sqlite` 的 2 条启动事件（`seq 3476` `restored`、`seq 3477` `session/title`）从 `'3475'` 推进至 `'3477'` 而继续触发 `SELF_UPDATE_NEWER_RECORDS`。
 - **永久防线**：在 `jarvis/dsh/self-update.mjs` 新增 `verifyNativeTransportCursor` 并复用模块级 `isNativeEvents` 与 `nativeStartupEvent`：在全函数 `try/catch` fail-closed 保护下，确认 `kv(key, value)` 除单一合法规范安全整数游标推进（`liveCursor > savedCursor`）外所有受过滤行与冷备完全一致，且同目录存在真实、非符号链接的 `native-host.sqlite` 备份与现库（`checkBackupFile` 与 `PRAGMA query_only = ON`），核实冷备不存在未消费事件（`typeof(seq) != 'integer' OR seq > savedCursor`）、现库不存在非整型 `seq` 且 `(savedCursor, liveCursor]` 区间内恰好连续覆盖全部启动事件，同时在 `jarvis/v2-self-update.test.mjs` 补齐正例及 7 项 fail-closed 攻击与退化回归测试。
 - **独立复查**：Gemini Pro 独立只读盲审正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。
+
+## 2026-12-30 · 非发布澄清答复误拦截与无提问已结束工单展示防线
+
+- **现象与实单定位**：v2 切版上线 4318 后出现两类交互缺陷：1）`m-83c9fd53adfb` 等目标阶段为「更新生产」的事项在提问收尾问题（文本含历史背景「已在生产上线」）时，提交普通澄清答复「同意」被客户端 `controlRequest` 与服务端 `requiresConfirmation` 无条件按发布确认拦截；2）`m-fa533b17a27b` 等原工单已停止（`activeWorkCanSubmit: false`）且 `activeQuestionId` 为空的事项仍被 `requireVerification` 标为 `clarify`、并由 `buildMatterRow` 用「需要你重新确认自动推进」覆盖原 `shortSub`。
+- **永久防线**：
+  1. **发布确认防绕过精准收敛**：[matter-control.mjs](../../jarvis/dsh/matter-control.mjs)（`requiresConfirmation` 与 `approvalFor`）与 [projects-matters.js](../../jarvis/public/projects-matters.js)（`controlRequest`）对称引入 `historicalRelease` 剥离已完成历史背景词，在单问澄清分支仅当回复文本或实时问题/原 `needAction` 含主动合并/发布诉求时强制要求核对发布候选版本，同时在 `runCommand` 取回实时问题后按 `info.question?.text` 二次复核PR 编号与动作冲突，不放松任何真发布门禁（无 `confirmedRelease` 或无匹配候选写入 0 条 `release_approvals`）。
+  2. **四端 `followup` 待安排视图统一**：[projects-matters.js](../../jarvis/public/projects-matters.js) 结合 `hadWork` 与 `!liveWorkRef(m)` 识别已结束无提问工单为 `'followup'`，通过共享 `followupCopy` 在详情面板与 [project-hub.js](../../jarvis/public/project-hub.js) 抽屉展示「上次任务已结束，待你安排下一步」（去重 `requireVerification` 模板与已含自动推进提示的 `shortSub`，抽屉取消操作带确认与结果复核），并在 [chat.js](../../jarvis/public/chat.js) 同步卡片与顶部提示。
+- **独立复查**：Gemini Pro 三轮独立只读对抗盲审，第 3 轮正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。
