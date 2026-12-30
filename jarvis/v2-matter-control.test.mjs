@@ -11,7 +11,7 @@ import { Store as CoreStore } from '../lib/process-runtime.js';
 import { SystemControl } from './process-runtime/control.mjs';
 import { createJarvisDshService, createJarvisHandler } from './dsh/index.mjs';
 import { JarvisRuntime } from './dsh/runtime.mjs';
-import { controlMatter, materialDispatch, matterControlView, recoverMatterControls, verifyRequiredMaterials } from './dsh/matter-control.mjs';
+import { controlMatter, materialDispatch, matterControlView, recoverMatterControls, registerMatterControl, verifyRequiredMaterials } from './dsh/matter-control.mjs';
 import { bindMatterRuntime, createOrgManagementExecutor, orgControlToolName } from './dsh/org-management-tools.mjs';
 import { Store } from './store.mjs';
 import { mutateMatter, mutateProject, readProjectsMattersView, getMatterById } from './projects-matters.mjs';
@@ -3082,4 +3082,130 @@ test('non-release clarification answers succeed without releaseCandidate while e
   })).status, 409);
   assert.equal(prMismatch.calls.length, 0);
   assert.equal(prMismatch.store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, 0);
+});
+
+test('shared workRef keeps active conflicts on cancel/complete/pause while allowing sequential cleanup once the work has ended', async t => {
+  const { runtime, store, request, info, calls, binding } = await setup(t, { activeWorkRef: ref, workRefs: [ref] });
+  registerMatterControl(runtime, { tasks: { list: ({ conversationId }) => ({
+    available: true, items: [{ workRef: ref, conversationId, ticketId: 't-1', status: 'running', title: '运行中' }], nextCursor: null,
+  }) } });
+  await mutateMatter(store, { id: 'peer', title: '同工单另一事项', action: 'create', revision: store.setting('projects-matters').revision });
+  const current = store.setting('projects-matters');
+  Object.assign(current.value.matters.find(m => m.id === 'peer'), {
+    conversationId: binding.conversationId, activeWorkRef: ref, workRefs: [ref], status: 'active',
+  });
+  store.save('projects-matters', current.revision, current.value);
+  const forMatter = (matterId, action, requestId) => controlMatter(
+    { store, allowed: () => true, gateway: { service: () => ({ query: () => info, work: () => binding,
+      submit(raw, origin) { calls.push({ raw, origin }); return { status: 'queued', commandId: 'cmd-' + requestId, workRef: ref }; } }) },
+      externalOperationLedger: new ExternalOperationLedger(store.db), projectsMatters: () => readProjectsMattersView(store) },
+    { action, matterId, revision: store.setting('projects-matters').revision, requestId, reason: '清理测试' },
+    {});
+
+  // Active and non-ended shared work statuses (including resume/answer/review, blocked, waiting, cancelling, unavailable/unknown/not_found, and object statuses) block with 409 before planChange.
+  const activeCancel = await request('cancel', { requestId: 'active-cancel' });
+  assert.equal(activeCancel.status, 409);
+  assert.match(activeCancel.error, /关联其他进行中的事项/);
+  const activeComplete = await request('complete', { requestId: 'active-complete' });
+  assert.equal(activeComplete.status, 409);
+  assert.match(activeComplete.error, /关联其他进行中的事项/);
+  const activePause = await request('pause', { requestId: 'active-pause' });
+  assert.equal(activePause.status, 409);
+  assert.match(activePause.error, /关联其他进行中的事项/);
+  assert.equal((await request('resume', { requestId: 'active-resume' })).status, 409);
+  assert.equal((await request('answer', { requestId: 'active-answer', answer: '同意', questionId: 'q1' })).status, 409);
+  assert.equal((await request('review', { requestId: 'active-review', decision: 'accept_done' })).status, 409);
+
+  for (const [idx, nonEndedStatus] of ['blocked', 'waiting', 'cancelling', 'unavailable', 'unknown', 'not_found', { stage: 'person', action: 'review' }].entries()) {
+    info.status = nonEndedStatus;
+    for (const action of ['cancel', 'complete']) {
+      const conflictRes = await request(action, { requestId: `non-ended-${action}-${idx}` });
+      assert.equal(conflictRes.status, 409, JSON.stringify({ action, nonEndedStatus, conflictRes }));
+      assert.match(conflictRes.error, /关联其他进行中的事项/);
+    }
+  }
+  assert.equal((await request('cancel', { requestId: 'ghost-live-peer', workRef: ref, ghostWork: true })).status, 409);
+  assert.equal(calls.length, 0);
+
+  // Stopped shared work allows cancelling each matter one by one without calling stop or mutating the peer, while pause still protects peers.
+  info.status = 'stopped';
+  const stoppedPause = await request('pause', { requestId: 'stopped-pause' });
+  assert.equal(stoppedPause.status, 409);
+  assert.match(stoppedPause.error, /关联其他进行中的事项/);
+  const firstCancel = await request('cancel', { requestId: 'stopped-cancel-order' });
+  assert.equal(firstCancel.status, 200, JSON.stringify(firstCancel));
+  assert.equal(calls.length, 0);
+  assert.equal(getMatterById(store, 'order').matter.status, 'cancelled');
+  assert.equal(getMatterById(store, 'peer').matter.status, 'active');
+  assert.deepEqual(getMatterById(store, 'peer').matter.workRefs, [ref]);
+
+  const secondCancel = await forMatter('peer', 'cancel', 'stopped-cancel-peer');
+  assert.equal(secondCancel.state, 'done');
+  assert.equal(getMatterById(store, 'peer').matter.status, 'cancelled');
+
+  // Completed shared work allows sequential complete and cancel without affecting peers, unless the caller itself holds another live workRef.
+  await mutateMatter(store, { id: 'alpha', title: '共享已完成工单A', action: 'create', revision: store.setting('projects-matters').revision });
+  await mutateMatter(store, { id: 'beta', title: '共享已完成工单B', action: 'create', revision: store.setting('projects-matters').revision });
+  const nextRev = store.setting('projects-matters');
+  for (const id of ['alpha', 'beta']) {
+    Object.assign(nextRev.value.matters.find(m => m.id === id), {
+      conversationId: binding.conversationId, activeWorkRef: ref, workRefs: [ref], status: 'active',
+    });
+  }
+  store.save('projects-matters', nextRev.revision, nextRev.value);
+  info.status = 'completed';
+  const doneAlpha = await forMatter('alpha', 'complete', 'completed-alpha');
+  assert.equal(doneAlpha.state, 'done');
+  assert.equal(getMatterById(store, 'alpha').matter.status, 'done');
+  assert.equal(getMatterById(store, 'beta').matter.status, 'active');
+
+  // Re-open alpha with another active workRef alongside ended ref -> blocked on secondary live work check.
+  const otherRef = 'JW-other-live';
+  const liveSecond = store.setting('projects-matters');
+  Object.assign(liveSecond.value.matters.find(m => m.id === 'alpha'), { status: 'active', workRefs: [ref, otherRef], activeWorkRef: ref });
+  store.save('projects-matters', liveSecond.revision, liveSecond.value);
+  const multiService = {
+    query: q => q.workRef === otherRef ? { status: 'running', workRef: otherRef, canSubmit: true, targetToken: 'live' } : info,
+    work: () => binding,
+    submit() { throw new Error('should not submit'); },
+  };
+  await assert.rejects(controlMatter(
+    { store, allowed: () => true, gateway: { service: () => multiService },
+      externalOperationLedger: new ExternalOperationLedger(store.db), projectsMatters: () => readProjectsMattersView(store) },
+    { action: 'cancel', matterId: 'alpha', revision: store.setting('projects-matters').revision, requestId: 'multi-live-cancel' },
+    {}), { status: 409, message: /还有其他工作在进行/ });
+
+  const doneBeta = await forMatter('beta', 'cancel', 'completed-beta');
+  assert.equal(doneBeta.state, 'done');
+  assert.equal(getMatterById(store, 'beta').matter.status, 'cancelled');
+  assert.equal(calls.length, 0);
+
+  // An in-flight cancel with command.sent already persisted skips upfront hasLivePeers check during recoverMatterControls once stopped.
+  const recRef = 'JW-recover-solo';
+  await mutateMatter(store, { id: 'solo', title: '恢复已发送停止的单事项', action: 'create', revision: store.setting('projects-matters').revision });
+  const soloRev = store.setting('projects-matters');
+  Object.assign(soloRev.value.matters.find(m => m.id === 'solo'), {
+    conversationId: binding.conversationId, activeWorkRef: recRef, workRefs: [recRef], status: 'active',
+  });
+  store.save('projects-matters', soloRev.revision, soloRev.value);
+  const recInfo = { status: 'running', workRef: recRef, canSubmit: true, targetToken: 'bound' };
+  const recCalls = [];
+  const recService = { query: () => recInfo, work: () => binding,
+    submit(raw, origin) { recCalls.push({ raw, origin }); return { status: 'queued', commandId: 'cmd-rec', workRef: recRef }; } };
+  const recRuntime = { store, allowed: () => true, gateway: { service: () => recService },
+    externalOperationLedger: new ExternalOperationLedger(store.db), projectsMatters: () => readProjectsMattersView(store) };
+  const waiting = await controlMatter(recRuntime, { action: 'cancel', matterId: 'solo',
+    revision: store.setting('projects-matters').revision, requestId: 'rec-stop-1' }, {});
+  assert.equal(waiting.state, 'waiting');
+  // Even if another active matter now mentions recRef before recovery completes, already-sent stop settles once stopped.
+  await mutateMatter(store, { id: 'late-peer', title: '恢复期间新增关联', action: 'create', revision: store.setting('projects-matters').revision });
+  const lateRev = store.setting('projects-matters');
+  Object.assign(lateRev.value.matters.find(m => m.id === 'late-peer'), {
+    conversationId: binding.conversationId, activeWorkRef: recRef, workRefs: [recRef], status: 'active',
+  });
+  store.save('projects-matters', lateRev.revision, lateRev.value);
+  recInfo.status = 'stopped';
+  await recoverMatterControls(recRuntime);
+  assert.equal(getMatterById(store, 'solo').matter.status, 'cancelled');
+  assert.equal(recCalls.length, 1);
 });

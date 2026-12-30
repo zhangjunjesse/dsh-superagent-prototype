@@ -2674,10 +2674,13 @@ export class DelegationExecutor {
   /** Only the receiving assignment's current grants may outlive a producer. */
   private listFinalizedArtifacts(ticket: Ticket) {
     const assignment = latestAssignment(ticket)
-    if (!assignment || !this.config.materialGrants) return []
+    if (!assignment || !this.config.materialGrants || !liveTicket(ticket) || assignment.state === 'ended') return []
     return listFinalizedArtifacts(this.config.materialGrants, {
       receiver: this.config.instanceId, ticketId: ticket.id, assignmentId: assignment.id,
     })
+  }
+  hasDelegatedArtifacts(ticketId: string) {
+    return bindingsFor(this.store, ticketId).some(row => !row.supply && Boolean(row.snapshot?.artifacts?.length))
   }
   artifactLineages(ticketId: string) {
     const granted = this.config.materialGrants && this.artifacts(ticketId)

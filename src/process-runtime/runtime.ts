@@ -814,7 +814,7 @@ export class ProcessRuntime {
       if (request.input.operation !== 'get') return projection
       const ticketId = this.ledger.work(request.input.workRef)?.ticketId
       const ticket = ticketId ? this.store.tickets.get(ticketId) : undefined
-      return { ...projection, ...this.artifactProjection(ticket, request.input.workRef),
+      return { ...projection, ...this.queryArtifacts(ticket, request.input.workRef),
         workerDecisions: this.original.workerDecisionsForTicket(ticket),
         departmentWaits: ticketId ? this.original.departmentWaitsForTicket(ticketId) : [] }
     }
@@ -831,7 +831,7 @@ export class ProcessRuntime {
       if (snapshot) questionStates.push(snapshot.question)
       return [{ ...work, receivedAt: this.ledger.command(work.commandId)?.command.receivedAt ?? '',
         ...(snapshot && { workerDecisions: this.original.workerDecisionsForTicket(snapshot.ticket),
-          ...this.artifactProjection(snapshot.ticket, workRef) }) }]
+          ...this.queryArtifacts(snapshot.ticket, workRef) }) }]
     })
     return { ...page, works, questionStates }
   }
@@ -929,6 +929,14 @@ export class ProcessRuntime {
     const settings = this.store.settings()
     return { evalModel: settings.eval.model, workerModel: settings.executor.model, maxWorkers: settings.executor.maxWorkers,
       directory: executionRoot(settings, this.original.runtime.machine.stateDir) }
+  }
+  private queryArtifacts(ticket?: Ticket, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number; artifactsPreserved?: boolean } {
+    const projected = this.artifactProjection(ticket, workRef)
+    const endedConsumer = Boolean(ticket && this.host?.materialGrants && (!liveTicket(ticket) || latestAssignment(ticket)?.state === 'ended'))
+    // Host consumer grants expire after the ticket/assignment leaves live execution; mark snapshot so OrganizationGateway keeps cached delegated artifacts.
+    return endedConsumer && (!projected.artifacts?.length || this.delegated?.hasDelegatedArtifacts(ticket!.id))
+      ? { ...projected, artifactsPreserved: true }
+      : projected
   }
   private artifactProjection(ticket?: Ticket, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number } {
     const inherited = ticket ? this.original.predecessorArtifacts(ticket)

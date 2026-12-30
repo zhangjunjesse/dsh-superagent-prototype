@@ -452,3 +452,62 @@ it('retrieves a stopped delegation by its granted assignment without accepting n
   f.grants.revokeMaterialGrant(grant)
   expect(executor.artifacts('review')).toEqual([])
 })
+
+it('skips consumer grant lookup when the receiving ticket or its latest assignment has ended', () => {
+  const f = fixture()
+  f.finalize()
+  f.issue()
+  const baseList = f.grants.listFinalizedArtifacts.bind(f.grants)
+  let allowLive = false
+  const listSpy = vi.spyOn(f.grants, 'listFinalizedArtifacts').mockImplementation((raw: unknown) => {
+    const consumer = raw as { receiver: string; ticketId: string; assignmentId: string }
+    if (!allowLive) throw Object.assign(new Error('Current consumer grant is not active'), { code: 'MATERIAL_DENIED' })
+    return baseList(consumer)
+  })
+  const engine = new Engine({ repo: f.store, policy: vi.fn(), scope: { scope: vi.fn() },
+    executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }, assessor: { request: vi.fn(), release: vi.fn() },
+    outbox: { send: vi.fn(), withdraw: vi.fn(), status: vi.fn() } })
+  const executor = new DelegationExecutor({ instanceId: 'reader', workerTools: ['read'], materialGrants: f.grants }, f.store, engine)
+  const name = family<DelegationBinding, [string]>('process-delegation:out:')(key('review', 'b'))
+  const binding = { delegationId: 'delegated', parentTicketId: 'review', parentAssignmentId: 'b' }
+  f.store.set(name, { stopped: true, finished: true, commands: {},
+    request: { ...binding, operation: 'submit', commandId: 'submit', parentDecisionId: 'decision',
+      path: ['reader'], targetInstanceId: 'producer', tools: ['read'] },
+    snapshot: { ...binding, childInstanceId: 'producer', ticketId: 'build', assignmentId: 'a',
+      status: 'completed', executionStopped: true, receipts: {}, artifacts: [{
+        instanceId: 'producer', ticketId: 'build', assignmentId: 'a', title: 'manual.txt',
+        url: '/jarvis/api/system/producer/artifacts/build/@version/a/' + f.artifact.version.bundle + '/manual.txt',
+        downloadUrl: '/jarvis/api/system/producer/artifacts/build/@version/a/' + f.artifact.version.bundle + '/manual.txt?download=1',
+        version: f.artifact.version,
+      }] } })
+
+  // 1. Ended consumer ticket (both releasedOnly=false and releasedOnly=true) skips grant lookup.
+  f.store.tickets.save({ id: 'review', decisionId: 'decision', ended: { outcome: 'completed' },
+    assignments: [{ id: 'b', state: 'ended' }] } as Ticket)
+  expect(executor.artifacts('review')).toEqual([])
+  expect(executor.artifacts('review', true)).toEqual([])
+  expect(executor.artifactLineages('review')).toEqual([])
+  expect(executor.hasDelegatedArtifacts('review')).toBe(true)
+
+  // 2. Live ticket whose latest assignment already ended skips grant lookup.
+  f.store.tickets.save({ id: 'review', decisionId: 'decision',
+    assignments: [{ id: 'b', state: 'ended' }] } as Ticket)
+  expect(executor.artifacts('review')).toEqual([])
+  expect(executor.artifacts('review', true)).toEqual([])
+
+  // 3. Cancelled-in-flight ticket (!liveTicket) with a still-running latest assignment skips grant lookup.
+  f.store.tickets.save({ id: 'review', decisionId: 'decision', cancellation: {},
+    assignments: [{ id: 'b', state: 'running' }] } as Ticket)
+  expect(executor.artifacts('review')).toEqual([])
+  expect(executor.artifacts('review', true)).toEqual([])
+  expect(listSpy).not.toHaveBeenCalled()
+
+  // 4. Live ticket whose earlier assignment ended while the latest assignment is still running queries listFinalizedArtifacts for the latest assignment.
+  allowLive = true
+  f.store.tickets.save({ id: 'review', decisionId: 'decision',
+    assignments: [{ id: 'a', state: 'ended' }, { id: 'b', state: 'running' }] } as Ticket)
+  const resolved = executor.artifacts('review')
+  expect(resolved).toHaveLength(1)
+  expect(resolved[0]!.title).toBe('manual.txt')
+  expect(listSpy).toHaveBeenCalledWith({ receiver: 'reader', ticketId: 'review', assignmentId: 'b' })
+})

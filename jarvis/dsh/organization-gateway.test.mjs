@@ -964,6 +964,51 @@ test('multilevel tasks with more than 20 verified artifacts sync, query, and del
   const delivery = f.bridge.ledger.reserve(origin().conversationId, 1, 'native-session');
   assert.ok(delivery);
   assert.equal(await f.bridge.reviewDelivery(delivery), true);
+
+  // Ended-consumer snapshots flagged with artifactsPreserved keep cached artifact_snapshots on both get and events, and merge newly-finalized local/inherited artifacts.
+  f.state.artifacts = [];
+  f.state.events.push({ cursor: 2, id: 'many-artifacts-q2', semanticKey: 'question:many-2', workRef: first.workRef,
+    conversationId: origin().conversationId, kind: 'question', attentionId: 'question-2', text: '复核完成', at: origin().at, actionable: true });
+  const baseGateway = f.manager.gateway;
+  let preservedFlag = true;
+  f.manager.gateway = async (owner, op) => {
+    const res = await baseGateway(owner, op);
+    if (op.operation === 'query' && op.input.operation === 'get') return { ...res, artifactsPreserved: preservedFlag };
+    if (op.operation === 'events' && res?.works?.length) return { ...res, works: res.works.map(w => ({ ...w, artifactsPreserved: preservedFlag })) };
+    return res;
+  };
+  await f.bridge.sync();
+  assert.equal(f.bridge.artifactsFor(first.workRef).length, 55);
+
+  const inheritedPred = { instanceId: 'root', ticketId: 'pred-0', title: '前序汇报',
+    url: '/jarvis/api/system/root/artifacts/pred-0/prev.md', downloadUrl: '/jarvis/api/system/root/artifacts/pred-0/prev.md?download=1' };
+  const localSummary = { instanceId: 'root', ticketId: 'ticket-root', title: '总结报告',
+    url: '/jarvis/api/system/root/artifacts/ticket-root/summary.md', downloadUrl: '/jarvis/api/system/root/artifacts/ticket-root/summary.md?download=1' };
+  f.bridge.rememberProjection('root', {
+    workRef: first.workRef, status: 'completed', inheritedArtifactCount: 1,
+    artifacts: [inheritedPred, localSummary], artifactsPreserved: true,
+  });
+  const merged = await f.bridge.query({ operation: 'get', workRef: first.workRef });
+  assert.equal(merged.artifacts.length, 57);
+  assert.equal(merged.artifacts[0].url, inheritedPred.url);
+  assert.equal(merged.artifacts.at(-1).url, localSummary.url);
+  assert.equal(merged.artifactsPreserved, undefined);
+  assert.equal(f.bridge.artifactsFor(first.workRef).length, 57);
+
+  // Uncached workRef with artifactsPreserved: true saves incoming local deliverables; non-boolean truthy flag does not preserve.
+  const fresh = await f.bridge.submit(request(origin('fresh-local')), origin('fresh-local'));
+  const uncachedSaved = f.bridge.rememberProjection('root', {
+    workRef: fresh.workRef, status: 'completed', inheritedArtifactCount: 0,
+    artifacts: [localSummary], artifactsPreserved: true,
+  });
+  assert.deepEqual(uncachedSaved.artifacts.map(a => a.url), [localSummary.url]);
+  assert.deepEqual(f.bridge.artifactsFor(fresh.workRef).map(a => a.url), [localSummary.url]);
+
+  f.bridge.rememberProjection('root', {
+    workRef: fresh.workRef, status: 'completed', inheritedArtifactCount: 0,
+    artifacts: [], artifactsPreserved: 'yes',
+  });
+  assert.equal(f.bridge.artifactsFor(fresh.workRef).length, 0);
 });
 
 function withTicketGateway(t) {

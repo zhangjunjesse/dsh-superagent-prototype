@@ -719,6 +719,13 @@ function findWork(matter, input) {
   return input.workRef || matter.activeWorkRef || matter.workRefs[0];
 }
 
+function hasLivePeers(store, matter, workRef, binding) {
+  const owners = new Set(store.mattersForWork(workRef, binding.conversationId));
+  return store.setting(setting).value.matters.some(other => other.id !== matter.id &&
+    (!other.conversationId || other.conversationId === binding.conversationId) &&
+    (owners.has(other.id) || other.workRefs?.includes(workRef)) && !terminal.has(other.status));
+}
+
 function checkedMatter(runtime, command) {
   const { store } = runtime, { input, binding, workRef } = command;
   assertSession(store, command);
@@ -737,13 +744,8 @@ function checkedMatter(runtime, command) {
   if (!matter) throw new UserError('找不到这个事项。', 404);
   if (matter.conversationId && matter.conversationId !== binding.conversationId ||
       command.createdAt && command.createdAt !== matter.createdAt || workRef !== findWork(matter, input)) conflict();
-  if (workRef && (input.ghostWork || ['pause', 'complete', 'cancel', 'resume', 'answer', 'review'].includes(input.action))) {
-    const owners = new Set(store.mattersForWork(workRef, binding.conversationId));
-    const peers = store.setting(setting).value.matters.filter(other => other.id !== matter.id &&
-      (!other.conversationId || other.conversationId === binding.conversationId) &&
-      (owners.has(other.id) || other.workRefs?.includes(workRef)) && !terminal.has(other.status));
-    if (peers.length) conflict('这项工作还关联其他进行中的事项，请先核对影响范围。');
-  }
+  if (workRef && (input.ghostWork || ['pause', 'resume', 'answer', 'review'].includes(input.action)) &&
+      hasLivePeers(store, matter, workRef, binding)) conflict('这项工作还关联其他进行中的事项，请先核对影响范围。');
   return found;
 }
 const historicalRelease = /已(?:经)?(?:在?生产)?(?:合并|更新生产|发布到?生产|部署到?生产|上线)/gu;
@@ -2718,10 +2720,20 @@ async function runCommand(runtime, command, checkAccess, turn) {
     const retired = await recoverReceipt(runtime, command);
     if (retired) return retired;
   }
+  let prefetched;
+  if (workRef && !input.ghostWork && !command.sent && ['cancel', 'complete'].includes(input.action) &&
+      hasLivePeers(store, matter, workRef, command.binding)) {
+    try { prefetched = await inspect(runtime, command, workRef); }
+    catch (error) {
+      if (error instanceof UserError && error.status === 503) conflict('这项工作还关联其他进行中的事项，请先核对影响范围。');
+      throw error;
+    }
+    if (!ended.has(prefetched.status)) conflict('这项工作还关联其他进行中的事项，请先核对影响范围。');
+  }
   const plan = await planChange(runtime, command, found, turn);
   checkScope(runtime, command, plan, checkAccess);
   if (!workRef) return finish(runtime, command, plan, { state: input.action === 'pause' ? 'paused' : 'done' });
-  const info = await inspect(runtime, command, workRef);
+  const info = prefetched ?? await inspect(runtime, command, workRef);
   if (['cancel','complete'].includes(input.action) && !input.ghostWork) {
     for (const other of matter.workRefs) {
       if (other !== workRef && !ended.has((await inspect(runtime, command, other)).status))

@@ -372,7 +372,7 @@ export class OrganizationGateway {
       AND ticket_id=? AND assignment_id=?`).get(command.workRef, command.id, execution.ticketId, execution.assignmentId);
     return row && JSON.parse(row.files);
   }
-  rememberWork(workRef, owner, conversationId, title = '', receivedAt = '', artifacts, inheritedArtifactCount) {
+  rememberWork(workRef, owner, conversationId, title = '', receivedAt = '', artifacts, inheritedArtifactCount, preserveCached = false) {
     const old = this.work(workRef);
     if (old && (old.owner !== owner || old.conversation_id !== conversationId)) throw new Error('Task ownership cannot change');
     const changed = !old || title !== '' && old.title !== title || receivedAt !== '' && old.received_at !== receivedAt;
@@ -380,10 +380,10 @@ export class OrganizationGateway {
       title=CASE WHEN excluded.title='' THEN works.title ELSE excluded.title END,
       received_at=CASE WHEN excluded.received_at='' THEN works.received_at ELSE excluded.received_at END`)
       .run(workRef, owner, conversationId, title, receivedAt);
-    const artifactsChanged = artifacts !== undefined && this.rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount);
+    const artifactsChanged = artifacts !== undefined && this.rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount, preserveCached);
     return changed || artifactsChanged;
   }
-  rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount) {
+  rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount, preserveCached = false) {
     if (!Array.isArray(artifacts) || artifacts.some(item => {
       if (!item || typeof item.title !== 'string' || typeof item.url !== 'string' || item.downloadUrl !== `${item.url}?download=1` || /[?#]/.test(item.url)) return true;
       const instanceId = item.instanceId ?? owner;
@@ -403,6 +403,18 @@ export class OrganizationGateway {
     }
     if (!Number.isSafeInteger(inheritedArtifactCount) || inheritedArtifactCount < 0 || inheritedArtifactCount > artifacts.length) {
       throw new Error('Invalid inherited artifact boundary');
+    }
+    if (preserveCached === true) {
+      const snapshot = this.db.prepare('SELECT * FROM artifact_snapshots WHERE work_ref=?').get(workRef);
+      const cached = snapshot ? JSON.parse(snapshot.value) : null;
+      const cachedInherited = cached ? cached.slice(0, snapshot.inherited_count) : this.inheritedArtifactsFor(workRef);
+      const cachedOwn = cached ? cached.slice(snapshot.inherited_count) : this.ownArtifactsFor(workRef);
+      const inherited = [...new Map([...cachedInherited, ...artifacts.slice(0, inheritedArtifactCount)].map(item => [item.url, item])).values()];
+      const inheritedUrls = new Set(inherited.map(item => item.url));
+      const own = [...new Map([...cachedOwn, ...artifacts.slice(inheritedArtifactCount)].map(item => [item.url, item])).values()]
+        .filter(item => !inheritedUrls.has(item.url));
+      artifacts = [...inherited, ...own];
+      inheritedArtifactCount = inherited.length;
     }
     const value = JSON.stringify(artifacts);
     if (this.db.prepare('SELECT 1 FROM artifact_snapshots WHERE work_ref=? AND inherited_count=? AND value=?')
@@ -456,10 +468,10 @@ export class OrganizationGateway {
     const old = this.work(projection.workRef);
     if (!old || old.owner !== owner) throw new Error('Task projection has no durable owner');
     this.rememberWork(projection.workRef, owner, old.conversation_id, projection.title ?? '', projection.receivedAt ?? '');
-    const { inheritedArtifactCount, matterIds: _untrusted, ...visible } = projection;
+    const { inheritedArtifactCount, artifactsPreserved, matterIds: _untrusted, ...visible } = projection;
     if (projection.workerDecisions?.length) this.onWorkerDecisions?.(projection.workRef, old.conversation_id, projection.workerDecisions);
     Object.assign(visible, this.projectedMatterIds(projection.workRef, old));
-    if (projection.artifacts !== undefined) this.rememberArtifacts(projection.workRef, owner, projection.artifacts, inheritedArtifactCount);
+    if (projection.artifacts !== undefined) this.rememberArtifacts(projection.workRef, owner, projection.artifacts, inheritedArtifactCount, artifactsPreserved === true);
     const effectiveArtifacts = this.artifactsFor(projection.workRef);
     if (projection.targetToken) this.db.prepare('INSERT OR IGNORE INTO targets VALUES (?,?)').run(projection.targetToken, projection.workRef);
     this.rememberQuestion(projection.workRef, projection.question?.id ?? null);
@@ -838,7 +850,8 @@ export class OrganizationGateway {
       if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.nextCursor) || page.nextCursor < Number(conversation.cursor)) throw new Error('Invalid organization feedback page');
       for (const work of page.works ?? []) {
         if (work.conversationId !== conversation.id) throw new Error('Organization feedback conversation mismatch');
-        if (this.rememberWork(work.workRef, 'root', work.conversationId, work.title, work.receivedAt, work.artifacts, work.inheritedArtifactCount)) changed = true;
+        if (this.rememberWork(work.workRef, 'root', work.conversationId, work.title, work.receivedAt,
+          work.artifacts, work.inheritedArtifactCount, work.artifactsPreserved === true)) changed = true;
         if (work.workerDecisions?.length) this.onWorkerDecisions?.(work.workRef, work.conversationId, work.workerDecisions);
       }
       for (const item of page.items) {
