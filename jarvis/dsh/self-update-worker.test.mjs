@@ -1160,3 +1160,45 @@ for (const kind of ['root', 'child']) {
     }
   });
 }
+
+test('runUpdateTransaction default releaseTimeoutMs tolerates slow releasing above 30s and explicit verifyTimeoutMs caps releasing', async t => {
+  for (const scenario of ['recovers at 45s', 'times out after 180s', 'explicit verifyTimeoutMs caps release']) {
+    const f = fixture(t);
+    const { verifyTimeoutMs: _omit, ...baseDeps } = f.deps;
+    let time = 0, releaseStartedAt;
+    const tx = f.queue();
+    const result = await runUpdateTransaction(f.home, tx.id, {
+      ...baseDeps,
+      ...(scenario === 'explicit verifyTimeoutMs caps release' ? { verifyTimeoutMs: 3000 } : {}),
+      minSoakMs: 0, pollMs: 500, now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async (url, opts) => {
+        const res = await f.deps.fetchImpl(url, opts);
+        if (!url.endsWith('/api/health')) return res;
+        const health = await res.json();
+        const phase = f.getTx().phase;
+        if (phase === 'releasing') {
+          releaseStartedAt ??= time;
+          const elapsed = time - releaseStartedAt;
+          const ready = scenario === 'recovers at 45s' && elapsed >= 45_000;
+          return Response.json({ ...health, verificationState: ready ? 'ready' : 'releasing' });
+        }
+        return Response.json({ ...health, verificationState: phase === 'rolling_back' ? 'ready' : 'verifying' });
+      },
+    });
+    assert.ok(releaseStartedAt !== undefined, scenario + ': ' + JSON.stringify({ phase: result.phase, error: result.error, result: result.result }));
+    const releasingDuration = time - releaseStartedAt;
+    if (scenario === 'recovers at 45s') {
+      assert.equal(result.phase, 'completed', result.error);
+      assert.ok(releasingDuration >= 45_000 && releasingDuration < 180_000, `Expected ~45s releasing, got ${releasingDuration}`);
+    } else if (scenario === 'times out after 180s') {
+      assert.equal(result.phase, 'rolled_back');
+      assert.equal(result.result.failedPhase, 'releasing');
+      assert.match(result.error, /验证超时/);
+      assert.ok(releasingDuration >= 180_000, `Expected >= 180s releasing timeout, got ${releasingDuration}`);
+    } else {
+      assert.equal(result.phase, 'rolled_back');
+      assert.equal(result.result.failedPhase, 'releasing');
+      assert.ok(releasingDuration >= 2000 && releasingDuration < 30_000, `Expected capped releasing timeout ~3s, got ${releasingDuration}`);
+    }
+  }
+});

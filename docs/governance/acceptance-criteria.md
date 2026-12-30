@@ -518,3 +518,13 @@ git diff --cached --quiet
 2. **在线数据只读预检与隔离克隆 `4391` 启动核实**：
    - `checkLiveHomeCompatibility` 只读扫描 `.artifacts/jarvis-dsh/home`：返回 `status: "passed"`（`root` 及其余 14 个部门零错误零告警，3 个已停止历史 TTJF 部门以脱敏告警提示）。
    - 隔离克隆副本 `4391`（`.artifacts/jarvis-rpr/home`，独立 `SUPERJARVIS_DATA_DIR=.artifacts/jarvis-rpr/hub`，复写克隆副本压缩会话头与目录名并恢复 `backup-6b8f02aa` 的 `processes.json`）在当前修复代码上启动成功（PID `59260`）：`hostPid` 匹配、`root.phase === "running"`、`root.startup.state === "ready"`、`root.error === null`、`/jarvis/api/health` HTTP `200`（`ready: true`）、`/jarvis/api/system?view=topology` HTTP `200`（`18` 个组织节点），随后安全停止且未影响在线 `4318`。
+
+### 2026-12-30 · 释放超时放宽与 v2 首次启动退回兼容专项验收（分支 `fix/self-update-release-timeout-and-v2-rollback`）
+
+1. **构建、定向与全量回归实测（最终编辑后执行 `task-4644`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - 定向回归：`R14-10`（**10/10 通过**）、`v2-self-update` 启动/Schema 退回（**2/2 通过**）、`self-update-worker` 超时策略（**1/1 通过**）。
+   - `npm run test:self-update`：**326/326 通过**（0 失败、0 跳过）。
+   - `node --test jarvis/v2-self-update.test.mjs jarvis/self-update.test.mjs jarvis/plain-language-copy.test.mjs`：**129/129 通过**（0 失败、0 跳过）。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,270` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `2d77eb9ad700fe2d3445fdb4081125bf61dfbb43927b1136b16b78b3156f9aca`）。
+2. **独立盲审签发**：Gemini Pro 三轮独立只读审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。

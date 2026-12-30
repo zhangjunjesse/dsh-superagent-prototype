@@ -833,3 +833,169 @@ for (const outcome of ['ready', 'blocked', 'missing', 'rollback also blocked']) 
     assert.equal(releaseChecks, success ? 2 : outcome === 'missing' ? 5 : 1);
   });
 }
+
+test('rollback allows deterministic pre-v2 Store schema init and backfill while rejecting later writes and attestation key rotation', t => {
+  const decisionId = 'dec-' + createHash('sha256').update(JSON.stringify([
+    'worker-decision', 'dev', 't1', 'a1', '采用流式写入', '需要低延迟',
+    JSON.stringify(['流式', '批量']), '流式', '更快', 'bench.json',
+  ])).digest('hex').slice(0, 32);
+  const workRef = 'JW-1234567890ab';
+  const legacyMatters = {
+    projects: [{ id: 'p1', name: 'SuperJarvis' }],
+    matters: [{
+      id: 'm1', title: '遗留事项', projectId: 'p1', conversationId: 'conv-1', createdAt: '2026-12-28T00:00:00Z',
+      workRefs: [workRef],
+      decisions: [{
+        id: decisionId, at: '2026-12-28T01:00:00Z', tier: 'L1', actorName: '研发部', actorRole: 'department',
+        title: '采用流式写入', situation: '需要低延迟', options: ['流式', '批量'], chosen: '流式',
+        rationale: '更快', evidence: 'bench.json', workRef,
+        producer: { instanceId: 'dev', ticketId: 't1', assignmentId: 'a1' },
+      }],
+    }],
+  };
+  const setupPreV2 = () => {
+    const h = temporary(t), { state } = profile(h);
+    const daily = join(dirname(state), 'jarvis-dsh.sqlite');
+    const store = new Store(daily);
+    const prev = store.setting('projects-matters');
+    store.db.prepare('UPDATE settings SET revision=?, value=? WHERE id=?').run(prev.revision + 1, JSON.stringify({ ...prev.value, ...legacyMatters }), 'projects-matters');
+    store.close();
+    database(daily, db => {
+      for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('settings','turns','session_binding','session_switches') AND name NOT LIKE 'sqlite_%'").all()) {
+        db.exec(`DROP TABLE "${row.name}"`);
+      }
+    });
+    createPrecisionBackup(h, 'pre-v2');
+    return { home: h, daily };
+  };
+
+  // Opening with v2 Store creates matter_attestation_key + backfills links/decisions cleanly.
+  const first = setupPreV2();
+  new Store(first.daily).close();
+  database(first.daily, db => {
+    for (const table of ['work_matter_links', 'worker_decision_events', 'matter_decisions_projection']) {
+      assert.equal(db.prepare(`SELECT count(*) AS c FROM ${table}`).get().c, 1, table);
+    }
+  });
+  restorePrecisionBackup(first.home, 'pre-v2');
+  assert.equal(database(first.daily, db => db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='matter_attestation_key'").get()), undefined);
+
+  // Extra non-deterministic decision events or deleting/modifying backfilled links/projections block rollback.
+  new Store(first.daily).close();
+  database(first.daily, db => db.exec("INSERT INTO worker_decision_events VALUES('JW-2','conv-1','d2','{\"extra\":true}')"));
+  assert.throws(() => restorePrecisionBackup(first.home, 'pre-v2'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  database(first.daily, db => db.exec("DELETE FROM worker_decision_events WHERE decision_id='d2'"));
+  database(first.daily, db => db.exec('DELETE FROM work_matter_links'));
+  assert.throws(() => restorePrecisionBackup(first.home, 'pre-v2'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+  database(first.daily, db => db.exec('DELETE FROM worker_decision_events; DELETE FROM matter_decisions_projection'));
+  new Store(first.daily).close();
+  database(first.daily, db => db.exec("UPDATE matter_decisions_projection SET instance_id='other'"));
+  assert.throws(() => restorePrecisionBackup(first.home, 'pre-v2'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Reset cleanly via Store, snapshot v2 baseline, and verify key rotation is blocked.
+  const third = setupPreV2();
+  new Store(third.daily).close();
+  createPrecisionBackup(third.home, 'v2-baseline');
+  database(third.daily, db => db.exec('UPDATE matter_attestation_key SET value=randomblob(32)'));
+  assert.throws(() => restorePrecisionBackup(third.home, 'v2-baseline'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Invalid pre-v2 matter_attestation_key (count > 1, wrong id type/value, wrong blob length, or missing table without backup settings) fails closed.
+  for (const mutation of [
+    "INSERT INTO matter_attestation_key VALUES(1, randomblob(32))",
+    "DROP TABLE matter_attestation_key; CREATE TABLE matter_attestation_key(id, value); INSERT INTO matter_attestation_key VALUES(1.0, randomblob(32))",
+    "DROP TABLE matter_attestation_key; CREATE TABLE matter_attestation_key(id, value); INSERT INTO matter_attestation_key VALUES(2, randomblob(32))",
+    "UPDATE matter_attestation_key SET value=randomblob(8) WHERE id=1",
+  ]) {
+    const kHome = setupPreV2();
+    new Store(kHome.daily).close();
+    database(kHome.daily, db => db.exec(mutation === "INSERT INTO matter_attestation_key VALUES(1, randomblob(32))"
+      ? "DROP TABLE matter_attestation_key; CREATE TABLE matter_attestation_key(id INT, value BLOB); INSERT INTO matter_attestation_key VALUES(1, randomblob(32)),(2, randomblob(32))"
+      : mutation));
+    assert.throws(() => restorePrecisionBackup(kHome.home, 'pre-v2'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' }, mutation);
+  }
+  const noSettingsHome = temporary(t), noSettingsState = profile(noSettingsHome).state;
+  const noSettingsDaily = join(dirname(noSettingsState), 'jarvis-dsh.sqlite');
+  database(noSettingsDaily, db => db.exec('CREATE TABLE turns(seq INTEGER PRIMARY KEY, id TEXT, value TEXT)'));
+  createPrecisionBackup(noSettingsHome, 'empty');
+  database(noSettingsDaily, db => {
+    db.exec('CREATE TABLE worker_decision_events(work_ref TEXT, conversation_id TEXT, decision_id TEXT, value TEXT)');
+    db.exec("INSERT INTO worker_decision_events VALUES('JW-1','c1','d1','{}')");
+  });
+  assert.throws(() => restorePrecisionBackup(noSettingsHome, 'empty'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // A dependent table write (e.g. matter_constraints) blocks pre-v2 attestation exemption too.
+  const second = setupPreV2();
+  new Store(second.daily).close();
+  database(second.daily, db => db.exec("INSERT INTO matter_constraints(matter_id,created_at,digest,value,signature) VALUES('m1','2026-12-28T00:00:00Z','d1','{}','s1')"));
+  assert.throws(() => restorePrecisionBackup(second.home, 'pre-v2'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+});
+
+test('rollback ignores native-host startup session/title events while blocking real events, malformed/NULL JSON and gateway events table edits', t => {
+  const home = temporary(t), { state } = profile(home);
+  const nativeDb = join(dirname(state), 'superjarvis/instances/root/state/native-host.sqlite');
+  const gatewayDb = join(dirname(state), 'organization-gateway.sqlite');
+  database(nativeDb, db => {
+    db.exec('CREATE TABLE events(seq INTEGER, value TEXT);');
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(1, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'turn/start' } }));
+  });
+  database(gatewayDb, db => {
+    db.exec('CREATE TABLE events(id TEXT PRIMARY KEY, semantic_key TEXT, value TEXT NOT NULL);');
+  });
+  createPrecisionBackup(home, 'before-startup');
+
+  // Native host startup records a realistic non-empty 'restored' envelope (including nested source.kind/content[].type) and 'session/title' event -> rollback succeeds.
+  database(nativeDb, db => {
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({
+      kind: 'restored',
+      sessionId: 'orch-1',
+      status: 'idle',
+      events: [
+        { kind: 'event', type: 'turn/start', source: { kind: 'user' }, content: [{ type: 'text', text: '"kind":"x","type":"y"' }] },
+        { kind: 'event', type: 'user/message', reason: { kind: 'replay' }, content: [{ type: 'output_text', text: 'ok' }] },
+      ],
+    }));
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(3, JSON.stringify({
+      kind: 'event',
+      sessionId: 'orch-1',
+      event: { type: 'session/title', data: { title: 'dsh "kind": "x", "type": "y"' } },
+    }));
+  });
+  restorePrecisionBackup(home, 'before-startup');
+  assert.equal(database(nativeDb, db => db.prepare('SELECT count(*) AS c FROM events').get().c), 1);
+
+  // Real events, missing/null kind/type, scalar/malformed JSON, duplicate JSON keys (including \uXXXX escapes), and non-integer/NULL seq all fail closed with SELF_UPDATE_NEWER_RECORDS.
+  for (const [seqVal, raw] of [
+    [2, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'user/message' } })],
+    [2, JSON.stringify({ sessionId: 'orch-1', event: { type: 'user/message' } })],
+    [2, JSON.stringify({ kind: null, sessionId: 'orch-1', event: { type: 'user/message' } })],
+    [2, JSON.stringify({ kind: 'event', sessionId: 'orch-1' })],
+    [2, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: null } })],
+    [2, '123'],
+    [2, '{bad'],
+    [2, '{"kind":"restored","sessionId":"orch-1","events":[],"kind":"event","event":{"type":"user/message"}}'],
+    [2, '{"kind":"restored","sessionId":"orch-1","events":[],"event":{"type":"session/title"},"event":{"type":"user/message"}}'],
+    [2, '{"kind":"event","sessionId":"orch-1","event":{"type":"session/title","\\u0074ype":"user/message"}}'],
+    [1.5, JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] })],
+    ['abc', JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] })],
+    [null, JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] })],
+  ]) {
+    database(nativeDb, db => {
+      db.exec("DELETE FROM events WHERE seq IS NULL OR typeof(seq) != 'integer' OR seq > 1");
+      db.prepare('INSERT INTO events VALUES(?, ?)').run(seqVal, raw);
+    });
+    assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' }, String(raw));
+  }
+
+  // Gateway events(id, semantic_key, ...) has no seq or fails native shape guard and remains strictly protected against any insert.
+  database(nativeDb, db => db.exec("DELETE FROM events WHERE seq IS NULL OR typeof(seq) != 'integer' OR seq > 1"));
+  database(gatewayDb, db => db.prepare('INSERT INTO events VALUES(?,?,?)').run('evt-1', 'sk-1', JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'session/title' } })));
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Schema mismatch between empty gateway events(id, semantic_key, value) in backup and native events(seq, value) startup-only row in live fails closed.
+  database(gatewayDb, db => {
+    db.exec('DROP TABLE events; CREATE TABLE events(seq INTEGER PRIMARY KEY, value TEXT NOT NULL);');
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(1, JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] }));
+  });
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+});
