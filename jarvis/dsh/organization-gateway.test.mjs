@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { GatewayLedger, GatewayPump, GatewayService, commandId } from '../../lib/jarvis-gateway.js';
+import { GatewayLedger, GatewayPump, GatewayService, commandId, key } from '../../lib/jarvis-gateway.js';
+import { Store } from '../store.mjs';
+import { matterRequirements } from '../projects-matters.mjs';
+import { controlMatter } from './matter-control.mjs';
+import { ExternalOperationLedger } from '../workspace-hub/repo-registry.mjs';
 import { ProcessRuntime } from '../../lib/process-runtime.js';
 import { ProcessManager } from '../process-runtime/manager.mjs';
 import { OrganizationGateway } from './organization-gateway.mjs';
@@ -15,6 +20,25 @@ import { controlledNativeFactory, reviewDelegatedResult } from '../process-runti
 const origin = (id = 'daily-user-1', text = 'Read marker.txt only.', selection = {}) => ({ conversationId: 'daily-conversation',
   userMessageId: id, text, at: '2026-11-16T10:00:00.000Z', source: 'user', ...selection });
 const request = (value = origin()) => ({ operation: 'new', request: { quote: value.text, summary: 'Read marker' } });
+
+// ControlledNative forwards the invocation in assignmentId. Use the same
+// owner-issued sequence and attribution as NativeHost for each Router call.
+function scopedNativeFactory(run) {
+  return controlledNativeFactory(turn => {
+    const { policy, text } = turn;
+    if (policy.role === 'orchestrator' && turn.sessionId.startsWith('router/')) {
+      const input = JSON.parse(text);
+      assert.ok(Number.isSafeInteger(policy.routerRequestSeq) && policy.routerRequestSeq > 0);
+      assert.ok(policy.routerRequestId);
+      assert.equal(input.routerRequestSeq, policy.routerRequestSeq);
+      assert.deepEqual(input.attribution, policy.attribution);
+      const token = 'router-request:' + policy.routerRequestSeq;
+      if (policy.assignmentId !== undefined) assert.equal(policy.assignmentId, token);
+      policy.assignmentId = token;
+    }
+    return run(turn);
+  });
+}
 
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'organization-gateway-'));
@@ -125,7 +149,9 @@ test('research files follow the last reference without exposing other matter fil
   const identity = { conversationId: source.conversationId, dshSessionId: source.sessionId, generation: 0 };
   const user = { ...identity, id: source.userMessageId, gatewayReceipts: [first] };
   const notice = { ...identity, id: 'notification:mixed', source: 'gateway', workRefs: [first, second], researchArtifactUrls: [urls[1]] };
-  const view = turns => JarvisGateway.prototype.viewTurns.call({ service: () => bridge }, turns, new Map());
+  const store = new Store(join(f.directory, 'daily.sqlite'));
+  f.beforeCleanup.push(() => store.close());
+  const view = turns => JarvisGateway.prototype.viewTurns.call({ runtime: { store }, service: () => bridge }, turns, new Map());
   assert.deepEqual(view([user])[0].researchArtifactUrls, [urls[0]]);
   const [original, result] = view([user, notice]);
   assert.equal(original.artifacts, undefined);
@@ -137,6 +163,97 @@ test('research files follow the last reference without exposing other matter fil
   }
   bridge.db.prepare('UPDATE research_requests SET received_at=NULL WHERE work_ref=?').run(first.workRef);
   assert.equal(view([notice])[0].researchArtifactUrls, undefined);
+});
+
+test('import and query project every same-conversation matter and producer decision atomically', async t => {
+  const f = fixture(t), store = new Store(join(f.directory, 'daily.sqlite'));
+  const { conversationId } = store.initializeSessionBinding();
+  const workRef = 'JW-shared', at = origin().at;
+  const matters = ['alpha', 'beta', 'foreign'].map(id => ({ id, title: id, status: 'active', activeWorkRef: workRef,
+    createdAt: at, conversationId: id === 'foreign' ? 'other' : conversationId, workRefs: [workRef] }));
+  store.save('projects-matters', 0, { matters, projects: [], trash: [] });
+  const decision = { tier: 'L1', instanceId: 'studio', ticketId: 'child', assignmentId: 'department', actorRole: 'department',
+    actorName: '研发部', at, title: '核对版本', situation: '存在多份材料', options: ['逐一检查', '等待'], chosen: '逐一检查',
+    rationale: '确认是否一致', evidence: 'report' };
+  decision.id = 'dec-' + key('worker-decision', decision.instanceId, decision.ticketId, decision.assignmentId,
+    decision.title, decision.situation, JSON.stringify(decision.options), decision.chosen, decision.rationale, decision.evidence);
+  const projection = { conversationId, workRef, receivedAt: at, title: 'Check reports', matterIds: ['foreign'], workerDecisions: [decision] };
+  f.manager.workspaceRuntime = { store };
+  f.manager.gateway = async (_id, input) => input.operation === 'events'
+    ? { works: [projection], items: [], nextCursor: 1 } : projection;
+  const adapter = new JarvisGateway({ store, ctx: {} });
+  adapter.connectOrganization(f.manager, join(f.directory, 'adapter.sqlite'));
+  const gateway = adapter.organization;
+  f.beforeCleanup.push(() => gateway.close(), () => store.close());
+  store.db.exec(`CREATE TRIGGER fail_projection BEFORE INSERT ON matter_decisions_projection
+    WHEN NEW.matter_id='beta' BEGIN SELECT RAISE(ABORT,'failed second insert'); END;`);
+  await assert.rejects(gateway.sync(), /failed second insert/);
+  assert.equal(gateway.db.prepare('SELECT cursor FROM conversations').get().cursor, 0);
+  assert.deepEqual(store.matterDecisions('alpha'), []);
+  store.db.exec('DROP TRIGGER fail_projection');
+  await gateway.sync();
+  assert.deepEqual((await gateway.get(workRef)).matterIds, ['alpha', 'beta']);
+  assert.deepEqual((await gateway.query({ operation: 'search' })).items[0].matterIds, ['alpha', 'beta']);
+  for (const id of ['alpha', 'beta']) assert.deepEqual(store.matterDecisions(id).map(row => row.id), [decision.id]);
+  assert.deepEqual(store.matterDecisions('foreign'), []);
+  gateway.connectManager(undefined);
+  assert.deepEqual(gateway.rememberProjection('root', { workRef }).matterIds, ['alpha', 'beta']);
+  gateway.rememberWork('JW-elsewhere', 'root', 'other');
+  assert.equal(gateway.rememberProjection('root', { workRef: 'JW-elsewhere', matterIds: ['foreign'] }).matterIds, undefined);
+});
+
+test('direct resume pins the predecessor project from its outbox and refuses a changed request or department', async t => {
+  const f = fixture(t), store = new Store(join(f.directory, 'daily.sqlite'));
+  const { conversationId } = store.initializeSessionBinding(), workRef = 'JW-before';
+  const project = { id: 'site', name: 'Site', mode: 'sj', defaultOrgId: 'studio' };
+  const matter = { id: 'page', projectId: project.id, title: 'Page', targetMilestone: '交互 Demo', createdAt: origin().at,
+    conversationId, status: 'paused', workRefs: [workRef], activeWorkRef: workRef };
+  store.save('projects-matters', 0, { projects: [project], matters: [matter], trash: [] });
+  const agent = { id: 'main' }, bindings = new Map([[agent.id, { agent, role: 'orchestrator' }]]);
+  const target = { instanceId: 'studio', tools: ['read'] }, child = { config: { allowedParents: ['root'] } };
+  const instances = new Map([['root', { config: { delegationTargets: [target] }, native: { bindings } }], ['studio', child]]);
+  let submitted, route, calls = 0;
+  const manager = { instances, workspaceRuntime: { store },
+    ctx: { on(name, callback) {
+      assert.equal(name, 'tools/pre-execute');
+      route = callback;
+      return () => { route = undefined; };
+    } },
+    gateway(owner, request) {
+      assert.equal(owner, 'root');
+      if (request.operation === 'query') return { status: 'stopped', workRef, canSubmit: false };
+      calls++;
+      submitted = request;
+      return { status: 'queued', commandId: commandId(bridge.rootIdentity, request.origin), workRef: 'JW-after',
+        receivedAt: request.origin.at, predecessorWorkRef: workRef };
+    } };
+  const bridge = new OrganizationGateway({ dataFile: join(f.directory, 'direct.sqlite'), manager,
+    legacy: () => undefined, binding: () => store.sessionBinding() });
+  f.beforeCleanup.push(() => bridge.close(), () => store.close());
+  bridge.rememberWork(workRef, 'root', conversationId);
+  const runtime = { store, allowed: () => true, gateway: { service: () => bridge },
+    externalOperationLedger: new ExternalOperationLedger(store.db) };
+  const result = await controlMatter(runtime, { requestId: 'resume-click', action: 'resume', workRef, matterId: matter.id, revision: 1 });
+  assert.equal(result.workRef, 'JW-after');
+  assert.equal(calls, 1);
+  assert.equal(submitted.origin.userMessageId, 'matter-control:resume-click');
+  assert.equal(store.turn(submitted.origin.userMessageId), null);
+  assert.equal(submitted.origin.userContext.tags.at(-1).kind, 'project_assignment');
+  assert.equal(bridge.routeRootProjectDelegation(submitted.origin), undefined, 'completed control cannot authorize a new submission');
+  const trigger_id = 'jarvis:' + commandId(bridge.rootIdentity, submitted.origin);
+  const execution = { name: 'orchestrator_eval_decide', arguments: { decision: 'accept', trigger_id }, agent };
+  const proceed = () => ({ kind: 'allow' });
+  assert.equal(route(execution, proceed).kind, 'allow');
+  assert.equal(execution.arguments.target_instance_id, 'studio');
+  const other = { ...execution, agent: { id: agent.id }, arguments: { decision: 'accept', trigger_id } };
+  route(other, proceed);
+  assert.equal(other.arguments.target_instance_id, undefined);
+  child.config.allowedParents = [];
+  assert.equal(route(execution, proceed).kind, 'deny');
+  assert.equal((await bridge.submit(submitted.input, { ...submitted.origin, text: submitted.origin.text + ' changed' })).status, 'conflict');
+  assert.equal(calls, 1);
+  await bridge.close();
+  assert.equal(route, undefined);
 });
 
 test('stopped or uncertain organization submission never falls back to the old GitHub task engine', async t => {
@@ -487,7 +604,7 @@ test('real child Gateway executes in the configured root engine and imports its 
   const workspace = join(runtimeRoot, 'root', 'work'); mkdirSync(workspace, { recursive: true });
   writeFileSync(join(workspace, 'marker.txt'), 'configured-root-marker');
   const executions = [];
-  const controlled = controlledNativeFactory(async ({ policy, text, tool }) => {
+  const controlled = scopedNativeFactory(async ({ policy, text, tool }) => {
     if (!text.startsWith('{')) return;
     const input = JSON.parse(text);
     if (policy.role === 'orchestrator') {
@@ -556,6 +673,126 @@ test('real child Gateway executes in the configured root engine and imports its 
   assert.deepEqual(controlled.errors, []);
 });
 
+test('a verified project pins the DSH root route and stopping its sole root ticket stops the real department', { timeout: 30000 }, async t => {
+  const f = fixture(t), rootDir = join(f.directory, 'project-owner');
+  mkdirSync(rootDir);
+  const load = createRequire(process.env.JARVIS_DSH_PACKAGE ? join(process.env.JARVIS_DSH_PACKAGE, 'package.json') : import.meta.url);
+  const { Context } = load('@deepseek-ai/cordis'), { createScope } = load('@deepseek-ai/dsh-scope');
+  const { ToolRuntime } = load('@deepseek-ai/dsh-tools'), { SystemPrompt } = load('@deepseek-ai/dsh-system-prompt');
+  const ctx = new Context();
+  new SystemPrompt(ctx, {});
+  new ToolRuntime(ctx, { mode: 'native' });
+  const store = new Store(join(f.directory, 'projects.sqlite'));
+  const { conversationId, dshSessionId, generation } = store.initializeSessionBinding();
+  const project = { id: 'website', name: 'Site', mode: 'sj', defaultOrgId: 'studio' };
+  const matter = { id: 'page', projectId: project.id, title: 'Read marker', scope: 'Read the marker file.',
+    acceptanceCriteria: 'Quote the marker.', targetMilestone: 'demo_only', createdAt: origin().at,
+    conversationId, status: 'active', workRefs: [] };
+  store.save('projects-matters', 0, { projects: [project], matters: [matter], trash: [] });
+  const requirements = matterRequirements(matter, project);
+  const turn = origin('trusted-project', 'Read the marker file.', { conversationId, generation, sessionId: dshSessionId,
+    userContext: { requirements } });
+  store.addTurn({ id: turn.userMessageId, conversationId, generation, dshSessionId, source: 'user', status: 'streaming',
+    createdAt: turn.at, user: turn.text, contextTagIds: ['matter:page'] });
+  const bindings = new Map(), workers = [], decisions = [], requests = [];
+  const controlled = scopedNativeFactory(async ({ config, sessionId, policy, text, tool }) => {
+    if (!text.startsWith('{')) return;
+    const input = JSON.parse(text);
+    requests.push([config.instanceId, sessionId, input.kind, input.dispatch?.operation]);
+    if (policy.role === 'worker' && input.ticket_id) {
+      workers.push(config.instanceId);
+      await tool('orchestrator_report', { state: 'blocked', summary: 'Waiting for follow-up.', human_action: 'Which marker file should I read?' });
+      return;
+    }
+    if (input.kind !== 'candidate') return;
+    if (input.dispatch?.operation === 'stop') {
+      const reply = await tool('orchestrator_route', { decisions: [{ kind: 'stop', trigger_id: input.trigger_id, ticket_id: input.dispatch.target_ticket_id }] });
+      assert.equal(reply.results[0].decision, 'stop', JSON.stringify(reply));
+      return;
+    }
+    const item = { kind: 'accept', trigger_id: input.trigger_id, title: 'Read marker',
+      worktree_name: 'verify-marker', acknowledgement: 'Checking the requested marker.' };
+    if (config.instanceId !== 'root') return tool('orchestrator_route', { decisions: [item] });
+    // Run the real installed tool middleware and pass its decision back through
+    // the controlled native transport to the real root Engine.
+    const agent = { id: sessionId }, scope = createScope(ctx, agent);
+    agent.ctx = scope.ctx;
+    bindings.set(sessionId, { agent, role: policy.role, policy });
+    try {
+      scope.ctx.tools.register({ name: 'orchestrator_route', description: 'Route the verified request', parameters: {},
+        output: { schema: { type: 'object', additionalProperties: true }, render: (_args, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+        execute: async args => { decisions.push(args.decisions[0]); return tool('orchestrator_route', args); } });
+      const accept = decision => ctx.tools.execute({ name: 'orchestrator_route', arguments: { decisions: [decision] },
+        agent, signal: new AbortController().signal, callId: 'call-' + decisions.length });
+      assert.equal((await accept({ ...item, target_instance_id: 'another' })).isError, true);
+      const reply = await accept(item);
+      assert.equal(reply.value?.results[0].decision, 'accept', JSON.stringify(reply));
+      assert.equal(item.target_instance_id, undefined);
+    } finally { bindings.delete(sessionId); await scope.dispose(); }
+  });
+  const manager = new ProcessManager(ctx, { rootDir, instances: ['root', 'studio'].map(instanceId => ({
+    instanceId, organizationName: instanceId, stateDir: join(rootDir, instanceId, 'state'), workspace: join(rootDir, instanceId, 'work'),
+    model: { provider: 'controlled', model: 'controlled' }, workerTools: ['read'], maxWorkers: 1,
+    ...(instanceId === 'root' ? { children: ['studio'] } : { parents: ['root'] }),
+  })) }, {
+    nativeFactory: (...args) => ({ ...controlled.factory(...args), bindings }),
+    taskMaterials: () => ({ requirements: [], facts: [] }),
+    bridgeFactory: (_config, tool) => ({
+      async run(input) {
+        assert.ok(input.sessionKey.startsWith('delegation:'));
+        await tool({ ...input, name: 'delegation_prepare', args: { summary: 'Read the requested marker.' } });
+        return { status: 'complete', text: 'Prepared' };
+      }, cancel: async () => {}, close: async () => {},
+    }),
+  });
+  manager.workspaceRuntime = { store };
+  const open = () => new OrganizationGateway({ dataFile: join(rootDir, 'bridge.sqlite'), manager,
+    legacy: () => undefined, binding: () => store.sessionBinding() });
+  let gateway = open();
+  f.beforeCleanup.push(() => manager.close(), () => gateway.close(), () => store.close(), () => ctx.fiber.dispose());
+  await manager.start('root'); await manager.start('studio');
+  assert.equal(gateway.routeRootProjectDelegation({ ...turn, conversationId: 'elsewhere' }), undefined);
+  assert.equal(gateway.routeRootProjectDelegation({ ...turn, userMessageId: 'not-user-selected' }), undefined);
+  const submit = await gateway.submit(request(turn), turn);
+  assert.equal(submit.status, 'queued', JSON.stringify(submit));
+  const waitFor = async (read, done) => {
+    const end = Date.now() + 8500;
+    do {
+      assert.deepEqual(controlled.errors, []);
+      const value = await read();
+      if (done(value)) return value;
+      await delay(30);
+    } while (Date.now() < end);
+    assert.fail('The root and studio did not settle: ' + JSON.stringify(requests) + JSON.stringify(await read()).slice(0, 750));
+  };
+  const parent = await waitFor(() => manager.state('root'), state => state.delegations.outgoing[0]?.question);
+  assert.equal(parent.tickets.length, 1);
+  assert.equal(parent.delegations.outgoing.length, 1);
+  const child = parent.delegations.outgoing[0];
+  assert.equal(child.request.parentTicketId, parent.tickets[0].id);
+  assert.equal(child.request.targetInstanceId, project.defaultOrgId);
+  assert.deepEqual(child.request.taskContext.source.userContext.requirements, requirements);
+  assert.equal(child.request.taskContext.source.userContext.tags.at(-1).kind, 'project_assignment');
+  assert.equal(child.request.taskContext.source.origin.userMessageId, turn.userMessageId);
+  assert.deepEqual(workers, ['studio']);
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].target_instance_id, project.defaultOrgId);
+  await gateway.close();
+  gateway = open();
+  const replay = await gateway.submit(request(turn), turn);
+  assert.equal(replay.status, 'replayed'); assert.equal(replay.workRef, submit.workRef);
+  assert.equal(gateway.work(submit.workRef).owner, 'root');
+  assert.equal(gateway.db.prepare('SELECT target_id FROM root_project_delegations WHERE work_ref=?').get(submit.workRef).target_id, 'studio');
+  const query = () => gateway.get(submit.workRef);
+  const work = await waitFor(query, result => result.targetToken);
+  const stop = origin('stop-project', 'Stop the marker task.', { selectedWorkRef: submit.workRef, conversationId, generation, sessionId: dshSessionId });
+  assert.equal((await gateway.submit({ operation: 'stop', targetToken: work.targetToken, request: request(stop).request }, stop)).status, 'queued');
+  await waitFor(query, result => result.status === 'stopped');
+  assert.equal((await manager.state('root')).delegations.outgoing[0].snapshot.executionStopped, true);
+  assert.equal((await manager.state('studio')).tickets.find(ticket => ticket.id === child.snapshot.ticketId).ended.outcome, 'stopped');
+  assert.deepEqual(controlled.errors, []);
+});
+
 for (const distinctSummary of [true, false]) {
   const name = distinctSummary
     ? 'real parent and child processes return verified child deliverables without relying on a model link'
@@ -576,7 +813,7 @@ async function verifyChildDelivery(t, distinctSummary) {
   };
   const f = fixture(t), rootDir = join(f.directory, 'delegated-runtime'); mkdirSync(rootDir);
   const executions = [], paths = new Map();
-  const controlled = controlledNativeFactory(async ({ config, policy, text, tool }) => {
+  const controlled = scopedNativeFactory(async ({ config, policy, text, tool }) => {
     if (!text.startsWith('{')) return;
     const input = JSON.parse(text);
     if (policy.role === 'orchestrator') {
@@ -684,7 +921,7 @@ async function verifyChildDelivery(t, distinctSummary) {
 
 test('native messages over 20k retain their full trusted origin while submitting a bounded quote', { timeout: 10000 }, async t => {
   const f = fixture(t), rootDir = join(f.directory, 'long-origin'); mkdirSync(rootDir);
-  const controlled = controlledNativeFactory(async ({ policy, text, tool }) => {
+  const controlled = scopedNativeFactory(async ({ policy, text, tool }) => {
     if (policy.role !== 'orchestrator' || !text.startsWith('{')) return;
     const input = JSON.parse(text); if (input.kind !== 'candidate') return;
     await tool('orchestrator_route', { decisions: [{ kind: 'ignore', trigger_id: input.trigger_id, reason: 'Input-boundary test' }] });

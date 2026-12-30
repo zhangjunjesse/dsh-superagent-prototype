@@ -471,8 +471,24 @@ export interface Ticket {
  * closed. `followsDone` holds once no Thread of its own is open, or, when the ticket has no `own` Thread, once every followed
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
-export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
-export interface Execution { name: string; directory: string; assignment: string }
+export interface Follow {
+  thread: string
+  own: boolean
+  /** Identity verified when the PR was bound, independent of the next checkout or account change. */
+  repoId?: string
+  repository?: string
+  verifiedAuthor?: string
+  closed?: { at: string; outcome: 'merged' | 'closed' }
+}
+export interface Execution {
+  name: string
+  directory: string
+  assignment: string
+  /** Short branch names selected by the host for this ticket's mounted repositories. */
+  taskBranches?: string[]
+  /** Host-confirmed repository and GitHub account for each mounted task or PR branch. */
+  taskBranchBindings?: Array<{ repoId: string; repository?: string; branch: string; login?: string }>
+}
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended' | 'cancellation'>): boolean => !ticket.ended && !ticket.cancellation

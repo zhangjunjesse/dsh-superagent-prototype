@@ -8,6 +8,11 @@
   const frame = window.frameElement;
   const roles = new Map([['jarvis', '贾维斯'], ['router', '任务分派'], ['worker', '执行助手'], ['gateway', '任务转发'], ['runtime', '运行服务'], ['system', '系统']]);
   const levels = new Map([['info', '信息'], ['warn', '警告'], ['error', '错误'], ['debug', '调试']]);
+  const recoveryLabels = new Map([['recovered', '已自动恢复'], ['superseded', '已被新进展覆盖'],
+    ['awaiting_human', '等你处理'], ['unresolved', '待排查异常']]);
+  const recoveryLabel = error => recoveryLabels.get(error.recoveryState) || (error.recovered ? '已自动恢复' : '未恢复');
+  const allocationLabels = new Map([['exclusive', '单张工单独占'], ['shared', '多张工单共用'],
+    ['unattributed', '未绑定具体事项的公共调用'], ['unverified', '用量待核实']]);
   const sourceLabels = { ready: '已接入', partial: '部分记录', unavailable: '暂不可用' };
   const filters = { organization: '', role: '', level: '', q: '', trace: '', mode: 'key' };
   const usageMode = () => filters.mode === 'usage';
@@ -35,6 +40,14 @@
     if (value !== undefined) element.textContent = String(value ?? '');
     return element;
   };
+  const allocation = node('select');
+  allocation.id = 'logs-usage-allocation';
+  allocation.name = 'allocation';
+  allocation.append(new Option('全部用量', ''));
+  for (const [value, label] of allocationLabels) allocation.append(new Option(label, value));
+  const allocationFilter = node('label', '', '用量归属');
+  allocationFilter.append(allocation);
+  stage.parentNode.after(allocationFilter);
   const dateText = value => {
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? String(value || '时间未提供') : date.toLocaleString('zh-CN', { hour12: false });
@@ -236,7 +249,7 @@
     const container = byId('logs-quick-filters');
     if (container) {
       const activeAny = Boolean(filters.q || filters.organization || filters.role || filters.level || filters.trace ||
-        usageMode() && (stage.value || minTokens || drill));
+        usageMode() && (stage.value || allocation.value || minTokens || drill));
       for (const chip of container.querySelectorAll('[data-quick-filter]')) {
         const spec = chip.dataset.quickFilter;
         let pressed = false;
@@ -261,6 +274,7 @@
     if (usageMode()) {
       leaveDrill();
       stage.value = '';
+      allocation.value = '';
       setThreshold('');
     }
     if (routeTrace(location.hash)) history.replaceState(null, '', '#logs');
@@ -516,6 +530,16 @@
     if (summary.unverifiedRequests > 0) notes.push(`${fmt(summary.unverifiedRequests)} 次请求用量待核实`);
     if (summary.sharedRequests > 0) notes.push(sharedLabel(summary.sharedRequests, true));
     if (notes.length) row.append(node('span', 'logs-usage-notice', notes.join(' · ')));
+    if (summary.allocations) {
+      const groups = node('div', 'logs-allocation-totals');
+      for (const [kind, label] of allocationLabels) {
+        const usage = summary.allocations[kind];
+        if (!usage || !isCount(usage.requests)) continue;
+        const amount = isCount(usage.totalTokens) && kind !== 'unverified' ? ' · ' + fmt(usage.totalTokens) + ' Token' : '';
+        groups.append(node('span', '', label + ' ' + fmt(usage.requests) + ' 次' + amount));
+      }
+      row.append(groups);
+    }
     return row;
   }
   function usageRow(item, maximum) {
@@ -532,7 +556,7 @@
     const action = item.scope ? '查看请求' : button.disabled ? '暂无原始记录' : '查看原始记录';
     heading.append(node('strong', 'logs-event-title', title), node('span', 'logs-usage-action', action));
     const meta = node('span', 'logs-event-meta');
-    for (const label of [item.organizationName, stageLabels.get(item.stage), item.model]) {
+    for (const label of [item.organizationName, stageLabels.get(item.stage), item.model, allocationLabels.get(item.allocation)]) {
       if (label && label !== title) meta.append(node('span', '', label));
     }
     if (item.latestAt) {
@@ -585,7 +609,7 @@
   function renderList() {
     if (usageMode()) { renderUsageList(); renderControls(); return; }
     const visibleItems = computeVisibleItems();
-    const surface = JSON.stringify([selectedId, supportsModes, filters.mode, Boolean(filters.q), visibleItems.map(item => [item.id, item.at, item.organizationName, item.organizationId, item.role, item.level, item.event, item.title, item.summary, item.commandPreview, pairedCallId(item), item.pairedCall?.preview, item.pairedCall?.durationMs, item.modelUsage, historyLabel(item)])]);
+    const surface = JSON.stringify([selectedId, supportsModes, filters.mode, Boolean(filters.q), visibleItems.map(item => [item.id, item.at, item.organizationName, item.organizationId, item.role, item.level, item.event, item.title, item.summary, item.commandPreview, pairedCallId(item), item.pairedCall?.preview, item.pairedCall?.durationMs, item.modelUsage, historyLabel(item), item.recoveryState, item.refs?.attribution])]);
     if (surface === renderedList) { renderControls(); return; }
     renderedList = surface;
     const focusedId = document.activeElement?.closest('[data-log-id]')?.dataset.logId;
@@ -603,6 +627,13 @@
         meta.append(node('span', 'logs-dur', durationLabel(item.pairedCall.durationMs)));
       }
       if (historyLabel(item)) meta.append(node('span', 'logs-history', historyLabel(item)));
+      if (recoveryLabels.has(item.recoveryState)) {
+        const state = node('span', 'logs-recovery', recoveryLabel(item));
+        state.dataset.recovery = item.recoveryState;
+        meta.append(state);
+      }
+      if (item.refs?.attribution?.workRef) meta.append(node('span', '', '工单 ' + item.refs.attribution.workRef));
+      else if (item.attributionBucket === 'unattributed') meta.append(node('span', '', allocationLabels.get(item.attributionBucket)));
       appendModelUsage(meta, item.modelUsage);
 
       const mainLine = node('span', 'logs-event-main');
@@ -678,7 +709,7 @@
   function usageQuery(cursor) {
     const { organization, role, level, q, trace } = filters;
     const query = new URLSearchParams({ groupBy: groupBy.value, sort: sort.value, limit: '50' });
-    const params = { organization, role, level, q, trace, minTokens, stage: stage.value, ...drill?.scope, cursor };
+    const params = { organization, role, level, q, trace, minTokens, stage: stage.value, allocation: allocation.value, ...drill?.scope, cursor };
     for (const [key, value] of Object.entries(params)) {
       if (value !== '' && value != null) query.set(key, String(value));
     }
@@ -705,11 +736,12 @@
     // Incomplete groups can open their latest event, never a broader request query.
     const rows = value.items.map(item => {
       const scope = usageScope(item);
-      return { ...item, scope, id: scope ? undefined : item.latestId ?? undefined };
+      return { ...item, scope, allocation: item.allocation ?? value.allocationByEntry?.[item.latestId],
+        id: scope ? undefined : item.latestId ?? undefined };
     });
     const combined = cursor !== null ? [...items, ...rows] : rows;
     items = [...new Map(combined.map(item => [item.key, item])).values()];
-    usageSummary = value.summary;
+    usageSummary = { ...value.summary, allocations: value.allocations };
     statsVersion = value.statsVersion;
     nextCursor = value.nextCursor;
     total = value.total;
@@ -738,16 +770,53 @@
     const verified = segment && requests == null ? tokens > 0 : isCount(requests) && requests > 0;
     return verified && isCount(tokens) ? `已核实 ${fmt(tokens)} Token` : '未提供用量';
   }
+  const clockLabels = new Map([['modelMs', '模型思考'], ['toolMs', '工具执行'], ['handoffWaitMs', '交接等待'],
+    ['slotWaitMs', '等工作目录'], ['waitingMaterialsMs', '等资料'], ['waitingChildrenMs', '等待下级'],
+    ['waitingHumanMs', '等你回复或确认'], ['intakeMs', '接单理解'], ['routingMs', '分派决策'],
+    ['reviewMs', '结果审核'], ['executingMs', '其他执行时间'], ['idleMs', '空闲'], ['unclassifiedMs', '时间记录不全']]);
+  const legend = timeline.querySelector('.logs-tl-legend');
+  const stages = [['intake','接单理解'], ['route','分派决策'], ['review','结果审核'], ['work','动手执行'],
+    ['wait_children','等待下级'], ['waiting_slot_or_material','等工作目录或资料'], ['waiting_human','等你回复或确认'], ['idle','空闲']];
+  if (legend) {
+    const extras = [...legend.children].filter(item => item.querySelector('[data-swatch="error"], [data-swatch="artifact"]'));
+    legend.replaceChildren(...stages.map(([kind,label]) => {
+      const item = node('li'), swatch = node('i', 'logs-tl-swatch');
+      swatch.dataset.swatch = kind;
+      swatch.setAttribute('aria-hidden', 'true');
+      item.append(swatch, label);
+      return item;
+    }), ...extras);
+  }
+  function working(segment) {
+    return segment.isWorking ?? ['intake','route','review','work','routing','executing'].includes(segment.kind);
+  }
   function laneActiveDuration(lane) {
     let active = 0, waiting = 0;
+    if (lane.wallClock?.states) {
+      const { intake, routing, review, executing } = lane.wallClock.states;
+      active = intake + routing + review + executing;
+      return { active, waiting: lane.durationMs - active };
+    }
     for (const s of lane.segments || []) {
       const ms = Number.isFinite(s.durationMs) && s.durationMs > 0 ? s.durationMs : 0;
-      if (s.kind === 'wait_children') waiting += ms;
-      else active += ms;
+      if (working(s)) active += ms;
+      else waiting += ms;
     }
     return { active, waiting };
   }
-  function renderDiagnosis({ health, breakdown: usage, totalDurationMs, lanes }) {
+  function durationShares(buckets, totalDurationMs) {
+    let cursor = 0, previous = 0;
+    const parts = [];
+    for (const [kind,label] of clockLabels) {
+      if (!isCount(buckets[kind]) || !buckets[kind]) continue;
+      cursor += buckets[kind];
+      const end = Math.round(cursor / totalDurationMs * 100);
+      parts.push(label + ' ' + (end - previous) + '%');
+      previous = end;
+    }
+    return cursor === totalDurationMs ? parts.join(' · ') : '';
+  }
+  function renderDiagnosis({ health, breakdown: usage, totalDurationMs, lanes, wallClock }) {
     const card = byId('logs-tl-health');
     const diagnosis = node('div', 'logs-tl-diagnosis');
     const badge = node('strong', 'logs-tl-badge', health.label);
@@ -785,18 +854,37 @@
     }
     metric('总耗时', timelineDuration(totalDurationMs));
     if (isCount(health.parallelPeak)) metric('并行峰值', `同时 ${fmt(health.parallelPeak)} 个部门`);
-    const times = [usage?.modelMs, usage?.toolMs, usage?.handoffMs];
-    if (times.every(ms => Number.isFinite(ms) && ms >= 0)) {
-      const totalMs = times.reduce((sum, ms) => sum + ms, 0);
-      if (totalMs > 0) metric('耗时构成', ['模型思考', '工具执行', '交接等待']
-        .map((label, i) => label + ' ' + Math.round(times[i] / totalMs * 100) + '%').join(' · '));
+    if (wallClock?.buckets && totalDurationMs > 0) {
+      const shares = wallClock.percentages && wallClock.totalDurationMs === totalDurationMs ?
+        [...clockLabels].filter(([key]) => wallClock.buckets[key] > 0)
+          .map(([key, label]) => label + ' ' + fmt(wallClock.percentages[key]) + '%').join(' · ') :
+        durationShares(wallClock.buckets, totalDurationMs);
+      if (shares) metric('耗时构成', shares);
+    } else if (usage && [usage.modelMs, usage.toolMs, usage.handoffMs].every(isCount)) {
+      const measured = usage.modelMs + usage.toolMs + usage.handoffMs;
+      if (measured > 0 && measured <= totalDurationMs) {
+        const old = { modelMs: usage.modelMs, toolMs: usage.toolMs, handoffWaitMs: usage.handoffMs };
+        metric('耗时构成', durationShares({ ...old, unclassifiedMs: totalDurationMs - measured }, totalDurationMs));
+        if (measured < totalDurationMs) {
+          const legacy = node('details', 'logs-tl-legacy');
+          legacy.append(node('summary', '', '查看旧版记录中已计时的 ' + timelineDuration(measured)),
+            node('span', '', durationShares(old, measured)));
+          card.append(legacy);
+        }
+      }
     }
     const hasUsage = usage?.verifiedRequests > 0 || usage?.verifiedTotalTokens === null;
     metric('核实 Token', timelineTokens(usage) + (hasUsage && usage.missingUsageRequests > 0
       ? ` · ${fmt(usage.missingUsageRequests)} 次请求未提供用量` : ''));
     const errors = [];
-    if (health.recoveredErrorCount > 0) errors.push(fmt(health.recoveredErrorCount) + ' 处已恢复');
-    if (health.unresolvedErrorCount > 0) errors.push(fmt(health.unresolvedErrorCount) + ' 处未恢复');
+    if (health.errorStates) {
+      for (const [state, label] of recoveryLabels) {
+        if (health.errorStates[state] > 0) errors.push(fmt(health.errorStates[state]) + ' 处' + label);
+      }
+    } else {
+      if (health.recoveredErrorCount > 0) errors.push(fmt(health.recoveredErrorCount) + ' 处已恢复');
+      if (health.unresolvedErrorCount > 0) errors.push(fmt(health.unresolvedErrorCount) + ' 处未恢复');
+    }
     if (isCount(health.errorCount)) metric('报错情况', errors.join(' · ') || fmt(health.errorCount) + ' 报错');
     card.append(metrics);
     card.hidden = false;
@@ -806,7 +894,7 @@
     for (const bar of board.querySelectorAll('.logs-tl-segment')) {
       const pct = Number(bar.dataset.widthPct) || 0;
       const effective = pct * zoom;
-      const isWait = bar.dataset.kind === 'wait_children';
+      const isWait = bar.dataset.working === 'false';
       bar.classList.toggle('is-narrow', effective < (isWait ? 10 : 5.8));
       bar.classList.toggle('is-wide', !isWait && effective >= 12);
     }
@@ -1469,8 +1557,11 @@
     }
     if (lane.errorCount > 0) {
       const recovered = lane.recoveredErrorCount === lane.errorCount;
-      stats.append(node('span', recovered ? 'logs-tl-recovered' : 'logs-tl-unresolved',
-        fmt(lane.errorCount) + (recovered ? ' 已恢复' : ' 待关注')));
+      const states = [...recoveryLabels.keys()].filter(state => lane.errorStates?.[state]);
+      const item = node('span', recovered ? 'logs-tl-recovered' : 'logs-tl-unresolved',
+        fmt(lane.errorCount) + (states.length === 1 ? ' ' + recoveryLabels.get(states[0]) : recovered ? ' 已恢复' : ' 待关注'));
+      if (states.length === 1) item.dataset.recovery = states[0];
+      stats.append(item);
     }
     header.append(title, node('span', 'sr-only', status), stats, node('span', 'logs-tl-tokens', timelineTokens(lane)));
     header.addEventListener('click', () => inspectStage(lane, preferredSegment(lane.segments)));
@@ -1498,13 +1589,16 @@
       bar.dataset.segmentId = segment.id;
       bar.dataset.laneId = lane.id;
       bar.dataset.kind = segment.kind;
+      bar.dataset.state = segment.state || segment.kind;
+      bar.dataset.working = String(working(segment));
       bar.dataset.widthPct = width.toFixed(3);
       bar.classList.toggle('is-active', segment.active === true);
       bar.style.left = start + '%';
       if (start > 100 - minimum) bar.style.setProperty('--remaining', 100 - start + '%');
       bar.style.width = width + '%';
       const durText = timelineDuration(segment.durationMs);
-      bar.title = [lane.organizationName, segment.label, durText, segment.active && '进行中'].filter(Boolean).join(' · ');
+      bar.title = [lane.organizationName, segment.label, durText, segment.interrupted && '已中断',
+        segment.active && (working(segment) ? '进行中' : '当前状态')].filter(Boolean).join(' · ');
       bar.setAttribute('aria-label', bar.title);
       bar.setAttribute('aria-controls', inspector.id);
       const text = node('span', 'logs-tl-seg-label', segment.label);
@@ -1521,11 +1615,25 @@
         if (at == null) continue;
         const dot = node('span', 'logs-tl-error-dot');
         dot.dataset.recovered = String(error.recovered);
+        if (error.recoveryState) dot.dataset.recovery = error.recoveryState;
         dot.style.left = at + '%';
-        dot.title = [shortClock(error.at), error.summary, error.recovered ? '已自动恢复' : '未恢复'].join(' · ');
+        dot.title = [shortClock(error.at), error.summary, recoveryLabel(error)].join(' · ');
         dot.addEventListener('click', () => bar.click());
         track.append(dot);
       }
+    }
+    // Measured activities have their own track. They may cross phase boundaries,
+    // and an error at the same instant must not erase either interval.
+    for (const interval of lane.wallClock?.intervals || []) {
+      if (!['modelMs','toolMs','slotWaitMs','handoffWaitMs','waitingMaterialsMs'].includes(interval.activity)) continue;
+      const duration = interval.to - interval.from;
+      if (totalMs <= 0 || !isCount(duration) || !duration) continue;
+      const activity = node('span', 'logs-tl-activity');
+      activity.dataset.activity = interval.activity;
+      activity.title = clockLabels.get(interval.activity) + ' · ' + timelineDuration(duration);
+      activity.style.left = position(interval.from) + '%';
+      activity.style.width = duration / totalMs * 100 + '%';
+      track.append(activity);
     }
     if (remaining.size) {
       const start = position(lane.startedAt) ?? 0;
@@ -1538,7 +1646,7 @@
   }
 
   function preferredSegment(segments) {
-    return segments.find(segment => segment.active && segment.kind !== 'wait_children') ||
+    return segments.find(segment => segment.active && working(segment)) ||
       segments.find(segment => segment.active) ||
       segments.reduce((best, segment) => !best || segment.durationMs > best.durationMs ? segment : best, null);
   }
@@ -1549,8 +1657,11 @@
       const row = node('li'), button = node('button', 'logs-tl-event');
       button.type = 'button';
       button.append(node('time', '', shortClock(item.at)), node('span', '', errors ? item.summary : item.label));
-      if (errors) button.append(node('span', item.recovered ? 'logs-tl-recovered' : 'logs-tl-unresolved',
-        item.recovered ? '已自动恢复' : '未恢复'));
+      if (errors) {
+        const tag = node('span', item.recovered ? 'logs-tl-recovered' : 'logs-tl-unresolved', recoveryLabel(item));
+        if (item.recoveryState) tag.dataset.recovery = item.recoveryState;
+        button.append(tag);
+      }
       if (isCount(item.id) && item.id > 0) {
         button.dataset.logId = item.id;
         button.dataset.eventList = errors ? 'errors' : 'milestones';
@@ -1573,7 +1684,8 @@
     }
     const heading = node('div', 'logs-tl-stage-heading');
     heading.append(node('h3', '', [lane.organizationName, segment?.label].filter(Boolean).join(' · ')));
-    const status = segment ? (segment.active ? (segment.kind === 'wait_children' ? '等待中' : '进行中') :
+    const status = segment ? (segment.interrupted ? '已中断' : segment.active ?
+      (working(segment) ? '进行中' : segment.state === 'idle' ? '空闲' : '等待中') :
       segment.endedAt ? '已结束' : '状态未知') : laneStatuses.get(lane.status);
     heading.append(node('span', '', timelineDuration((segment || lane).durationMs)), node('span', '', status));
     inspector.replaceChildren(heading);
@@ -1605,6 +1717,13 @@
       for (const [label, ms] of [['模型思考', segment.modelMs], ['工具执行', segment.toolMs]]) {
         if (Number.isFinite(ms) && ms >= 0) details.push(label + ' ' + timelineDuration(ms));
       }
+      if (segment.inferredEnd) details.push('缺少结束记录，按最近能确认的时间计算');
+      for (const key of ['slotWaitMs','handoffWaitMs','waitingMaterialsMs']) {
+        const start = Date.parse(segment.startedAt), end = Date.parse(segment.endedAt);
+        const ms = lane.wallClock?.intervals?.reduce((sum, interval) =>
+          interval.activity === key ? sum + Math.max(0, Math.min(end, interval.to) - Math.max(start, interval.from)) : sum, 0);
+        if (ms) details.push(clockLabels.get(key) + ' ' + timelineDuration(ms));
+      }
       details.push(timelineTokens(segment, { segment: true }));
       if (segment.missingUsageRequests > 0) details.push(fmt(segment.missingUsageRequests) + ' 次请求未提供用量');
       inspector.append(node('p', 'logs-tl-facts', details.join(' · ')));
@@ -1613,7 +1732,7 @@
         jump.type = 'button';
         jump.dataset.stageLogs = segment.id;
         jump.addEventListener('click', () => {
-          const role = segment.kind !== 'wait_children' && ['jarvis', 'router', 'worker'].includes(segment.role) ? segment.role : '';
+          const role = working(segment) && ['jarvis', 'router', 'worker'].includes(segment.role) ? segment.role : '';
           setSelectValue('logs-organization-filter', lane.organizationId);
           setSelectValue('logs-role', role);
           filters.organization = lane.organizationId;
@@ -1650,7 +1769,7 @@
     const { lanes, handoffs, totalDurationMs: ms } = data;
     const start = Date.parse(data.startedAt);
     const position = at => {
-      const offset = Date.parse(at) - start;
+      const offset = (typeof at === 'number' ? at : Date.parse(at)) - start;
       if (!Number.isFinite(offset)) return null;
       return ms > 0 ? Math.max(0, Math.min(100, offset / ms * 100)) : 0;
     };
@@ -1924,7 +2043,7 @@
     // Only the event list is guaranteed to include the paired call. Keep the
     // pairing used for this read separate from the original JSON we export.
     const refs = hasProjectedToolName(record) ? { ...record.refs, toolName: selectedRow.refs.toolName } : record.refs;
-    return row.level === record.level && row.traceId === record.traceId &&
+    return row.level === record.level && row.traceId === record.traceId && row.recoveryState === record.recoveryState &&
       row.title === detailTitle(record) && row.summary === record.summary &&
       pairedCallId(row) === (pairedCallId(record) ?? pairedCallId(selectedRow)) && refsKey(row.refs) === refsKey(refs);
   }
@@ -2010,6 +2129,14 @@
     byId('logs-detail-data').textContent = selectedDetail ? JSON.stringify(selectedDetail, null, 2) : '';
     const fields = selectedDetail ? [['时间', dateText(selectedDetail.at)], ['组织', selectedDetail.organizationName || selectedDetail.organizationId || '系统'],
       ['角色', roles.get(selectedDetail.role) || selectedDetail.role], ['级别', levels.get(selectedDetail.level) || selectedDetail.level]] : [];
+    if (recoveryLabels.has(selectedDetail?.recoveryState)) fields.push(['处理情况', recoveryLabel(selectedDetail)]);
+    const attribution = selectedDetail?.refs?.attribution;
+    if (selectedDetail?.attributionBucket === 'unattributed') fields.push(['归属', allocationLabels.get('unattributed')]);
+    if (attribution) {
+      for (const [label, value] of [['工单', attribution.workRef], ['任务', attribution.ticketId], ['分工', attribution.assignmentId]]) {
+        if (value) fields.push([label, value]);
+      }
+    }
     byId('logs-detail-meta').replaceChildren(...fields.flatMap(([name, value]) => [node('dt', '', name), node('dd', '', value)]));
     const note = selectedDetail ? [historyLabel(selectedDetail), selectedDetail.detail?.timeBasis === 'observed-fallback' ? '来源未提供发生时间，按采集时间显示' : ''].filter(Boolean).join(' · ') : '';
     byId('logs-record-note').hidden = !note; byId('logs-record-note').textContent = note;
@@ -2231,6 +2358,10 @@
     applyFilters();
   });
   for (const select of [sort, stage]) select.addEventListener('change', applyFilters);
+  allocation.addEventListener('change', () => {
+    if (!drill && allocation.value) groupBy.value = 'request';
+    applyFilters();
+  });
   function applyThreshold() {
     clearTimeout(thresholdTimer);
     const value = readThreshold();

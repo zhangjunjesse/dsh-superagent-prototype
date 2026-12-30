@@ -1,6 +1,36 @@
 /** Versioned local results passed only through verified task and assignment bindings. */
 import { z } from 'zod'
 
+/** A handoff identifies immutable Git objects. It grants neither a path nor a repository permission. */
+const objectId = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+const repositoryName = z.string().min(1).max(200).refine(name => name.isWellFormed() && name === name.trim()
+  && !/[\\/:*?"<>|\x00-\x1f\x7f]|[.]$/.test(name))
+const branchName = z.string().min(1).max(255).refine(name => name.isWellFormed() && !name.startsWith('-')
+  && !/[\x00-\x20\x7f~^:?*\\\[]|\.\.|@\{|[.]$/.test(name)
+  && name.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock')))
+export const CodeCoordinateSchema = z.strictObject({
+  repoId: repositoryName, alias: repositoryName.optional(),
+  slug: z.string().regex(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/).max(300).optional(),
+  branch: branchName.optional(), baseSha: objectId, headSha: objectId, treeSha: objectId.optional(),
+  prNumber: z.number().int().positive().safe().optional(),
+}).refine(value => value.baseSha.length === value.headSha.length && (!value.treeSha || value.treeSha.length === value.headSha.length),
+  '同一仓库的 Git 编号格式不一致，请核对后再交接。')
+export type CodeCoordinate = z.infer<typeof CodeCoordinateSchema>
+export const CODE_COORDINATES_MAX_BYTES = 4096
+export const CodeCoordinatesSchema = z.array(CodeCoordinateSchema).max(8).refine(items => {
+  const aliases = items.flatMap(item => item.alias ? [item.alias.normalize('NFC').toLowerCase()] : [])
+  return new Set(aliases).size === aliases.length && new Set(items.map(item => item.repoId.normalize('NFC'))).size === items.length
+}, '同一仓库或别名重复出现，请核对要交接的版本。')
+  .refine(codeCoordinates => Buffer.byteLength(JSON.stringify({ codeCoordinates })) < CODE_COORDINATES_MAX_BYTES, '仓库版本信息过长，请缩短别名或分支名称。')
+
+/** Check every path segment, including entries inside archives inspected during registration. */
+export function repositoryPayloadPath(path: string): boolean {
+  return path.normalize('NFKC').replaceAll('\\', '/').split('/').some(part =>
+    /^(?:\.git|node_modules|\.venv|venv|__pycache__)$|(?:\.git|(?:^|[._-])node_modules)\.(?:tar(?:\.(?:gz|xz|bz2|zst))?|tgz|zip|7z|rar)$/i.test(part.replace(/[. ]+$/, '')))
+}
+export const repositoryHandoffError = '部门之间不能直接传送代码仓库或依赖目录，请改传仓库的 Git 分支和提交编号（SHA）。'
+const repositoryPayloadIssue = { message: repositoryHandoffError, params: { reason: 'repository-payload' } }
+
 export const artifactPath = z.string().min(1).max(1000).refine(value => !value.includes('\\') && !value.includes(':') && !value.includes('\0')
   && !value.startsWith('/') && value.split('/').every(part => part !== '' && part !== '.' && part !== '..'), 'Artifact path must stay within its task')
 export const ArtifactVersionSchema = z.object({ path: artifactPath, sha256: z.string().regex(/^[a-f0-9]{64}$/), size: z.number().int().nonnegative(),
@@ -37,6 +67,7 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/)
 export const PullStampSchema = z.object({ id: digest, revision: digest, scope: digest }).strict()
 export type PullStamp = z.infer<typeof PullStampSchema>
 export const ArtifactWireTransferSchema = ArtifactTransferSchema.extend({ pull: PullStampSchema.optional() }).strict()
+  .refine(input => !repositoryPayloadPath(input.artifact.version.path), repositoryPayloadIssue)
 export const ArtifactProducerReadSchema = ArtifactReadSchema.extend({ pull: PullStampSchema.optional() }).strict()
 export type ArtifactProducerRead = z.infer<typeof ArtifactProducerReadSchema>
 export const ArtifactProducerHostReadSchema = ArtifactHostReadSchema.extend({ pull: PullStampSchema.optional() }).strict()
@@ -46,7 +77,7 @@ export const PullGrantRequestSchema = z.object({
   parent: z.object({ instanceId: participant, delegationId: participant }).strict(),
   ticketId: participant, assignmentId: participant, artifacts: z.array(ArtifactReferenceSchema),
   operation: z.enum(['catalog', 'activate', 'confirm']), pull: PullStampSchema.optional(),
-}).strict()
+}).strict().refine(input => !input.artifacts.some(item => repositoryPayloadPath(item.version.path)), repositoryPayloadIssue)
 export type PullGrantRequest = z.infer<typeof PullGrantRequestSchema>
 export const PullGrantEnvelopeSchema = z.object({ receiver: participant, request: PullGrantRequestSchema }).strict()
 export const ArtifactBatchGrantSchema = z.object({

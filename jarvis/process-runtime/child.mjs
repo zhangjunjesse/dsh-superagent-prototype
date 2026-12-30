@@ -6,6 +6,151 @@ import { NativeTransport } from './native-transport.mjs';
 import { requestDraftAuthorization } from './github-draft.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 import { z } from 'zod';
+import { Worker, MessageChannel, receiveMessageOnPort } from 'node:worker_threads';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomUUID } from 'node:crypto';
+
+// Ticket admission and file publication run inside synchronous SQLite transactions.
+// A dedicated inherited pipe lets the host answer without pumping the child's event
+// loop or putting the signing key, database handle or reusable proof in the child.
+function policyReader() {
+  const { workerData: { port, ready } } = require('node:worker_threads');
+  const socket = new (require('node:net').Socket)({ fd: 4, readable: true, writable: true });
+  let buffer = '';
+  const wake = value => { Atomics.store(ready, 0, value); Atomics.notify(ready, 0); };
+  socket.setEncoding('utf8');
+  socket.on('data', part => {
+    buffer += part;
+    if (buffer.length > 8 * 1024 * 1024) return socket.destroy();
+    if (!buffer.endsWith('\n')) return;
+    port.postMessage(buffer);
+    buffer = '';
+    wake(1);
+  });
+  socket.on('error', () => wake(-1));
+  socket.on('close', () => wake(-1));
+  port.on('message', request => socket.write(request));
+}
+function policyChannel() {
+  const { port1, port2 } = new MessageChannel();
+  const ready = new Int32Array(new SharedArrayBuffer(4));
+  const reader = new Worker('(' + policyReader.toString() + ')()', { eval: true,
+    workerData: { port: port2, ready }, transferList: [port2] });
+  let seq = 0, failed = false;
+  const close = () => { failed = true; port1.close(); void reader.terminate(); };
+  reader.once('error', close);
+  process.once('disconnect', close);
+  reader.unref();
+  return (method, input) => {
+    if (closing || stopping || failed || !process.connected) throw new Error('工作已停止，无法核实权限。');
+    const request = JSON.stringify({ seq: ++seq, method, input });
+    if (request.length > 8 * 1024 * 1024) throw new Error('核对资料的请求过大。');
+    Atomics.store(ready, 0, 0);
+    port1.postMessage(request + '\n');
+    Atomics.wait(ready, 0, 0, 30000);
+    const raw = receiveMessageOnPort(port1)?.message;
+    const reply = raw && JSON.parse(raw);
+    if (Atomics.load(ready, 0) !== 1 || reply?.seq !== seq) {
+      close();
+      throw new Error('无法核实这次工作的权限，请重新打开。');
+    }
+    if (reply.error) throw new Error(reply.error);
+    return reply.value;
+  };
+}
+
+const release = new AsyncLocalStorage();
+let authorizeRelease;
+// ProcessPeer's small JSON requests have no cancellation frames. Bind a
+// cancellation to the exact operation on this child's private channel.
+async function materialCall(method, input, timeout, signal) {
+  signal?.throwIfAborted();
+  const cancel = () => { void peer.call('cancelMaterial', { id: input.id }, 5000).catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const reply = await peer.call(method, input, timeout, signal);
+    signal?.throwIfAborted();
+    return reply;
+  } finally { signal?.removeEventListener('abort', cancel); }
+}
+function hostBindings(instanceId, policyProtocol, materialProtocol) {
+  const businessEvidence = Object.assign(input => peer.call('businessEvidence', input, 30000), {
+    // Keep the caller's exact request for the digest. Only the manager can
+    // resolve a late PR or validate a proposed target against publication.
+    observeStage: query => peer.call('observeStage', { query, action: release.getStore() }, 30000),
+    beforeRelease: query => peer.call('beforeRelease', query, 30000),
+  });
+  const result = { businessEvidence, registerReleaseCheck(check) { authorizeRelease = check; } };
+  if (policyProtocol !== 1) return result;
+  const request = policyChannel();
+  let lastAuthorized;
+  const scope = (ticket, row) => ({ instanceId, ticketId: ticket.id, assignmentId: row.request.parentAssignmentId });
+  const materialPolicy = input => request('materialPolicy', input);
+  return { ...result,
+    ticketPolicy: input => request('ticketPolicy', input),
+    resolveMatterProject: matterId => request('resolveMatterProject', { matterId }),
+    materialScope: workRef => request('materialScope', { workRef }),
+    ...(materialProtocol === 1 && {
+      discardReuseProof: input => request('discardReuseProof', input),
+      materialGrants: Object.freeze({
+        listFinalizedArtifacts: input => request('listFinalizedArtifacts', input),
+        authorizeMaterialGrant({ budget, ...input }) {
+          lastAuthorized = undefined;
+          // The caller owns the callbacks and scratch buffer. Only transfer the
+          // byte allowance and charge the actual host read (zero on cache hits).
+          budget?.check?.();
+          if (typeof budget?.bytes === 'number') input.budget = { bytes: budget.bytes };
+          const { finalized, remainingBytes, budgetExceeded, ...grant } = request('authorizeMaterialGrant', input);
+          if (budgetExceeded) {
+            budget?.onLimit?.();
+            throw Object.assign(new Error('这次成果核对超出限制，请缩小文件或分批交付。'), { status: 409 });
+          }
+          if (budget && remainingBytes !== undefined) budget.bytes = remainingBytes;
+          budget?.check?.();
+          lastAuthorized = finalized;
+          return grant;
+        },
+        // TaskFiles checks the grant immediately before and after this metadata
+        // lookup. Avoid enumerating the entire catalog once per version.
+        resolveArtifactVersion({ instanceId, ticketId, assignmentId, bundle, path }) {
+          const row = lastAuthorized;
+          lastAuthorized = undefined;
+          if (row?.instanceId === instanceId && row.ticketId === ticketId && row.assignmentId === assignmentId &&
+              row.version.bundle === bundle && row.version.path === path) return row;
+        },
+        async resumeCopy({ check, signal, ...input }) {
+          check();
+          signal?.throwIfAborted();
+          const now = Date.now();
+          if (!Number.isSafeInteger(input.deadline) || input.deadline <= now) throw new Error('交接时间已用完。');
+          // Each authorized attempt owns its cancellation ID and deadline. A late
+          // cancellation from the previous attempt must not stop the new one.
+          const remaining = Math.min(590000, input.deadline - now);
+          const timeout = AbortSignal.timeout(remaining);
+          const attempt = signal ? AbortSignal.any([signal, timeout]) : timeout;
+          const files = await materialCall('resumeCopy', { ...input, deadline: now + remaining, id: randomUUID() },
+            remaining + 10000, attempt);
+          attempt.throwIfAborted();
+          check();
+          return files;
+        },
+      }),
+      verificationOutputs: binding => request('verificationOutputs', binding),
+      constraintsRequired: binding => materialPolicy(binding).constraintsRequired,
+      mustNotTouch: binding => materialPolicy(binding).mustNotTouch,
+      verifyHostAttestedConstraints: input => request('verifyHostAttestedConstraints', input),
+      missingMaterial: (ticket, row, help) => request('missingMaterial', { ...scope(ticket, row), materialId: help.id }),
+    }),
+    supplyAction: {
+      scope: (ticket, row, help) => request('supplyScope', { ...scope(ticket, row), supply: help.supply }),
+      executeSupplyAction: (action, signal) => materialCall('executeSupplyAction', action, 60000, signal),
+      inspect(action, bytes) {
+        // Bind the bytes the parent actually received to the host's one-shot observation.
+        request('inspectSupply', { action, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length });
+      },
+    },
+  };
+}
 
 if (!process.send || !process.connected) throw new Error('SuperJarvis runtime requires its host IPC channel');
 let runtime, native, operationChanges, initializationCleanup, initializing = false, closing = false, stopping = false;
@@ -70,7 +215,9 @@ async function initialize(config, managementOnly = false) {
     initializing = true;
     try {
       let startupReady = false;
-      const { capabilityHold, delegationLimits, pullProtocol, operationProtocol, modelVerification, lockRoot,
+      // Role labels describe this department to its parent. Only the explicit
+      // workerSkills grant applies locally, including for a management owner.
+      const { role, roleSkill, capabilityHold, delegationLimits, pullProtocol, operationProtocol, modelVerification, lockRoot, policyProtocol, materialProtocol,
         executionHeld = false, ...businessConfig } = config;
       if (typeof executionHeld !== 'boolean' || executionHeld && (managementOnly || config.instanceId !== 'root'))
         throw new Error('Invalid verification owner');
@@ -113,7 +260,7 @@ async function initialize(config, managementOnly = false) {
             return native.wire.call('modelVerification', { ...op, selection }, signal, 3600000);
           },
         }),
-        businessEvidence: input => peer.call('businessEvidence', input, 30000),
+        ...hostBindings(config.instanceId, policyProtocol, materialProtocol),
         taskMaterials: input => {
           if (!input.invocation) return peer.call('taskMaterials', input, 30000);
           const operationId = native.operation.getStore()?.id;
@@ -178,6 +325,11 @@ async function initialize(config, managementOnly = false) {
 const peer = new ProcessPeer(process, {
   initialize: config => initialize(config),
   initializeManagement: config => initialize(config, true),
+  async authorizeRelease(input) {
+    requireRuntime();
+    if (!authorizeRelease || !['merge', 'deploy'].includes(input?.action)) throw new Error('尚未核实本次发布要求。');
+    return release.run(input.action, () => authorizeRelease(input));
+  },
   releaseExecutionHold(input) {
     z.object({}).strict().parse(input);
     if (closing || stopping || !releaseExecutionHold) throw new Error('No verification owner available');

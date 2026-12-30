@@ -8,8 +8,10 @@
  */
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { CodeCoordinatesSchema } from './artifact-contract.ts'
 
 const id = z.string().min(1).max(200)
+const gitVersions = 'workspace:git-versions'
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/)
 const repository = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).max(300)
 
@@ -41,7 +43,13 @@ export const TaskMaterialRequirementSchema = z.object({
   maxAgeMs: z.number().int().positive().safe().optional(),
   required: z.boolean().default(true),
   description: z.string().trim().min(1).max(2000),
+  codeCoordinates: CodeCoordinatesSchema.optional(),
 }).strict().superRefine((value, context) => {
+  // This record identifies the handoff. Repository access and the exact Git
+  // objects must still be verified by the receiving workspace owner.
+  if (value.codeCoordinates !== undefined && (!value.codeCoordinates.length || value.id !== gitVersions
+    || value.kind !== 'artifact' || value.resource !== gitVersions || value.operation !== 'read' || value.required || value.tool))
+    context.addIssue({ code: 'custom', path: ['codeCoordinates'], message: '请核对交接的仓库和提交编号。' })
   if (value.kind === 'repository' && !value.repository) context.addIssue({ code: 'custom', path: ['repository'], message: 'Repository material needs a repository identity' })
   // A repository prerequisite must name the exact candidate revision. A bare
   // repository URL is only a transport hint and would let the fallback host
@@ -96,7 +104,10 @@ export type TaskMaterialFact = z.infer<typeof TaskMaterialFactSchema>
 export const TaskMaterialBundleSchema = z.object({
   requirements: z.array(TaskMaterialRequirementSchema).max(64),
   facts: z.array(TaskMaterialFactSchema).max(64),
+  codeCoordinates: CodeCoordinatesSchema.optional(),
 }).strict().superRefine((value, context) => {
+  if (value.codeCoordinates?.length && (value.requirements.length === 64 || value.requirements.some(item => item.id === gitVersions)))
+    context.addIssue({ code: 'custom', path: ['codeCoordinates'], message: '无法添加仓库版本，请检查交接清单是否重复或过长。' })
   const requirementIds = new Set<string>()
   for (const [index, requirement] of value.requirements.entries()) {
     if (requirementIds.has(requirement.id))
@@ -136,6 +147,10 @@ export interface TaskMaterialBindingInput {
   readonly ticket: TaskMaterialTicket
   readonly assignment: TaskMaterialAssignment
   readonly targetInstanceIds: readonly string[]
+  /** Read only the host's existing Git handoff. Pull tasks do not run a launch-time availability check. */
+  readonly codeCoordinatesOnly?: true
+  /** Derived from the authenticated inbound path, never from a routing argument. */
+  readonly workspaceOrigin?: { readonly originInstanceId: string; readonly originTriggerId: string }
   readonly declaredRequirements?: readonly TaskMaterialRequirement[]
   /** Supplied by the authenticated executor at use time. No model arguments or credentials cross this boundary. */
   readonly invocation?: {
@@ -152,12 +167,33 @@ export type TaskMaterialProvider = (input: TaskMaterialBindingInput) => TaskMate
  * departments because their repository, credential and CI access may differ.
  */
 export function taskRequirementsForTarget(requirements: readonly TaskMaterialRequirement[], targetInstanceId: string) {
-  return requirements.filter(item => !item.targetInstanceId || item.targetInstanceId === targetInstanceId)
+  return requirements.filter(item => !item.codeCoordinates && (!item.targetInstanceId || item.targetInstanceId === targetInstanceId))
+}
+
+/** Keep the inherited material contract intact. Only the host can replace
+ * the previous version manifest after an intervening producer finishes. */
+export function refreshCodeCoordinates(bundle: TaskMaterialBundle, fresh: TaskMaterialBundle['codeCoordinates']): TaskMaterialBundle {
+  if (!fresh?.length) return bundle
+  const previous = TaskMaterialBundleSchema.parse(bundle)
+  return TaskMaterialBundleSchema.parse({
+    requirements: previous.requirements.filter(item => !item.codeCoordinates),
+    facts: previous.facts,
+    codeCoordinates: fresh,
+  })
 }
 
 export function taskMaterialBundleForTarget(bundle: TaskMaterialBundle, targetInstanceId: string, targetCount: number): TaskMaterialBundle {
   const parsed = TaskMaterialBundleSchema.parse(bundle)
   const requirements = taskRequirementsForTarget(parsed.requirements, targetInstanceId)
+  // The strict machine-delegation envelope already authenticates and persists
+  // the material list, including on pull tickets. Carry the compact manifest
+  // there exactly once. It conveys no file grant or adapter attestation.
+  const codeCoordinates = parsed.codeCoordinates ?? parsed.requirements.find(item => item.codeCoordinates
+    && (!item.targetInstanceId || item.targetInstanceId === targetInstanceId))?.codeCoordinates
+  if (codeCoordinates?.length) requirements.push(TaskMaterialRequirementSchema.parse({
+    id: gitVersions, resource: gitVersions, kind: 'artifact', operation: 'read', required: false,
+    description: '请在工单目录中使用指定提交的仓库。', codeCoordinates,
+  }))
   if (targetCount <= 1) return { requirements, facts: parsed.facts }
   const unscoped = parsed.facts.filter(fact => !fact.targetInstanceId)
   if (unscoped.length) throw new Error('Parallel material facts must name their target instance')

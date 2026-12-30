@@ -203,6 +203,18 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 `WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. A human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies panel load.
 
+#### Managed repositories (v2 Batch 1)
+
+The Ticket keeps its Session directory for its entire lifetime. When an Assignment needs project code, `DshExecutor.prepareWorkspace` calls the host's `prepareTicketWorkspace` hook before checking whether that directory already exists. The process manager verifies the original order, current Assignment and project scope. `WorkspaceAllocator` requests the repositories in a stable order, waits in the project's bounded FIFO queue when necessary and mounts the default checkout at `repo`. Multi-repository work also gets `repos/<alias>`. The pool checks out the selected commit and records preparation by lease, commit and command digest.
+
+For a registered repository, the host issues a short-lived lease for the local Git and GitHub CLI endpoints. Before a write, the broker checks the original user grant, the grant at Ticket creation, the parent chain, the organization's role, branch protections and the current operation permit. It records the operation before sending it. If the result is uncertain, the host must compare remote state with the recorded expectations before retrying.
+
+The Batch 1 design assigns credential lookup to `jarvis/workspace-hub/credential-resolver.mjs`. The host resolves the selected account's credential for its own request. The Worker receives a local lease token, and the repository registry stores only profile metadata.
+
+Code handoffs identify repositories and exact commits. The receiving department must have its own permission to read them. On release the allocator revokes access and detaches the mounts. The pool stops remaining processes, preserves work that needs recovery and cleans reusable checkouts. A saved checkpoint belongs to the Ticket even if a different Assignment later leases the same checkout.
+
+#### Executor recovery
+
 Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
 
 `install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
@@ -231,9 +243,20 @@ A Policy-version change calculates `policyEffects`, records which Tickets were n
 
 Validation inherits an omitted base from the saved override, drops removed parts already present in saved data, and rejects blank text or other unknown keys. This allows the save tool to round-trip a configuration it read. `environmentSection` and `policySection` substitute template values once, using own keys only. Configurations without overrides use defaults.
 
+### Role skills and project runbooks
+
+`loadVersionedSkills` in `src/app/skill-files.ts` reads two directories tracked in Git. Each skill has a `SKILL.md` card and links to files under its own `references/` directory. The loader checks the links and rejects duplicate names. `Prompts.skills` selects cards for the current Assignment. A saved card takes precedence over the packaged text of the same name, and the Session can read the packaged references on demand.
+
+- `skills/sj-roles/` contains five shared delivery roles. `sj-coordinator` assigns work and checks acceptance criteria. `sj-developer` implements and tests changes. `sj-qa-verifier` runs the tests and exercises the user journey. `sj-quality-reviewer` audits the diff and can request a targeted check from QA. `sj-release-ops` checks authorization, verifies the release and handles rollback. The same directory also provides `sj-requirements` for clarifying requirements and writing testable acceptance criteria.
+- `skills/project-runbooks/` holds project-specific procedures. `ttjf-prod-deploy` covers production deployment and recovery. `superjarvis-self-update` covers staging and confirming an update. The current `ProjectProfile` names the runbook. Before exposing it to a Worker, `jarvis/process-runtime/native-host.mjs` requires exactly one repository scope with matching project and repository IDs and the `release-merge` role. Selecting a skill grants no tool permissions.
+
 ### Sessions
 
 `Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
+
+For high-risk work, `ScopedRouter` binds the planning assignment to its actual author. The plan's saved report supplies `planEvidenceId`. A continuation sends that plan to one independent department for `design_review`. Only that department's completed assignment can supply an approval for the same evidence. The next continuation records the reviewer and plan on the execution decision. Release permissions still apply separately.
+
+The scoped command records the Engine decision ID in `DecisionLedger` after the execution target and assignment are known. The assessor records a fallback only when it owns the decision. The Engine state and the corresponding ledger entry commit together.
 
 `prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
@@ -283,9 +306,19 @@ Some generic modules still refer directly to GitHub or Feishu:
 - Runtime sends `pullEndNotices` for merged or closed Tickets.
 - Executor tools bind reported pull requests with `readPull` and `claimPull`, using the GitHub context exposed by Runtime.
 - MasterAssessor reads repository files with `readRepositoryPath`.
-- Sessions and Prompts register built-in skills only for GitHub and Feishu. Migration converts their schema-10 records.
+- GitHub and Feishu have built-in Source skills under `skills/dsh-superagent-*/`. Migration converts their schema-10 records.
 - Setup probes only GitHub and Feishu account fields (`SETUP_FIELDS`). Only those Sources receive account setup problems through `SourceContext.problem`.
 
+
+### Delegation, files and acceptance in v2
+
+`ScopedRouter.commit` checks the current work and request sequence on both sides of a synchronous routing decision. The Store transaction covers the Engine change, the participant budget and the `DecisionLedger` entry. When risk calls for an independent plan review, the reviewer must identify the same plan and cannot be one of its authors. A rejected decision rolls the transaction back.
+
+The parent passes the original requirement and the structured `AcceptanceSpec` to the child. `DeterministicAdmission` can admit an authenticated internal request with complete inline context. Rework with previous results and assignments that need indexed pages go through preparation. The child reads the original history through `delegation_context_read`. QA and quality review can then compare evidence with the same criteria and candidate revision.
+
+`MaterialGrantStore` keeps a finalized version in `artifact_versions` independently of the producing Ticket. `TaskFiles.resolveArtifactVersion` checks the consumer's current grant and matches the digest, `originWorkRef`, `producerTicketId` and `producerAssignmentId`. Stopping a producer leaves the version available to authorized consumers. A reader can use the verified immutable path directly. A writer gets a separate copy, published after its digest matches. A child that needs another file can ask its parent for a scoped `SupplyAction`.
+
+The host checks `HostAttestedConstraints` at dispatch, before tool execution, when registering output and during verification. Required reuse binds the original source and its digest to the authorized work. Missing proof blocks progress and calls for user attention. Where a draft is optional, the decision records the reason for proceeding without it. After asynchronous file staging the reporting tool rechecks incoming input, execution state and report contents before publishing. Outgoing delivery receipts can settle during staging.
 
 ## Modules
 
@@ -301,6 +334,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/github-draft-refs.ts` | Validates repository and short branch names at the user-order and delivery boundaries |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
 | `src/core/worker-help.ts` | Tracks scoped requests, per-revision answers and durable wait and resume state in the original ticket |
+| `src/core/acceptance-spec.ts` | Freezes the criteria and digest of an `AcceptanceSpec`, checks evidence coverage and revalidates the candidate binding |
+| `src/core/join-barrier.ts` | `JoinBarrier` combines independent QA and quality verdicts, handles requests for dynamic verification and checks release approval |
+| `src/core/completion-policy.ts` | Records stage evidence and checks pending work, saved deliverables and the handoff pull request head before completion |
+| `src/core/pull-registry.ts` | `PullRegistry` relates one pull request to several role-specific Tickets and tracks their separate lifetimes |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
 | `src/core/engine.ts` | The Engine, the core's entry point, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
@@ -334,10 +371,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
-| `src/app/github-connection.ts` | Repository URL normalization, CLI discovery, bounded read-only account/repository/notification checks, recoverable connection attempts and the existing optimistic Settings save |
+| `src/app/github-connection.ts` | Normalizes repository URLs, finds the CLI and checks account, repository and notification access. An explicit internal read-only connection requires pull access. Write access remains the default. Persists recoverable attempts and saves through Settings with a revision check |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
-| `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
+| `src/app/skill-files.ts` | `promptFile` joins a file's one-sentence lines into paragraphs. The module also loads Source skills, role skills and project runbooks and checks reference paths |
 | `src/app/help.ts` | Validates Router decisions for a direct Worker request |
 | `src/app/sessions.ts` | Sessions |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
@@ -352,10 +389,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/department-requirement.ts` | Required department responsibility, tools and remaining instructions used by the original routing and review tools |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
-| `src/app/tools/main.ts` | The main Session's tools |
+| `src/app/project-profile.ts` | Reads the project profile, builds and verifies the manifest of assets from the selected comparison and renders it for the Session |
+| `src/app/scoped-router.ts` | `ScopedRouter` ties routing requests to a work reference and applies risk, participant and plan rules. `DecisionLedger` retains the corresponding decisions |
+| `src/app/tools/main.ts` | The main Session's tools, including the routing commit that applies the Engine decision under the current Router request |
 | `src/app/worker-decisions.ts` | Validates decision content and binds the producer, assignment and timestamp in the report transaction |
-| `src/app/tools/executor.ts` | An Executor Session's tools |
-| `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
+| `src/app/tools/executor.ts` | Executor Session tools check report ownership before and after staging deliverables. `WorkspacePublicationRequired` identifies an Assignment missing publication proof |
+| `src/app/http.ts` | Enforces same-origin checks, request limits and failure statuses for `/orchestrator/api`. Validates and forwards the optional GitHub connection `accessMode` |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
@@ -379,7 +418,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
 | `src/sources/delegation-context.ts` | Typed complete parent task material, accepted mandate and source identities exposed through ownership-checked delegated resources |
-| `src/process-runtime/business-verification.ts` | Verify original business checks against authenticated job observations and bind both gateway deliveries to the reviewed report. |
+| `src/process-runtime/business-verification.ts` | Checks the registered output and required reuse evidence, compares business checks with authenticated job observations and binds both gateway deliveries to the reviewed report |
 | `src/process-runtime/model-verification.ts` | Resolve the assigned browser check from the original plan and expose the scoped Worker verification operation. |
 | `src/process-runtime/material-checks.ts` | Recheck the original assignment, tool and required evidence at the point of use. |
 | `src/process-runtime/task-materials.ts` | Host-issued repository, CI, artifact and environment material contracts, target-bound facts, freshness checks and deterministic admission |
@@ -388,7 +427,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/poll.ts` | What GitHub and Feishu polling share: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
 | `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, the pull requests of open Tickets with their CI, and subscribed Threads |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
-| `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
+| `src/sources/github-pull.ts` | `claimPull` and `observePull` manage the pull requests a Ticket follows. `UnownedPull` excludes unrelated matches across repositories. The Source reports closure to the Engine and `pullEndNotices` prepares the chat notice |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone` |
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
@@ -402,9 +441,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/runtime.ts` | Independent organization entry, durable user conversations, delegated results and scoped cancellation through each business owner |
 | `src/process-runtime/role-guidance.ts` | Shares fixed instructions between prompt assembly and credential detection, keeping dynamic text and custom prompts in scope |
 | `src/process-runtime/pull-policy.ts` | Pins the material protocol at ticket creation across restarts and upgrades |
-| `src/process-runtime/material-fetch.ts` | Checks current assignment and receiver permissions, activates each requested batch and serves verified copies |
-| `src/process-runtime/parent-help.ts` | Handles revisioned child requests and scoped supplemental delegations without replacing parallel work |
-| `src/process-runtime/original-runtime.ts` | Original Runtime composition, native-port adaptation, source registration, management lifecycle and verified root adoption |
+| `src/process-runtime/material-fetch.ts` | Checks the current Assignment and receiver grant, activates each requested batch and provides verified direct reads or resumable copies |
+| `src/process-runtime/parent-help.ts` | Handles revisioned child requests, authorized read-only supply turns and supplemental delegations alongside parallel work |
+| `src/process-runtime/pr-preflight.ts` | Checks pull request readiness and identifies regression tests before review |
+| `src/process-runtime/original-runtime.ts` | `OrganizationRuntime` binds GitHub reads to the authorized repository. The module composes the original Runtime, adapts native ports and manages Source registration, lifecycle and verified root adoption |
 | `src/process-runtime/parent-repository.ts` | Binds the selected parent repository to a task and grants Worker access to its pinned files |
 | `src/process-runtime/execution-summary.ts` | Reads the current validated Router and Worker settings from one consistent Store snapshot without starting an organization. |
 | `src/process-runtime/github-source-inspection.ts` | Verifies same-revision GitHub Source configuration without opening a connection or releasing account details |
@@ -412,10 +452,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/original-config.ts` | Lossless legacy configuration archive and original Settings/Prompts initialization and migration through their real version mechanisms |
 | `src/process-runtime/copy-seed.ts` | Applies copied organization Settings, Prompts and machine limits atomically during instance initialization with durable applied/failed receipts |
 | `src/process-runtime/engine-config.ts` | Legacy five-section schema and defaults retained for validation and migration archives |
-| `src/process-runtime/task-files.ts` | Durable deliverables and file access bound to the original Core execution directory |
+| `src/process-runtime/task-files.ts` | `TaskFiles` binds deliverables to the execution directory, inspects archive entries and file signatures for repository or dependency payloads, verifies registration constraints and resolves authorized finalized versions |
 | `src/process-runtime/worker-capabilities.ts` | Shared supported Worker tool and selected-skill configuration schemas |
 | `src/process-runtime/capability-drain.ts` | Durable configuration admission holds, exact active-work projection and confirmed stopping through the original Runtime and Engine |
-| `src/process-runtime/delegation-contract.ts` | Machine commands, direct capability catalogs, linked assignments and the ancestry of verified results |
+| `src/process-runtime/delegation-contract.ts` | Machine commands, direct capability catalogs, linked assignments, structured acceptance criteria and the ancestry of verified results |
 | `src/process-runtime/research-draft-worker.ts` | Shares one draft search per research assignment, reuses a completed proposal and rechecks the caller's authority before returning it |
 | `src/process-runtime/research-verification.ts` | Runs the original metrics tests against reviewed comparison changes, searches for a unique passing draft and records candidate verification results |
 | `src/process-runtime/research-receipt.ts` | Verifies a child's test receipt against the authorized inputs, assignment and delivered file, and checks automatic repair evidence against the earlier rejection |
@@ -424,18 +464,40 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/github-draft-owner.ts` | Uses the connection owner's identity to verify refs, create or recover the authorized draft, and read back its versions |
 | `src/process-runtime/github-draft-attempt.ts` | Persists the draft write intent and fences unresolved remote effects before reuse |
 | `src/process-runtime/github-draft-prior.ts` | Rechecks the exact predecessor result through the original owner without issuing a write |
-| `src/process-runtime/handoff.ts` | Binds the transfer window and materialization to the current assignment and immutable manifest |
+| `src/process-runtime/handoff.ts` | Binds transfers to the current assignment and immutable manifest. Checks required materials and records optional fallback decisions |
+| `jarvis/process-runtime/artifact-http.mjs` | Checks the requesting principal and grant before serving a version over HTTP |
 | `jarvis/process-runtime/artifact-batch.mjs` | Leases authenticated producer generations for handoffs with independent authorization on each chunk |
+| `jarvis/dsh/runtime.mjs` | Opens the shared project store, registry and external operation ledger. `ProjectRepositories` resolves project accounts and branches. `GithubSubscriptions` subscribes eligible organizations using their saved Source configuration |
+| `jarvis/workspace-hub/index.mjs` | Exposes the workspace services used by the host |
+| `jarvis/workspace-hub/credential-resolver.mjs` | Resolves the selected account through GitHub CLI, macOS Keychain or Windows DPAPI. `GithubApi` handles authenticated calls on the host. `CredentialError` carries failures and command output is stripped of credentials |
+| `jarvis/workspace-hub/repo-registry.mjs` | `RepoRegistry` stores account metadata, project aliases and organization policies. `evaluateRepoPermission` checks each operation. `ExternalOperationLedger` tracks writes and reconciliation. `GithubCollectorStore` records polling leases and subscription cursors |
+| `jarvis/workspace-hub/github-collector.mjs` | `GithubCollector` shares an upstream poll by account and repository. Each department and stream advances independently after durable acceptance under a current lease |
+| `jarvis/workspace-hub/shared-task-store.mjs` | Owns the workspace database, Ticket directory identities, slot leases, waiters, checkpoints and recovery state |
+| `jarvis/workspace-hub/material-grant-store.mjs` | `MaterialGrantStore` finalizes immutable versions, checks lineage, project or restricted grants, verifies signed constraints and reuse proofs, and resumes writable copies |
+| `jarvis/workspace-hub/host-repo-broker.mjs` | Reads remote pull and release state for reconciliation after an uncertain operation |
+| `jarvis/workspace-hub/workspace-reclaimer.mjs` | `WorkspaceReclaimer` verifies eligible legacy workspaces, moves them to recoverable storage and handles restoration and expiry |
+| `jarvis/workspace-hub/bare-hub.mjs` | Synchronizes Git objects, pins revisions and checks worktree state |
+| `jarvis/workspace-hub/warm-slot-pool.mjs` | `WarmSlotPool` queues requests, prepares a checkout under its lease, saves or restores unfinished work and cleans slots before reuse |
+| `jarvis/process-runtime/manager.mjs` | Connects authenticated organization processes to the host's workspace allocator, repository broker and subscriptions. Rechecks organization and capability changes during preparation |
+| `jarvis/process-runtime/host-repo-broker.mjs` | `HostRepoBroker` serves Git Smart HTTP on loopback, validates proposed ref updates and mediates permitted GitHub CLI operations with host credentials. `BrokerError` supplies the HTTP status for a refusal |
+| `jarvis/process-runtime/slot-workspace-mount.mjs` | `resolveTicketWorkspace` checks the order and repository scope. `WorkspaceAllocator` mounts and releases leased checkouts. `handoffForTicket` checks the producer and recipients before sharing commit identities |
+| `jarvis/process-runtime/native-host.mjs`, `worker-execution.mjs` | Bound Git discovery and managed skill roots, check file and shell access against the current Ticket and mounts, and bind tool launches to the host permit and material grants |
+| `jarvis/process-runtime/operation-changes.mjs` | `OperationChanges` and `StopFences` coordinate revocation and worker stops. `LaunchLock` serializes changes with the final synchronous launch check |
+| `jarvis/process-runtime/operation-permits.mjs` | `OperationPermits` checks the execution epoch, topology, capabilities and repository grant revisions, and validates reuse constraints before starting work |
+| `jarvis/process-runtime/control.mjs`, `capability-applications.mjs` | `SystemControl` manages organization lifetimes and reports failed requests with `SystemControlError`. `CapabilityApplications` tracks pending capability changes and applies them after active work drains |
+| `jarvis/process-runtime/health-inspector.mjs` | `HealthInspector` checks configuration and availability at save, startup and dispatch |
+| `jarvis/process-runtime/team-provisioner.mjs`, `organization-copy.mjs` | `TeamProvisioner`, also exported as `TeamSetup`, coordinates the reviewed organization copy and project setup, recording progress and recovery information |
 | `src/process-runtime/github-draft-local.ts` | Prepares a ticket's working checkout, records the commits its worker creates and exports the frozen candidate's objects |
 | `src/process-runtime/github-draft-push.ts` | Prepares the repository objects for development and verifies the received commit history and source branch before pushing through the management connection |
 | `src/process-runtime/github-draft-history.ts` | Records an in-flight delivery on the original group order and reconciles the management connection's observations with its conversation |
 | `src/process-runtime/github-draft-file.ts` | Reads a changed file at the issued draft's fixed commit and verifies its Git blob through the original management connection |
 | `src/process-runtime/parent-repository.ts`, `parent-repository-objects.ts` | Reads the selected version of the parent repository for an authorized ticket through bounded Git object access |
 | `src/process-runtime/department-waits.ts` | Original ticket waits, durable readiness notifications and authority checks before a department can take over |
-| `src/process-runtime/artifact-contract.ts` | Producer, assignment, digest and chunk bounds for versioned handoff files |
-| `src/process-runtime/delegation-ingress.ts` | Durable authenticated child ingress, isolated preparation, core admission and command receipts |
+| `src/process-runtime/artifact-contract.ts` | Validates file identity, producer, Assignment, digest and chunk bounds. Caps `codeCoordinates` at eight repositories and checks the 4,096-byte budget on the complete UTF-8 JSON envelope |
+| `src/process-runtime/deterministic-admission.ts` | `DeterministicAdmission` verifies the original requirement reference and derives risk from the authenticated internal request |
+| `src/process-runtime/delegation-ingress.ts` | Authenticates child commands, selects direct admission or isolated preparation, preserves indexed history and records command receipts |
 | `src/process-runtime/delegation-preparation.ts` | Preparation request identities, deadline receipts, retry limits and original task material |
-| `src/process-runtime/delegation-executor.ts` | Fixed parent Assignment to child binding, proxy controls, result reconciliation and completion fences |
+| `src/process-runtime/delegation-executor.ts` | Binds a parent Assignment to a child, checks dispatch constraints, forwards acceptance criteria and coordinates help, finalized files, proxy controls and result reconciliation |
 | `src/process-runtime/delegation-history.ts` | Verifies scoped history references against the original immutable delegation and reconstructs the original text |
 | `src/process-runtime/explicit-retries.ts` | Persists the user's retry request until the original assignment confirms cleanup and Core can start its replacement |
 | `src/jarvis-gateway/contracts.ts` | Submit/query schemas, trusted user-turn identity, immutable commands and targets, feedback delivery contracts, reference matching and stable hashes |
@@ -451,7 +513,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
-| `src/client/github-connection.tsx` | GitHub connection form, Token erasure, attempt polling/cancellation, advanced CLI selection and separately saved receiving preferences |
+| `src/client/github-connection.tsx` | GitHub connection form, repository access mode, token erasure, attempt polling and cancellation, advanced CLI selection and separately saved receiving preferences |
 | `src/client/parent-repository.tsx`, `parent-repository.css` | Organization project card with the selected source, commit, read permission and actions for changing repositories |
 | `src/client/guards.ts` | Checks the shape of JSON objects received at browser API boundaries |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
@@ -472,6 +534,23 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
+| `jarvis/projects-matters.mjs`, `store.mjs` | Define project assets, matter lifecycles, work links, autonomy grants and decisions. Jarvis's `Store` persists settings and conversation state |
+| `jarvis/dsh/index.mjs`, `gateway.mjs`, `organization-gateway.mjs` | Expose the Jarvis plugin. `JarvisGateway` and `OrganizationGateway` link the conversation to submitted work and project the resulting events |
+| `jarvis/dsh/work-matter-ledger.mjs`, `matter-control.mjs` | Maintain the links from work references to matters, restore decisions, find unanswered requests and recover pause and resume operations |
+| `jarvis/dsh/org-management-tools.mjs`, `original-management.mjs` | Check management actions against current ownership and expose saved settings and prompts for dormant departments |
+| `jarvis/dsh/model-discovery.mjs`, `read-capabilities.mjs` | Discover available models and provide scoped directory, report and immutable file preview reads |
+| `jarvis/dsh/dependency-store.mjs` | Shares frozen dependency installations through verified release leases and prunes unused installations |
+| `jarvis/dsh/self-update-stage.mjs`, `self-update-worker.mjs`, `self-update.mjs` | Assemble, validate and activate a managed release while keeping the previous release available for rollback |
+| `jarvis/dsh/setup-local.mjs`, `launch-local.mjs`, `macos-control.mjs`, `server-log-filter.mjs` | Configure and start the local service, control shutdown on macOS and redact sensitive details from server output |
+| `jarvis/operation-logs/index.mjs`, `sources.mjs` | `OperationLogs` collects observations through `Sources`, which reads bounded snapshots and reports gaps in coverage |
+| `jarvis/operation-logs/correlation.mjs`, `store.mjs` | `Correlations` connects requests, reviews and deliveries. `LogStore` persists sanitized records and reconstructs timelines and usage totals |
+| `jarvis/public/chat.js`, `layout.js`, `project-hub.js`, `projects-matters.js` | Present conversations, project assets, sibling matters and controls for pausing or resuming work |
+| `jarvis/public/organization-copy.js` | Shows the team copy selection and provisioning progress |
+| `jarvis/public/operation-logs.js`, `operation-logs.css` | Render the operation timeline, usage breakdown and event details |
+| `scripts/migrate-v2-architecture.mjs` | Drains writers, checks backup restoration, separates project instructions from prompt defaults and preserves conversation turns during migration |
+| `docs/governance/v2-redesign-ledger.json` | Assigns 50 audit findings, 18 failure scenarios and five product decisions to batches. Each entry names the required production evidence and tests, plus any forbidden patterns |
+| `docs/governance/v2-test-baseline.json` | Freezes the source commit, per-file SHA-256, declaration counts and skip markers. Keeps the retirement batch, replacement paths, minimum case count and reason separate from that inventory |
+| `scripts/verify-v2-redesign-gate.mjs` | Runs the v2 checks through the CLI or `verifyV2RedesignGate`. Step 0 checks the ledger and test baseline. Batches 1–4 also check production wiring, forbidden patterns, test coverage and deferrals cumulatively |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the main and Source plugins, with Feishu disabled. The optional `./jarvis-gateway` and `./jarvis` entries, Jarvis preset and embedded Web panel are also packaged, but disabled until explicitly configured. Jarvis code lives in `jarvis/dsh/` and `jarvis/public/`; it uses the Gateway service rather than the Engine or Store directly. Its Session projection and Gateway transport database are separate from the authoritative superagent task state.
 
@@ -481,6 +560,32 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `jarvis/v2-redesign-gate.test.mjs` | Step 0 against the checkout and isolated failure cases for baseline changes, replacement accounting, missing callers, forbidden patterns and deferred requirements |
+| `tests/v2-scoped-router.spec.ts`, `v2-risk-routing.spec.ts` | Work isolation, stale decisions, participant limits, independent plan review and risk derived from the original request |
+| `tests/v2-deterministic-admission.spec.ts`, `v2-external-admission.spec.ts` | Preservation of the original internal request and revalidation of external intake after asynchronous lookups |
+| `tests/v2-project-profile.spec.ts`, `v2-dynamic-prompts.spec.ts` | Immutable project manifests, current role and parent instructions and detection of changes during a turn |
+| `tests/role-template-purity.spec.ts`, `v2-role-skills.spec.ts` | Separation of shared role instructions from project details, read-only review duties and independent QA |
+| `tests/v2-material-grant.spec.ts`, `v2-resumable-copy.spec.ts` | Authorized reads after producer cancellation, provenance, registration proof, revocation and digest checks on interrupted copies |
+| `tests/v2-supply-action.spec.ts`, `v2-must-reuse.spec.ts` | Parent permissions and retry limits, required source material and recorded fallback decisions for optional drafts |
+| `tests/v2-acceptance-spec.spec.ts`, `v2-quality-review.spec.ts` | Frozen criteria and digests, evidence for the same candidate and the user decision after independent reviews |
+| `tests/v2-join-barrier.spec.ts`, `v2-completion-policy.spec.ts` | Arrival order, review recovery, pending work, saved artifacts and evidence required for completion |
+| `tests/v2-pull-registry.spec.ts` | Multiple roles following the same pull request across persistence and replay |
+| `jarvis/v2-host-attested-constraints.test.mjs`, `v2-operation-permits.test.mjs` | Signed source and output checks, live grants and prevention of queued launches after changes to any of the four revisions |
+| `jarvis/v2-artifact-preview.test.mjs` | Organization calendar dates and access to the original immutable version |
+| `jarvis/v2-health-inspector.test.mjs`, `v2-idle-management.test.mjs` | Validation of actual role and model choices and management reads without waking a stopped department |
+| `jarvis/v2-team-provision.test.mjs`, `v2-workspace-reclaim.test.mjs` | Copy and project setup recovery, verified isolation of old workspaces and restoration without overwriting newer files |
+| `jarvis/v2-matter-control.test.mjs`, `v2-safe-pause.test.mjs` | Current ownership at commit, launch prevention during pause, outstanding external operations and recovery |
+| `jarvis/v2-ghost-ticket.test.mjs`, `v2-l1-rebuild.test.mjs` | Discovery of unanswered requests and reconstruction of linked Worker decisions without duplicate events |
+| `jarvis/v2-autonomy-grant.test.mjs`, `v2-sibling-matters.test.mjs` | Explicit user authorization, bounded continuation and independent milestones under one project |
+| `jarvis/v2-projects-matters-ui.test.mjs` | Direct pause, confirmation, resume and reopen controls in the project view |
+| `jarvis/v2-operation-logs.test.mjs`, `v2-operation-logs-replay.test.mjs` | Attribution of elapsed time during parallel work, missing observations and replay of shared requests without double counting |
+| `jarvis/v2-migration.test.mjs`, `v2-dependency-store.test.mjs`, `v2-self-update.test.mjs` | Prompt migration, shared installs and lease retention for active and rollback releases |
+| `jarvis/v2-server-log.test.mjs` | Classification of routine server output, failures and redaction of sensitive details |
+| `jarvis/dsh/gateway.test.mjs`, `organization-gateway.test.mjs`, `jarvis/autonomous-delegation-closure.test.mjs` | Conversation and organization delivery, deduplication and recovery of delegated work |
+| `jarvis/workspace-hub/repo-registry.test.mjs` | Project aliases, metadata isolation, inherited permissions, uncertain writes, competing collectors and independent subscription recovery |
+| `jarvis/workspace-hub/slot-mount-and-isolation.test.mjs` | Git and skill boundaries, queue order, cancellation, preparation, cleanup, checkpoint recovery and a Worker starting in its Ticket directory |
+| `jarvis/process-runtime/host-repo-broker.test.mjs` | Git traffic over loopback, credential isolation, ref and role restrictions, live permit checks and recovery of interrupted writes |
+| `jarvis/process-runtime/code-coordinates.test.mjs` | Exact multi-repository handoffs, lease-scoped remotes, revocation and rejection of repository payloads while preserving ordinary deliverables |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/gateway-routing.spec.ts` | Constrained command identity, exclusive Threads, fixed targets, current-question answers, replay, authorization, atomic consumption and rollback |
 | `tests/gateway-store.spec.ts` | Command identity indexing, schema 12 upgrade/rollback, receipt feedback context and the constrained public Source path |
@@ -527,6 +632,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/operation-scope.spec.ts` | Checks that a delegated Worker can reuse only the tool scope authorized by the original active assignment. |
 | `tests/model-verification.spec.ts` | Verify the Worker selection, original scope, capability limits and failure handling for project model tests. |
 | `tests/task-materials.spec.ts` | Exact material versions, attested facts, freshness, target isolation and duplicate contract rejection |
+| `tests/task-files.spec.ts` | Git bundle signatures, legitimate resource bundles, repository and dependency paths, the multi-repository byte budget, tar checksums, PAX sizes and ZIP64 entries |
 | `tests/delegation-history.spec.ts` | Exercises exact reconstruction, paging, escaped text, mismatched or missing indexes and scope boundaries |
 | `tests/process-delegation-races.spec.ts` | Late input and rejected-control completion fences, stop during missing-query, transport failure visibility and recovery |
 | `tests/process-result-review.spec.ts` | Original native main Session judges a partial repair, continues local or child validation, checks the actual file revision, retains evidence and accepts before the original Channel receives a result |
@@ -564,7 +670,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
-| `tests/github-connection.spec.ts` | Connection validation, immutable account replacement, optimistic saves, cancellation, persisted attempts, restart recovery and CLI discovery |
+| `tests/github-connection.spec.ts` | Read-only and write connection requests, account replacement, optimistic saves, cancellation, persisted attempts, restart recovery and CLI discovery |
 | `tests/github-portable.spec.ts` | Trust checks and profile isolation for automatically discovered GitHub CLI executables |
 | `tests/github-credentials.spec.ts` | Windows DPAPI and wrapper isolation through Commands, worker shims and Git credential helpers; argument/stdin/exit propagation and process-tree cancellation |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
@@ -613,9 +719,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; `command.ts`, platform command decoding for host fixtures; `gateway-persistence.ts`, the abrupt-exit SQLite child fixture; and `async.ts`.
 
+Run `pnpm run test:v2-gate` for Step 0. The frozen inventory covers `tests/**/*.spec.ts`, `tests/**/*.spec.tsx` and the `.test.mjs`, `.e2e.mjs` and `.native.mjs` suites under `jarvis/` and `scripts/`. It counts declaration sites, so a parameterized test contributes one site regardless of how many cases it runs. A replacement contributes only its net new cases, and its batch must have been reached. Run `node scripts/verify-v2-redesign-gate.mjs --batch 1` to include the first batch or `--batch all` to check all four batches. These static checks leave runtime behavior and recovery to the corresponding test suites.
+
 ## Persistence
 
-The superagent domain database is `<stateDir>/orchestrator.sqlite`, which only the Store opens. Optional Jarvis/Gateway modules own separate projection/transport databases; neither replaces the domain Store as the task authority.
+The Store owns writes to the superagent domain database at `<stateDir>/orchestrator.sqlite`. The host can open a read-only connection to verify a Ticket or a saved Source subscription. Optional Jarvis and Gateway modules own separate databases for conversation views and message transport.
+
+The workspace hub uses its own `hub.sqlite`. It records credential metadata, project repositories, organization policies, external write attempts, collector leases, subscription cursors and workspace leases. The host binds these records to verified orders and Assignments. The Engine retains authority over Ticket state.
+
+### Domain tables in `orchestrator.sqlite`
 
 | Table | Holds | Written by |
 | --- | --- | --- |

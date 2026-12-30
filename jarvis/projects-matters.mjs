@@ -1027,19 +1027,126 @@ function normalizeWorkRefs(raw, limit = LIMITS.maxWorkRefsPerMatter) {
 
 const sourceKinds = ['git', 'folder', 'url', 'cloud-doc', 'mcp'];
 const writePolicies = ['worktree', 'readonly-link', 'small-snapshot', 'sparse-overlay', 'inplace'];
+export const MAX_PROJECT_REPOSITORIES = 8;
+export function checkProjectRepositoryCount(count) {
+  if (count > MAX_PROJECT_REPOSITORIES) throw new UserError('每个项目最多可以使用 8 个仓库，请减少仓库数量后再保存。', 400);
+}
+
+// Keep project input and checkout names consistent with CodeCoordinateSchema.
+// Reject invalid raw text before normalization can silently change a binding.
+export function assertCoordinateFields({ repoId, alias, slug, defaultBranch }) {
+  for (const name of [repoId, alias]) {
+    if (name !== undefined && (typeof name !== 'string' || !name || name.length > 200 || !name.isWellFormed() ||
+        name.trim() !== name || /[\\/:*?"<>|\x00-\x1f\x7f]|[.]$/.test(name)))
+      throw new UserError('仓库编号或别名无效，请使用 1 到 200 个字符，去掉首尾空格、末尾的点和文件名中不能使用的符号。', 400);
+  }
+  if (slug !== undefined && (typeof slug !== 'string' || slug.length > 300 || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(slug)))
+    throw new UserError('请按“账号/仓库名”填写仓库地址，长度不能超过 300 个字符。', 400);
+  const branch = defaultBranch;
+  if (branch !== undefined && (typeof branch !== 'string' || !branch || branch.length > 255 || !branch.isWellFormed() ||
+      branch.startsWith('-') || /[\x00-\x20\x7f~^:?*\\\[]|\.\.|@\{|[.]$/.test(branch) ||
+      branch.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))))
+    throw new UserError('请填写有效的 Git 默认分支名称，长度不能超过 255 个字符。', 400);
+}
+
+// Project settings and older work snapshots can contain a full branch ref.
+// Compare and store the short name that RepoRegistry and Git fetch use.
+export function normalizeDefaultBranch(value) {
+  if (value == null) return value;
+  const branch = typeof value === 'string' ? value.replace(/^refs\/heads\//, '') : value;
+  assertCoordinateFields({ defaultBranch: branch });
+  if (branch === 'HEAD' || branch === '@' || branch.startsWith('refs/'))
+    throw new UserError('请填写 Git 分支名称，例如 main 或 release/v1。', 400);
+  return branch;
+}
+
+export function normalizeBranchEntries(entries) {
+  return entries.map(entry => entry?.defaultBranch == null ? entry :
+    { ...entry, defaultBranch: normalizeDefaultBranch(entry.defaultBranch) });
+}
+
+export function normalizeAssetBranches(assets) {
+  return { ...assets,
+    ...(Array.isArray(assets.sources) && { sources: normalizeBranchEntries(assets.sources) }),
+    ...(Array.isArray(assets.repositories) && { repositories: normalizeBranchEntries(assets.repositories) }) };
+}
+
+// Validate the serialized handoff, including its envelope and JSON escaping.
+// Before checkout the object format may still be SHA-256. Reserve the full
+// generated repository ID and a PR number even when neither exists yet.
+export function checkProjectCoordinateBytes(repositories) {
+  checkProjectRepositoryCount(repositories.length);
+  for (const repository of repositories) assertCoordinateFields(repository);
+  const sha = '0'.repeat(64);
+  const codeCoordinates = repositories.map(repo => ({
+    repoId: repo.repoId ?? 'repo-' + '0'.repeat(32), alias: repo.alias,
+    ...(repo.slug && { slug: repo.slug }),
+    ...(repo.defaultBranch && { branch: repo.defaultBranch }),
+    baseSha: sha, headSha: sha, treeSha: sha, prNumber: Number.MAX_SAFE_INTEGER,
+  }));
+  if (Buffer.byteLength(JSON.stringify({ codeCoordinates }), 'utf8') >= 4096)
+    throw new UserError('仓库版本信息过长，请缩短仓库别名或分支名称后再保存。', 400);
+}
+
+function repositorySlug(address) {
+  return address?.match(/^(?:(?:https:\/\/|ssh:\/\/git@)github\.com\/|git@github\.com:)?([^/:]+\/[^/]+?)\/?$/i)?.[1]
+    .replace(/\.git$/i, '');
+}
+
+function checkDeclaredRepositories(assets) {
+  const entries = new Map();
+  const declarations = [...assets.sources.filter(source => source.kind === 'git'),
+    ...(assets.repositories ?? []), ...(assets.repositoryUrl ? [assets.repositoryUrl] : [])];
+  for (const raw of declarations) {
+    const item = typeof raw === 'string' ? { repositoryUrl: raw } : raw;
+    const address = item.remoteUrl ?? item.repositoryUrl ?? item.url ?? item.slug;
+    const slug = repositorySlug(address);
+    const key = slug ? 'github:' + slug.toLowerCase() : 'source:' + item.alias;
+    const previous = entries.get(key);
+    const alias = previous?.alias ?? item.alias ?? (entries.size && slug ? slug.split('/')[1] : 'main');
+    const group = previous?.group ?? [];
+    group.push(item);
+    entries.set(key, { alias, slug, defaultBranch: item.defaultBranch ?? previous?.defaultBranch, group });
+  }
+  // One required declaration wins across alternate GitHub URL forms, even
+  // when an optional declaration follows it in another settings section.
+  for (const { group } of entries.values()) {
+    if (group.some(item => item.required === true)) for (const item of group) item.required = true;
+  }
+  checkProjectCoordinateBytes([...entries.values()]);
+}
+
+function repositoryPolicy(raw) {
+  const policy = {};
+  if (raw.defaultRole !== undefined) {
+    if (!['none', 'read-verify', 'branch-write', 'release-merge', 'write'].includes(raw.defaultRole))
+      throw new UserError('请选择有效的仓库权限。', 400);
+    policy.defaultRole = raw.defaultRole;
+  }
+  if (raw.accessMode !== undefined) {
+    if (!['read', 'read-only', 'write'].includes(raw.accessMode)) throw new UserError('请选择只读或允许写入。', 400);
+    policy.accessMode = raw.accessMode;
+  }
+  return policy;
+}
 
 export function normalizeAssetSource(raw) {
-  rejectUnknownKeys(raw, ['alias', 'kind', 'localPath', 'remoteUrl', 'defaultBranch', 'writePolicy', 'required'],
+  rejectUnknownKeys(raw, ['alias', 'kind', 'localPath', 'remoteUrl', 'defaultBranch', 'writePolicy', 'required', 'defaultRole', 'accessMode'],
     '请检查项目来源的填写格式。');
-  const alias = typeof raw.alias === 'string' ? raw.alias.normalize('NFC').trim() : '';
-  if (!alias || SINGLE_LINE_CONTROL.test(raw.alias) || /[\\/:]|[.]$/.test(alias)) {
+  // Detection uses null for a source whose default branch is unknown.
+  const defaultBranch = normalizeDefaultBranch(raw.defaultBranch);
+  assertCoordinateFields({ alias: raw.alias });
+  const alias = typeof raw.alias === 'string' ? raw.alias.normalize('NFC') : '';
+  if (!alias || SINGLE_LINE_CONTROL.test(raw.alias)) {
     throw new UserError('请为来源取一个有效的别名，不能用路径作别名。', 400);
   }
+  if (alias !== raw.alias) assertCoordinateFields({ alias });
   if (!sourceKinds.includes(raw.kind)) throw new UserError('请选择有效的来源类型。', 400);
   const source = { alias, kind: raw.kind };
+  if (source.kind === 'git') Object.assign(source, repositoryPolicy(raw));
   // A path can contain consecutive spaces. Never collapse, trim or truncate it.
   for (const key of ['localPath', 'remoteUrl', 'defaultBranch']) {
-    const value = raw[key];
+    const value = key === 'defaultBranch' ? defaultBranch : raw[key];
     if (value == null) continue;
     if (typeof value !== 'string' || !value.trim() || SINGLE_LINE_CONTROL.test(value)) {
       throw new UserError('请检查来源的本机路径、网址和默认分支。', 400);
@@ -1047,6 +1154,7 @@ export function normalizeAssetSource(raw) {
     source[key] = value;
   }
   if (source.kind === 'git' && source.remoteUrl) {
+    assertCoordinateFields({ slug: repositorySlug(source.remoteUrl) });
     const protocol = /^([a-z][\w+.-]*):\/\//i.exec(source.remoteUrl)?.[1].toLowerCase();
     if (/^[-\s]|^[^/:]+::/.test(source.remoteUrl) ||
         (protocol && !['http', 'https', 'ssh', 'git', 'git+ssh', 'file'].includes(protocol))) {
@@ -1065,18 +1173,49 @@ export function normalizeAssetSource(raw) {
 }
 
 /** Validate a complete replacement without applying machine-specific defaults. */
-export function normalizeProjectAssets(raw) {
-  rejectUnknownKeys(raw, ['sources', 'dependencyCache', 'env'], '请检查项目资料的填写格式。');
-  if (!Array.isArray(raw.sources)) throw new UserError('请提供项目来源列表。', 400);
+export function normalizeProjectAssets(raw, { forWork = false } = {}) {
+  rejectUnknownKeys(raw, ['sources', 'dependencyCache', 'env', 'repositories', 'repositoryUrl', 'materialVisibility'], '请检查项目资料的填写格式。');
+  const { materialVisibility = 'matter_lineage' } = raw;
+  if (!['matter_lineage', 'project_shared', 'restricted_ops'].includes(materialVisibility))
+    throw new UserError('请选择有效的成果可见范围。', 400);
+  const list = raw.sources ?? (raw.repositories || raw.repositoryUrl ? [] : undefined);
+  if (!Array.isArray(list) || raw.repositories !== undefined && !Array.isArray(raw.repositories))
+    throw new UserError('请提供项目来源列表。', 400);
   const aliases = new Set();
-  const sources = Array.from(raw.sources, item => {
+  const sources = Array.from(list, item => {
     const source = normalizeAssetSource(item);
     const key = source.alias.toLowerCase();
     if (aliases.has(key)) throw new UserError('同一项目内的来源别名不能重复，请换一个别名。', 400);
     aliases.add(key);
     return source;
   });
-  const assets = { sources };
+  // Keep legacy project snapshots and their scope hashes stable. Resolve an
+  // omitted visibility when creating the work's own durable scope below.
+  const assets = { sources, ...((forWork || raw.materialVisibility !== undefined) && { materialVisibility }) };
+  const git = sources.filter(s => s.kind === 'git');
+  checkProjectRepositoryCount(git.length);
+  const repository = item => {
+    const entry = typeof item === 'string' ? { repositoryUrl: item } : item;
+    rejectUnknownKeys(entry, ['alias', 'repositoryUrl', 'remoteUrl', 'url', 'slug', 'defaultBranch', 'isDefault',
+      'localCheckoutPath', 'localPath', 'defaultRole', 'accessMode', 'required'], '请检查仓库信息。');
+    assertCoordinateFields({ alias: entry.alias, slug: entry.slug });
+    const address = entry.remoteUrl ?? entry.repositoryUrl ?? entry.url ?? entry.slug;
+    if (typeof address !== 'string' || !address.trim() || SINGLE_LINE_CONTROL.test(address) ||
+        entry.isDefault != null && typeof entry.isDefault !== 'boolean') throw new UserError('请填写有效的仓库地址。', 400);
+    const source = normalizeAssetSource({ kind: 'git', alias: entry.alias ?? 'main', remoteUrl: address,
+      localPath: entry.localCheckoutPath ?? entry.localPath, defaultBranch: entry.defaultBranch, required: entry.required });
+    if (typeof item === 'string') return item;
+    return { ...entry, ...(source.defaultBranch && { defaultBranch: source.defaultBranch }), ...repositoryPolicy(entry) };
+  };
+  if (raw.repositories !== undefined) {
+    checkProjectRepositoryCount(raw.repositories.length);
+    assets.repositories = raw.repositories.map(repository);
+  }
+  if (raw.repositoryUrl !== undefined) {
+    if (typeof raw.repositoryUrl !== 'string') throw new UserError('请填写有效的仓库地址。', 400);
+    assets.repositoryUrl = repository(raw.repositoryUrl);
+  }
+  checkDeclaredRepositories(assets);
   if (raw.dependencyCache !== undefined) {
     rejectUnknownKeys(raw.dependencyCache, ['strategy'], '请检查依赖缓存的设置。');
     const { strategy } = raw.dependencyCache;
@@ -1124,7 +1263,7 @@ export function collectWorkAssetScopes(value, { projectIds = [], matterIds = [],
     // An explicit project tag alongside its matter does not mount the project twice.
     for (const matterId of ids.size ? ids : [null]) {
       scopes.push({ projectId, projectKey: projectId, ...(matterId && { matterId }),
-        scopeId: JSON.stringify([projectId, matterId]), ...normalizeProjectAssets(project.assets) });
+        scopeId: JSON.stringify([projectId, matterId]), ...normalizeProjectAssets(project.assets, { forWork: true }) });
     }
   }
   for (const [index, mount] of adHocMounts.entries()) {
@@ -1256,8 +1395,11 @@ export function hasAutonomyGrant(matter, project) {
 
 // Only explicit user actions start an allowance. Preserve command IDs across rounds
 // so that a late delivery cannot be charged to the next grant.
-function grantAutonomy(matter, state, revision) {
+function grantAutonomy(store, matter, state, revision) {
   if (matter.involvement !== 'auto') { delete matter.autonomyGrant; return; }
+  // A bound runtime grants only on the verified, completed user message in
+  // Store.updateTurn. Neither a projection nor a new work can renew its quota.
+  if (store.sessionBinding?.()) return;
   const project = state.projects.find(item => item.id === matter.projectId);
   matter.autonomyGrant = { id: makeId('grant'), at: nowIso(), revision, scopeHash: scopeHash(matter, project) };
   matter.autoContinueCount = 0;
@@ -1470,17 +1612,35 @@ export function getMatterById(store, matterId) {
 /** Request-local, read-only lookup for task and log lists. Never infer a link from a title or an ambiguous reference. */
 export function workMatterLookup(store) {
   const index = new Map();
+  const byId = new Map();
   try {
     const matters = store?.setting?.(PROJECTS_MATTERS_SETTING_ID)?.value?.matters;
     if (Array.isArray(matters)) for (const matter of matters) {
       if (!Array.isArray(matter?.workRefs) || typeof matter.id !== 'string' || typeof matter.title !== 'string') continue;
-      for (const ref of new Set(matter.workRefs)) index.set(ref, index.has(ref) ? null : matter);
+      byId.set(matter.id, matter);
+      for (const ref of new Set(matter.workRefs)) {
+        if (!index.has(ref)) index.set(ref, []);
+        index.get(ref).push(matter);
+      }
     }
-  } catch { return () => null; }
-  return (workRef, conversationId) => {
-    const matter = index.get(workRef);
-    return matter && (!matter.conversationId || matter.conversationId === conversationId) ? matter : null;
+  } catch { return Object.assign(() => null, { all: () => [] }); }
+  const all = (workRef, conversationId) => {
+    if (!isWorkRef(workRef)) return [];
+    const entries = (index.get(workRef) ?? []).filter(m => !m.conversationId || m.conversationId === conversationId);
+    const owners = new Set(entries);
+    if (conversationId && store?.mattersForWork) {
+      for (const id of store.mattersForWork(workRef, conversationId)) {
+        const matter = byId.get(id);
+        if (matter?.conversationId === conversationId) owners.add(matter);
+      }
+    }
+    return [...owners];
   };
+  // Existing single-target consumers must never silently pick a shared owner.
+  return Object.assign((workRef, conversationId) => {
+    const owners = all(workRef, conversationId);
+    return owners.length === 1 ? owners[0] : null;
+  }, { all });
 }
 
 export function findMatterByWorkRef(store, workRef) {
@@ -1602,10 +1762,13 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
       if (urls) for (const url of urls) fileUrls.add(url);
     }
     const projectObj = matter.projectId ? state.projects.find(p => p.id === matter.projectId) || null : null;
+    const matterIds = matter.activeWorkRef && matter.conversationId &&
+      store.mattersForWork?.(matter.activeWorkRef, matter.conversationId);
     const text = [matter.shortSub, matter.needAction].join('\n');
     const reviewText = matter.status === 'attention' ? reviewProse(text) : text;
     return {
       ...matter,
+      ...(matterIds?.length && { matterIds }),
       ...(reviewText !== text && { reviewText }),
       autonomyGranted: hasAutonomyGrant(matter, projectObj),
       activeWorkCanSubmit: canSubmit(matter),
@@ -1663,7 +1826,7 @@ function saveWithCas(store, expectedRevision, mutator, capture, { beforeProjectA
       }
       recheckSubmission(matter, nextState.projects);
     }
-    if (changes.size) beforeProjectAssetsChange?.();
+    if (changes.size) beforeProjectAssetsChange?.(changes);
     const saved = store.save(PROJECTS_MATTERS_SETTING_ID, expectedRevision, nextState);
     capture?.(saved.value);
     return saved;
@@ -1787,15 +1950,22 @@ const MATTER_STATUS_LABELS = Object.freeze({
 const toolWriteResult = Symbol('toolWriteResult');
 
 export async function mutateProject(store, input, options = {}) {
-  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'assets', 'logText', 'reason'];
+  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'assets', 'repositoryUrl', 'repositories', 'logText', 'reason'];
   rejectUnknownKeys(input, allowedKeys, '项目请求格式不正确');
   const { revision, action } = input;
   if (!['create', 'update', 'delete', 'add_log'].includes(action)) throw new UserError('不支持的项目操作', 400);
-  if (input.assets !== undefined && !['create', 'update'].includes(action)) {
+  const hasRepoFields = input.repositories !== undefined || input.repositoryUrl !== undefined;
+  if ((hasRepoFields || input.assets !== undefined) && !['create', 'update'].includes(action)) {
     throw new UserError('只能在新建或修改项目时设置来源。', 400);
   }
 
   await saveWithCas(store, revision, state => {
+    if (hasRepoFields) {
+      const previous = action === 'update' && state.projects.find(item => item.id === input.id)?.assets;
+      input = { ...input, assets: { ...(input.assets ?? previous ?? { sources: [] }),
+        ...(input.repositories !== undefined && { repositories: input.repositories }),
+        ...(input.repositoryUrl !== undefined && { repositoryUrl: input.repositoryUrl }) } };
+    }
     const timestamp = nowIso();
     if (action === 'create') {
       const id = input.id === undefined ? makeId('proj') : input.id;
@@ -2039,7 +2209,7 @@ export async function mutateMatter(store, input, options = {}) {
         createdAt: timestamp,
         updatedAt: timestamp,
       });
-      if (involvement === 'auto') grantAutonomy(matter, state, revision + 1);
+      if (involvement === 'auto') grantAutonomy(store, matter, state, revision + 1);
       state.matters.unshift(matter);
       return state;
     }
@@ -2246,7 +2416,7 @@ export async function mutateMatter(store, input, options = {}) {
         if (input.involvement !== matter.involvement || (input.involvement === 'auto'
           && !hasAutonomyGrant(matter, state.projects.find(item => item.id === matter.projectId)))) {
           matter.involvement = input.involvement;
-          grantAutonomy(matter, state, revision + 1);
+          grantAutonomy(store, matter, state, revision + 1);
           notes.push(input.involvement === 'auto' ? '切换为「自动推进」' : '切换回「重要节点问我」');
         }
       }
@@ -2354,7 +2524,6 @@ export async function mutateMatter(store, input, options = {}) {
       if (matter.status !== 'paused') throw new UserError('只有已暂停的事项才能恢复推进', 409);
       matter.status = 'active';
       matter.actionType = null;
-      if (options.deletedBy !== 'jarvis') grantAutonomy(matter, state, revision + 1);
       matter.shortSub = '已恢复推进，等待团队接续';
       pushTimeline(matter, '用户恢复推进该事项', { at: timestamp });
       matter.updatedAt = timestamp;
@@ -2392,7 +2561,6 @@ export async function mutateMatter(store, input, options = {}) {
       matter.activeQuestionId = null;
       matter.needAction = '';
       matter.options = [];
-      grantAutonomy(matter, state, revision + 1);
       matter.shortSub = `已确认方案：${label}`.slice(0, LIMITS.maxShortSubChars);
       pushTimeline(matter, `用户决定：${label}`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
@@ -2441,7 +2609,6 @@ export async function mutateMatter(store, input, options = {}) {
       const next = input.nextMilestone !== undefined ? validateMilestone(input.nextMilestone) : defaultNext;
       if (!next) throw new UserError('下一目标阶段不能为空', 400);
       matter.targetMilestone = next;
-      grantAutonomy(matter, state, revision + 1);
       matter.status = 'active';
       matter.actionType = null;
       matter.activeQuestionId = null;
@@ -2482,7 +2649,6 @@ export async function mutateMatter(store, input, options = {}) {
       matter.status = 'active';
       matter.doneAt = null;
       matter.actionType = null;
-      if (options.deletedBy !== 'jarvis') grantAutonomy(matter, state, revision + 1);
       matter.shortSub = '已重新打开，等待下一步安排';
       pushTimeline(matter, '用户重新打开该事项', { at: timestamp });
       matter.updatedAt = timestamp;
@@ -3219,7 +3385,8 @@ export function restoreMatterReceipts(store, { events, conversationId }, readDis
     const { state } = readNormalized(store);
     const recovered = new Map();
     for (const ref of refs) {
-      if (state.matters.some(m => m.workRefs.includes(ref)) || suppressedDispatch(state, ref, conversationId) ||
+      if (store.mattersForWork?.(ref, conversationId).length ||
+          state.matters.some(m => m.workRefs.includes(ref)) || suppressedDispatch(state, ref, conversationId) ||
           originalDispatch(store, ref, conversationId)) continue;
       const turn = readDispatch(ref);
       if (!turn || !dispatchSelection(turn.gatewayReceipts[0], turn.contextTags ?? []).ids.length) continue;
@@ -3706,7 +3873,7 @@ function projectMatterTurn(projection, {
       }, projectIds);
       if (hasNewReceipt && contextMatterTags.length <= 1 && involvementIntent === 'auto') {
         matter.involvement = 'auto';
-        grantAutonomy(matter, state, revision + 1);
+        grantAutonomy(store, matter, state, revision + 1);
       }
       state.matters.unshift(matter);
     }
@@ -4038,7 +4205,7 @@ function projectMatterTurn(projection, {
           applyRework(matter, prior, rework, timestamp);
         } else if (involvementIntent === 'auto') {
           matter.involvement = 'auto';
-          grantAutonomy(matter, state, revision + 1);
+          grantAutonomy(store, matter, state, revision + 1);
           pushTimeline(matter, '在主对话切换为「自动推进」（原有安全限制仍然有效）', { at: timestamp });
         } else if (involvementIntent === 'deep') {
           matter.involvement = 'deep';
@@ -4241,9 +4408,10 @@ export function recordBackgroundAutonomyReceipt(store, { matterId, batchId, rece
 export function recordWorkerDecisions(store, workRef, conversationId, entries) {
   store.atomic(() => {
     const { revision, state } = readNormalized(store);
+    const owners = new Set(store.mattersForWork?.(workRef, conversationId));
     let changed = false;
     for (const matter of state.matters) {
-      if (!matter.workRefs.includes(workRef) || matter.conversationId !== conversationId) continue;
+      if (matter.conversationId !== conversationId || !owners.has(matter.id) && !matter.workRefs.includes(workRef)) continue;
       const history = new Map(matter.decisions.map(row => [row.id, row]));
       for (const entry of [...entries].reverse()) {
         if (!/^dec-[a-f0-9]{32}$/.test(entry?.id) || !entry.instanceId || !entry.ticketId || !entry.assignmentId
@@ -4830,6 +4998,9 @@ async function runSingleProjectWriteOp(store, opObj, options) {
       throw new UserError('自动推进需要用户在当前对话中明确授权并指定事项。', 403);
     }
   }
+
+  const controlled = await options.controlMatter?.(opObj, revision);
+  if (controlled) return controlled;
 
   if (op === 'create_project') {
     const id = opObj.id !== undefined ? opObj.id : (opObj.projectId !== undefined ? opObj.projectId : makeId('proj'));

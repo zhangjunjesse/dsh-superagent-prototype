@@ -10,6 +10,12 @@ import { errorText, localized } from './text.ts'
 import { ActionLink, CheckSetupButton, Hint, SetupMessage } from './widgets.tsx'
 
 const working = (view: GithubConnectionView | undefined) => view?.job?.status === 'checking' || view?.job?.status === 'saving'
+type AccessMode = NonNullable<GithubConnectionInput['accessMode']>
+const savedMode = (source: SourceView): AccessMode => source.value.config.accessMode === 'read-only' ? 'read-only' : 'write'
+const accessLabels = {
+  'read-only': { zh: '只读', en: 'Read only' },
+  write: { zh: '读写', en: 'Read and write' },
+}
 const isWindowsCliPath = (value: unknown): boolean => typeof value === 'string'
   && (/^[A-Za-z]:[\\/]/.test(value.trim()) || /\.ps1$/i.test(value.trim()))
 
@@ -86,6 +92,7 @@ function ConnectionStatus({ source, view, error, refresh }: {
   return <div className="dt-github-status" data-state={statusState} aria-live="polite">
     <div className="dt-github-status-title"><StateDot state={statusState} />
       <strong>{t(error && !view ? 'githubConnectionStatus.unavailable' : `githubConnectionStatus.${mark.status}`)}</strong>
+      {connection?.configured && <Tag tone="quiet">{localized(t, accessLabels[savedMode(source)])}</Tag>}
       {connection?.managed && <Tag tone="quiet">{t('githubConnectionProtected')}</Tag>}
     </div>
     {connection?.repository && <div className="dt-github-current">
@@ -123,10 +130,10 @@ function TokenInput({ id, value, onChange }: { id?: string; value: string; onCha
     autoCapitalize="none" value={value} required placeholder="ghp_…" onChange={event => onChange(event.target.value)} /></span>
 }
 
-function ConnectionMethod({ method, setMethod, token, setToken, cli, setCli, view, source, disabled }: {
+function ConnectionMethod({ method, setMethod, token, setToken, cli, setCli, view, source, disabled, readOnly }: {
   method: GithubConnectionInput['method']; setMethod: (method: GithubConnectionInput['method']) => void
   token: string; setToken: (token: string) => void; cli: string; setCli: (cli: string) => void
-  view: GithubConnectionView | undefined; source: SourceView; disabled: boolean
+  view: GithubConnectionView | undefined; source: SourceView; disabled: boolean; readOnly: boolean
 }) {
   const { t } = usePanel()
   const [advanced, setAdvanced] = useState(false)
@@ -138,12 +145,17 @@ function ConnectionMethod({ method, setMethod, token, setToken, cli, setCli, vie
         onChange={next => { setToken(''); setMethod(next) }} />
     </div>
     {method === 'token' ? <div className="dt-github-auth">
-      <Field label={t('githubConnectionTokenLabel')} note={t('githubConnectionTokenHint')}>
+      <Field label={t('githubConnectionTokenLabel')} note={readOnly ? localized(t, {
+        zh: '请使用能读取这个仓库的 Token。提交后输入框会清空。',
+        en: 'Use a token that can read this repository. This field clears after submission.',
+      }) : t('githubConnectionTokenHint')}>
         <TokenInput value={token} onChange={setToken} />
       </Field>
-      <ActionLink href="https://github.com/settings/tokens/new?scopes=repo&description=Superagent">{t('githubConnectionCreateToken')}</ActionLink>
+      <ActionLink href={readOnly ? 'https://github.com/settings/tokens/new?description=Superagent'
+        : 'https://github.com/settings/tokens/new?scopes=repo&description=Superagent'}>{t('githubConnectionCreateToken')}</ActionLink>
     </div> : <div className="dt-github-auth">
-      <Hint>{t('githubConnectionExistingHint')}</Hint>
+      <Hint>{readOnly ? localized(t, { zh: '使用这台电脑上 GitHub CLI 已登录的账号读取仓库。',
+        en: 'Read the repository with the account signed in to GitHub CLI on this computer.' }) : t('githubConnectionExistingHint')}</Hint>
     </div>}
     {view && (!view.connection.configured || method === 'token' && !view.cli || (Boolean(source.problem) && Boolean(view.cli)))
       && <p className="dt-hint">{view.cli ? t('githubConnectionCliFound', { cli: view.cli }) : t('githubConnectionCliMissing')}</p>}
@@ -164,6 +176,11 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
   const { reload } = useSettings()
   const connection = useConnection(), { view } = connection
   const savedRepository = String(source.value.config.repository ?? '')
+  const savedAccess = savedMode(source)
+  const [accessDraft, setAccessDraft] = useState<AccessMode>()
+  const accessMode = accessDraft ?? savedAccess
+  const readOnly = accessMode === 'read-only'
+  const accessLabel = localized(t, { zh: '仓库访问权限', en: 'Repository access' })
   const [repository, setRepository] = useState(savedRepository)
   const [repositoryEdited, setRepositoryEdited] = useState(false)
   const [method, setMethod] = useState<GithubConnectionInput['method']>(department || source.value.config.repository && source.value.config.cli
@@ -182,7 +199,7 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
     if (completed.current === `${job.id}:${job.status}`) return
     completed.current = `${job.id}:${job.status}`
     if (job.status === 'connected') {
-      setRepositoryEdited(false); setCli(''); setToken('')
+      setRepositoryEdited(false); setAccessDraft(undefined); setCli(''); setToken('')
       if (activeJob.current === job.id || startedHere.current) {
         notifySettingsChanged({ kind: 'github-connection' })
         if (job.restarting) restart()
@@ -192,10 +209,10 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
     void Promise.allSettled([reload(), reloadState()])
   }, [job?.id, job?.status, job?.restarting, reload, reloadState, restart, notifySettingsChanged])
   const busy = connection.requesting || working(view)
-  const dirty = repositoryEdited && repository !== savedRepository || token.length > 0 || cli.length > 0
+  const dirty = repositoryEdited && repository !== savedRepository || accessMode !== savedAccess || token.length > 0 || cli.length > 0
   const draftId = useId()
   const discard = useCallback(() => {
-    setRepository(savedRepository); setRepositoryEdited(false); setToken(''); setCli('')
+    setRepository(savedRepository); setRepositoryEdited(false); setAccessDraft(undefined); setToken(''); setCli('')
     setMethod(department || savedRepository && source.value.config.cli ? 'existing' : 'token')
   }, [savedRepository, source.value.config.cli, department])
   useEffect(() => {
@@ -206,11 +223,12 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
   const canConnect = view?.available && !busy && repository.trim() && (method === 'existing' || token.trim())
   return <section className="dt-github-connection" aria-label={t('githubConnectionHeading')}>
     <ConnectionStatus source={source} view={view} error={connection.error} refresh={connection.refresh} />
-    {department && <Hint>{t('githubDepartmentPermissions')}</Hint>}
+    {department && !readOnly && <Hint>{t('githubDepartmentPermissions')}</Hint>}
     <form className="dt-github-connect-form" autoComplete="off" onSubmit={event => {
       event.preventDefault()
       if (!canConnect) return
       const input: GithubConnectionInput = { revision: source.revision, repository: repository.trim(), method,
+        ...(readOnly || accessMode !== savedAccess) ? { accessMode } : {},
         ...method === 'token' ? { token } : {}, ...cli.trim() ? { cli: cli.trim() } : {} }
       setToken(''); startedHere.current = true
       void connection.connect(input)
@@ -221,11 +239,26 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
           <Input autoComplete="off" spellCheck={false} value={repository} required placeholder="https://github.com/owner/repository"
             onChange={event => { setRepositoryEdited(true); setRepository(event.target.value) }} />
         </Field>
-        <ConnectionMethod method={method} setMethod={setMethod} token={token} setToken={setToken} cli={cli} setCli={setCli}
+        {(department || savedAccess === 'read-only') && <div className="dt-field">
+          <span className="dt-field-head">{accessLabel}</span>
+          <SegmentedControl<AccessMode> label={accessLabel} value={accessMode} disabled={busy || !view?.available}
+            options={(['read-only', 'write'] as const).map(value => ({ value, label: localized(t, accessLabels[value]) }))}
+            onChange={value => setAccessDraft(value === savedAccess ? undefined : value)} />
+          {readOnly && <Hint>{localized(t, source.value.enabled
+            ? { zh: '只需能读取仓库和通知，无需推送权限。此设置不会改变账号在 GitHub 上已有的权限。',
+              en: 'Only repository and notification read access is required. This does not change your GitHub account permissions.' }
+            : { zh: '只需能读取仓库，无需推送权限。保存连接不会开启消息接收。',
+              en: 'Only repository read access is required. Saving the connection does not turn on notifications.' })}</Hint>}
+          {!department && <Hint>{localized(t, { zh: '独立运行时，部署仍需账号有推送权限。',
+            en: 'Standalone deployment still requires push access.' })}</Hint>}
+        </div>}
+        <ConnectionMethod method={method} setMethod={setMethod} token={token} setToken={setToken} cli={cli} setCli={setCli} readOnly={readOnly}
           view={view} source={source} disabled={busy || !view?.available} />
       </Fields>
       <div className="dt-github-connect-actions">
-        <p className="dt-hint">{busy ? t(job?.status === 'saving' ? 'githubConnectionSavingHint' : 'githubConnectionCheckingHint')
+        <p className="dt-hint">{busy ? job?.status === 'saving' ? t('githubConnectionSavingHint')
+          : readOnly ? localized(t, { zh: '正在核对账号和读取权限。', en: 'Checking the account and read access.' })
+            : t('githubConnectionCheckingHint')
           : running > 0 ? t('githubConnectionRestartImpact', { count: running }) : t('githubConnectionSaveHint')}</p>
         <div className="dt-actions">
           {working(view) && <Button variant="outline" disabled={connection.requesting || job?.status === 'saving'}
@@ -240,18 +273,20 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
   </section>
 }
 
+const isReceivingField = (key: string) => key !== 'repository' && key !== 'cli' && key !== 'accessMode'
 export const receivingConfig = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config)
-  .filter(([key]) => key !== 'repository' && key !== 'cli'))
+  .filter(([key]) => isReceivingField(key)))
 
 export function GithubSourceCard({ source, addon, department = false, id }: { source: SourceView; addon?: ReactNode; department?: boolean; id?: string }) {
   const { t } = usePanel()
   const [advanced, setAdvanced] = useState(false)
+  const [connectOnly, setConnectOnly] = useState(department && !source.value.enabled && savedMode(source) === 'read-only')
   const saved = { enabled: source.value.enabled, config: receivingConfig(source.value.config) }
   // Merge only receiving changes into the latest saved connection; a pending draft cannot restore an old account or repository.
   const draft = useBlockDraft(`source:${source.id}`, saved, source.revision, next => ({ ...next,
     config: { ...source.value.config, ...receivingConfig(next.config) } }))
   const enabled = draft.value.enabled
-  const fields = source.fields.filter(field => field.key !== 'repository' && field.key !== 'cli')
+  const fields = source.fields.filter(field => isReceivingField(field.key))
   const field = (spec: typeof fields[number]) => <SourceField key={spec.key} field={spec} value={draft.value.config[spec.key]}
     saved={saved.config[spec.key]} fact={source.facts[spec.key]} labels={source.labels}
     onChange={next => draft.edit({ ...draft.value, config: { ...draft.value.config, [spec.key]: next } })} />
@@ -267,8 +302,13 @@ export function GithubSourceCard({ source, addon, department = false, id }: { so
       <Switch checked={enabled} label={t('githubReceivingEnable')}
         onChange={next => draft.edit({ ...draft.value, enabled: next })} />
     </div>
+    {department && !enabled && !connectOnly && <div className="dt-actions">
+      <Button variant="outline" onClick={() => setConnectOnly(true)}>{localized(t, {
+        zh: '只连接仓库，不接收消息', en: 'Connect without receiving messages',
+      })}</Button>
+    </div>}
+    {(enabled || department && connectOnly) && <GithubConnection source={source} department={department} />}
     {enabled ? <>
-      <GithubConnection source={source} department={department} />
       {addon}
       <form className="dt-github-receiving" aria-label={t('githubReceivingHeading')} onSubmit={event => { void draft.submit(event) }}>
         <Fields disabled={draft.busy}>
@@ -281,7 +321,7 @@ export function GithubSourceCard({ source, addon, department = false, id }: { so
         <SaveBar {...draft} onDiscard={draft.discard} />
       </form>
     </> : <form className="dt-github-receiving" data-collapsed="" aria-label={t('githubReceivingHeading')} onSubmit={event => { void draft.submit(event) }}>
-      <Hint>{t(department ? 'githubDepartmentDisabledHint' : 'sourceDisabledHint')}</Hint>
+      {!connectOnly && <Hint>{t(department ? 'githubDepartmentDisabledHint' : 'sourceDisabledHint')}</Hint>}
       <SaveBar {...draft} onDiscard={draft.discard} />
     </form>}
   </div>

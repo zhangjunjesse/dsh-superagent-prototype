@@ -43,7 +43,12 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       const instance = deps.sources.instance<C>(id)
       return instance?.enabled ? instance.config : undefined
     },
-    receive: trigger => deps.receive(trigger),
+    receive: trigger => {
+      // External adapters cannot select the machine ingress by supplying a delegation-shaped payload.
+      if ((kind.kind === 'github' || kind.kind === 'feishu') && trigger.source !== kind.kind)
+        throw new Error('消息来源与当前连接不一致，请检查连接设置。')
+      return deps.receive(trigger)
+    },
     submitConstrained: trigger => {
       if (!trigger.dispatch) throw new Error('A constrained submission requires a dispatch constraint')
       if (trigger.source !== kind.kind || trigger.actor.source !== kind.kind) throw new Error('A constrained submission must belong to this Source')

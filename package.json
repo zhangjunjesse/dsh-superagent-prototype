@@ -32,6 +32,8 @@
     "README.md",
     "prompts",
     "skills",
+    "src/**/*.ts",
+    "scripts/migrate-v2-architecture.mjs",
     "jarvis/dsh",
     "!jarvis/dsh/**/*.test.mjs",
     "!jarvis/dsh/*fixture*.mjs",
@@ -79,6 +81,9 @@
     "manifestVersion": 1
   },
   "scripts": {
+    "test:v2-gate": "node scripts/verify-v2-redesign-gate.mjs --batch 0",
+    "test:v2:all": "node scripts/rsi-gate.mjs --v2-only",
+    "migrate:v2": "node scripts/migrate-v2-architecture.mjs",
     "rsi:package": "node scripts/rsi-package.mjs",
     "rsi:observe": "node scripts/rsi-research.mjs",
     "rsi:diagnose": "node scripts/rsi-observation.mjs",

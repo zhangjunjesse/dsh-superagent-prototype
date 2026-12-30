@@ -85,6 +85,7 @@
     revision: null,
     projects: [],
     matters: [],
+    ghostWorks: [],
     trash: [],
     organizations: [],
     organizationsAvailable: false,
@@ -112,7 +113,18 @@
     auditCache: new Map(), // matterId -> { loading, error, data }
   };
 
-  let toastTimer = null;
+  let toastTimer = null, controlTimer = null;
+  const responseDrafts = new Map();
+
+  function scheduleControlRefresh() {
+    clearTimeout(controlTimer);
+    const waiting = state.matters.some(m => ['pending', 'waiting'].includes(m.control?.state));
+    controlTimer = setTimeout(() => {
+      if (!sidebar?.isConnected || !jarvis.state?.projectsMatters) return;
+      scheduleControlRefresh();
+      if (!state.saving) refreshWhenVisible();
+    }, waiting ? 4000 : 30000);
+  }
   let refreshTimer = null;
   let loadPromise = null, loadScope = '', loadEpoch = 0;
   let bindingEpoch = 0;
@@ -365,6 +377,8 @@
     state.revision = data.revision;
     state.projects = data.projects;
     state.matters = data.matters;
+    state.ghostWorks = Array.isArray(data.ghostWorks) ? data.ghostWorks : [];
+    if (Array.isArray(data.ghostWorks)) scheduleControlRefresh();
     state.trash = Array.isArray(data.trash) ? data.trash : [];
     state.organizations = Array.isArray(data.organizations) ? data.organizations : [];
     state.organizationsAvailable = Boolean(data.organizationsAvailable);
@@ -459,7 +473,7 @@
     return promise;
   }
 
-  // A decision can depend on fields absent from its PUT (options, grant,
+  // A decision can depend on fields absent from its request (options, grant,
   // work reference, acceptance evidence). Compare the whole rendered record.
   // Other records may have advanced the document revision independently.
   function checkCurrentCard(original, project = false) {
@@ -467,6 +481,49 @@
     if (current && (current === original || JSON.stringify(current) === JSON.stringify(original))) return true;
     showToast('内容已在别处更新，操作未执行，草稿已保留。请核对最新内容后再操作');
     return false;
+  }
+
+  // The project drawer also calls sendMutation. Route its lifecycle buttons
+  // through the same revision and stale-card checks as the conversation.
+  function controlRequest(payload, matter) {
+    const { action, id, ...values } = payload;
+    if (action === 'confirmReuseAssets') {
+      const rule = matter?.pendingReuse?.find(item => item.ruleDigest === values.ruleDigest);
+      if (!rule || !values.assetIds?.length) return null;
+      return { path: `/api/matters/${encodeURIComponent(id)}/confirmReuseAssets`,
+        body: { ruleDigest: rule.ruleDigest, assetIds: values.assetIds, confirmed: true } };
+    }
+    const target = {
+      pause: 'pause', resume: 'resume', reopen: 'reopen', cancel: 'cancel', delete: 'cancel',
+      complete: 'complete', mark_done: 'complete', close_early: 'complete', answer: 'answer',
+      record_decision: 'answer', review: 'review', accept_done: 'review', accept_advance: 'review',
+    }[action];
+    if (!target) return;
+    // Only the prompt for this rendered version can add consent.
+    delete values.confirmedRelease;
+    delete values.releaseCandidate;
+    delete values.releaseCandidates;
+    delete values.settledReleaseCandidates;
+    if (action === 'delete') values.delete = true;
+    if (action === 'mark_done') values.markDone = true;
+    if (action === 'accept_done' || action === 'accept_advance') values.decision = action;
+    if (matter?.activeWorkRef && !values.workRef) values.workRef = matter.activeWorkRef;
+    if (target === 'answer' && matter?.activeQuestionId) values.questionId = matter.activeQuestionId;
+    const option = values.optionId ? matter?.options?.find(item => item.id === values.optionId)
+      : matter?.options?.[values.optionIndex];
+    const answer = option?.replyText || option?.title || values.answer;
+    const continuing = ['resume', 'answer'].includes(target);
+    const expected = releaseAction(values.nextMilestone) || (continuing &&
+      (releaseAction(answer) || releaseAction(option?.title) || releaseAction(matter?.needAction) || releaseAction(matter?.targetMilestone)));
+    if (expected || continuing && (matter?.requiresReleaseConfirmation || option?.requiresReleaseConfirmation)) {
+      const summary = [values.nextMilestone || matter?.targetMilestone, matter?.needAction, answer].filter(Boolean).join(' · ');
+      const versions = renderReleaseMergeConfirm(matter, summary, expected);
+      if (!versions) return null;
+      if (versions.length > 1) values.releaseCandidates = versions;
+      else values.releaseCandidate = versions[0];
+      values.confirmedRelease = true;
+    }
+    return { path: `/api/matters/${encodeURIComponent(id)}/${target}`, body: { ...values, requestId: crypto.randomUUID() } };
   }
 
   async function sendMutation(endpoint, payload, original) {
@@ -489,7 +546,11 @@
     renderAll();
     let conflict = false;
     try {
-      const next = await jarvis.api(endpoint, 'PUT', { revision: state.revision, ...payload });
+      const control = endpoint === '/api/projects-matters/matters' && controlRequest(payload, original);
+      if (control === null) return { ok: false };
+      const next = control
+        ? await jarvis.api(control.path, 'POST', { revision: state.revision, ...control.body })
+        : await jarvis.api(endpoint, 'PUT', { revision: state.revision, ...payload });
       const scopeChanged = reqEpoch !== bindingEpoch || reqScope !== liveBindingKey(jarvis.state?.binding);
       if (scopeChanged || !applyServerSnapshot(next, order)) {
         // A newer GET may already show this write. Keep ok=false for callers
@@ -497,10 +558,19 @@
         showToast('事项已有更新，请核对最新状态后再继续');
         return { ok: false, committed: isServerSnapshot(next), stale: true, scopeChanged, data: next };
       }
+      if (control) {
+        state.auditCache.delete(payload.id);
+        if (payload.id === state.activeMatterId) state.auditOpen = false;
+        const result = next.control || getMatter(payload.id)?.control;
+        if (['pending', 'waiting', 'failed'].includes(result?.state)) {
+          showToast(controlReason(result), { warning: true });
+          return { ok: false, committed: true, data: next };
+        }
+      }
       return { ok: true, committed: true, data: next };
     } catch (error) {
       if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, error };
-      conflict = error.status === 409 && (error.code === 'CAS_CONFLICT' || String(error.message || '').includes('其他窗口更新'));
+      conflict = error.status === 409 && (error.code === 'CAS_CONFLICT' || /其他窗口更新|事项已变化/.test(error.message || ''));
       if (conflict) return { ok: false, conflict: true, error };
       showToast(error.message || '保存失败，请重试');
       return { ok: false, error };
@@ -600,34 +670,49 @@
 
   function stopNoticeFor(m) {
     const ref = liveWorkRef(m);
-    if (!ref) return { ref: null, hint: '不会向主对话发送消息。' };
+    if (!ref) return { ref: null, hint: '会先核对关联任务的状态。' };
     if (sharesWorkOrder(ref, m.id)) {
       return { ref: null, shared: true, hint: '其他未完成的事项仍在使用这项共享任务，不会停止该任务。' };
     }
-    return { ref, hint: '将通知团队停止当前任务。' };
+    return { ref, hint: '会先停止当前任务，并核对停止结果。' };
   }
 
-  function openInMainChatWithTag(matter, prefillText = '', { bindWork = false } = {}) {
+  function openInMainChatWithTag(matter, draft = '', { selectedWorkRef = matter?.selectedWorkRef, forAutonomy = false } = {}) {
     if (!matter) return;
-    const proj = getProject(matter.projectId);
-    closeSheet({ silent: true });
-    jarvis.contextTags?.setMatterContext?.(matter, proj);
-    // Keep the predecessor even when it no longer accepts answers. An unrelated
-    // selection or implicit reply must never be reused for this matter.
-    jarvis.selectWork?.(bindWork && matter.activeWorkRef ? {
-      workRef: matter.activeWorkRef,
-      ...(matter.activeQuestionId && liveWorkRef(matter) ? { questionId: matter.activeQuestionId } : {}),
-    } : null);
-    const input = byId('input');
-    if (input) {
-      if (prefillText) {
-        input.value = prefillText;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      input.focus();
-      if (prefillText) input.setSelectionRange?.(prefillText.length, prefillText.length);
+    if (draft === '退回修改：') {
+      // The project drawer navigates back to this page before requesting review.
+      setTimeout(() => openMatter(matter.id, 'rework'), 0);
+      return;
     }
+    const refs = [...new Set([matter.activeWorkRef, ...(matter.workRefs || [])].filter(Boolean))];
+    if (!selectedWorkRef && !matter.activeWorkRef && refs.length > 1) {
+      openMatter(matter.id, 'history');
+      return;
+    }
+    const workRef = selectedWorkRef || matter.activeWorkRef || refs[0];
+    if (workRef && (!refs.includes(workRef) || (matter.conversationId && jarvis.state.binding &&
+        matter.conversationId !== jarvis.state.binding.conversationId))) {
+      showToast('这项工作不在当前对话里，无法继续。请在事项中查看原记录。', { warning: true });
+      return;
+    }
+    closeSheet({ silent: true });
+    jarvis.contextTags?.setMatterContext?.(matter, getProject(matter.projectId));
+    const ref = workRef ? {
+      workRef,
+      ...(!forAutonomy && matter.activeQuestionId && liveWorkRef(matter) === workRef ? { questionId: matter.activeQuestionId } : {}),
+    } : null;
+    if (ref && jarvis.selectHistoricalWorkLineage) jarvis.selectHistoricalWorkLineage(ref, refs);
+    else jarvis.selectWork?.(ref);
+    const input = byId('input');
+    // Only a caller-provided discussion draft may fill an empty editor.
+    // Controls never write a command into it or submit it.
+    if (input && !input.value && typeof draft === 'string' && draft) {
+      input.value = draft;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    input?.focus();
     renderSidebar();
+    if (forAutonomy) showToast('尚未开启自动推进。请在对话中说明是否允许这件事自动推进，确认后最多可自动推进 4 次。');
   }
 
   function selectProjectTab(tabKey, { moveFocus = true } = {}) {
@@ -643,49 +728,151 @@
     if (tab) revealProjectTab(tab);
   }
 
-  async function submitMatterChatNotice(payload, baseToast, { stopWork = false } = {}) {
-    // Chat resolves matterId as a context tag. After a successful move to trash
-    // that tag is invalid, but the original work order can still receive a stop request.
-    const notice = payload.workRef && !getMatter(payload.matterId)
-      ? { workRef: payload.workRef, text: payload.text }
-      : payload;
-    try {
-      const chatRes = await jarvis.submitFromMatter?.(notice);
-      const admitted = chatRes?.admitted == null || (await chatRes.admitted)?.ok === true;
-      if (!chatRes?.submitted) {
-        const request = stopWork ? '通知团队停止任务' : '通知团队';
-        return showToast(`主对话当前忙碌或未就绪，未自动${request}。${baseToast}`, { warning: true });
-      }
-      if (admitted) return showToast(baseToast);
-    } catch {
-      // Submission or admission can reject after the local change was saved.
+  function controlReason(control) {
+    if (!['waiting', 'paused_unknown', 'pending', 'failed'].includes(control?.state)) return;
+    return control.reason || ({
+      paused_unknown: '已请求暂停 · 外部结果待核实',
+      pending: '操作已提交，结果还未确认，请稍后查看。',
+      waiting: '操作已提交，正在等当前这步完成。',
+      failed: '操作未完成，请核对任务状态后重试。',
+    })[control?.state];
+  }
+
+  function releaseAction(text) {
+    const merge = /合并|\bmerge\b|gh_pr_merge/i.test(text);
+    const deploy = /更新生产|发布到?生产|部署到?生产|上线|prod_deploy|\bdeploy\b/i.test(text);
+    return merge && deploy ? 'both' : merge ? 'merge' : deploy ? 'deploy' : undefined;
+  }
+
+  function releaseCandidateFor(matter) {
+    return validateReleaseCandidate(matter?.releaseCandidate);
+  }
+
+  function validateReleaseCandidate(input, batch = false) {
+    const binding = input?.binding ?? input;
+    const repository = input?.repository ?? binding?.repoId ?? binding?.repository;
+    const { action, prNumber } = input ?? {};
+    const { baseRef, baseSha, headSha, candidateTreeSha, acceptanceSpecDigest } = binding ?? {};
+    const objectId = value => typeof value === 'string' && /^(?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+    if (!['merge', 'deploy'].includes(action) || typeof repository !== 'string' || repository.length > 200 ||
+        !/^[\w.-]+(?:\/[\w.-]+)?$/.test(repository) || repository.split('/').some(part => /^\.{1,2}$/.test(part)) ||
+        (input.binding || !batch) && binding.repoId !== undefined && binding.repoId !== repository ||
+        batch && input.repoId !== undefined && (typeof input.repoId !== 'string' || !input.repoId.trim() || input.repoId.length > 200) ||
+        !Number.isSafeInteger(prNumber) || prNumber <= 0 || typeof baseRef !== 'string' ||
+        !baseRef || baseRef.length > 255 || /[\u202a-\u202e\u2066-\u2069]/u.test(baseRef) ||
+        /(?:^[-/.]|\.\.|@\{|[\s~^:?*\[\\\x00-\x1f\x7f]|\/\.|\/\/|\.lock(?:\/|$)|[/.]$)/u.test(baseRef) ||
+        ![baseSha, headSha, candidateTreeSha].every(objectId) || baseSha === headSha ||
+        baseSha.length !== headSha.length || baseSha.length !== candidateTreeSha.length ||
+        typeof acceptanceSpecDigest !== 'string' || !/^[a-f0-9]{64}$/.test(acceptanceSpecDigest)) return;
+    return Object.freeze({ repository, prNumber, action, baseRef, baseSha, headSha, candidateTreeSha, acceptanceSpecDigest,
+      ...(batch && input.repoId !== undefined && { repoId: input.repoId }) });
+  }
+
+  function releaseVersionsFor(matter) {
+    if (matter?.releaseCandidates === undefined) {
+      const single = releaseCandidateFor(matter);
+      return single && [single];
     }
-    showToast(`${stopWork ? '停止任务的' : ''}通知未确认，请在主对话中核对。${baseToast}`, { warning: true });
+    const list = matter.releaseCandidates;
+    if (matter.releaseCandidate || !Array.isArray(list) || list.length < 2) return;
+    const versions = list.map(row => validateReleaseCandidate(row, true));
+    if (versions.some(row => !row || row.action !== versions[0].action) ||
+        new Set(versions.map(row => JSON.stringify([row.repository, row.prNumber]))).size !== list.length) return;
+    return versions;
+  }
+
+  function releaseBatchFor(matter) {
+    const versions = releaseVersionsFor(matter);
+    const settled = matter?.settledReleaseCandidates ?? [];
+    if (!versions || !Array.isArray(settled) ||
+        settled.some(row => !row || !['merge', 'deploy'].includes(row.action) || !Number.isSafeInteger(row.prNumber) ||
+          row.prNumber <= 0 || typeof row.repository !== 'string' || !/^[\w.-]+(?:\/[\w.-]+)?$/.test(row.repository))) return;
+    const all = [...versions, ...settled];
+    if (new Set(all.map(row => JSON.stringify([row.repository, row.prNumber]))).size !== all.length) return;
+    return { versions, settled, all };
+  }
+
+  function settledReleaseText(row) {
+    return `${row.repository} 的 PR #${row.prNumber} 已${row.action === 'merge' ? '合并' : '上线'}，无需重复确认。`;
+  }
+
+  function renderReleaseMergeConfirm(matter, summary, expected) {
+    if (expected === 'both') {
+      showToast('请分别确认合并和上线，每次只确认一项操作。', { warning: true });
+      return;
+    }
+    const { versions, settled, all } = releaseBatchFor(matter) ?? {};
+    const numbers = [...summary.matchAll(/(?:\bPR|合并请求)\s*#?\s*([1-9]\d*)/gi)].map(match => Number(match[1]));
+    if (!all || expected && expected !== versions[0].action ||
+        numbers.length && !versions.some(row => numbers.includes(row.prNumber)) ||
+        numbers.some(number => !all.some(row => row.prNumber === number))) {
+      showToast('还不能核对要合并或发布的版本，操作未执行。请刷新事项，核对版本后再确认。', { warning: true });
+      return;
+    }
+    const describe = ({ repository, prNumber, action, baseRef, baseSha, headSha, candidateTreeSha, acceptanceSpecDigest }) => [
+      action === 'merge' ? `将把 ${repository} 的 PR #${prNumber} 合并到 ${baseRef}。`
+        : `将把 ${repository} 的 PR #${prNumber} 发布到生产环境，线上用户会看到新版本。`,
+      `目标分支 ${baseRef} · ${baseSha}`, `提交版本 ${headSha}`,
+      `合并后的文件版本 ${candidateTreeSha}`, `验收要求编号 ${acceptanceSpecDigest}`,
+    ].join('\n');
+    const completedState = JSON.stringify(settled);
+    const completed = settled.map(settledReleaseText);
+    const message = [`「${matter.title}」${summary}`, ...completed, ...versions.map(describe),
+      versions.length === 1 ? '本次确认仅适用于以上版本。确定继续吗？' : `确定一起确认以上 ${versions.length} 个版本吗？`].join('\n\n');
+    const confirmed = versions.length === 1 && jarvis.renderReleaseMergeConfirm
+      ? jarvis.renderReleaseMergeConfirm(message, versions[0], matter.id) : window.confirm(message);
+    if (confirmed === true && checkCurrentCard(matter) &&
+        JSON.stringify(getMatter(matter.id)?.settledReleaseCandidates ?? []) === completedState &&
+        JSON.stringify(releaseVersionsFor(getMatter(matter.id))) === JSON.stringify(versions)) return versions;
+  }
+
+  function renderReuseChoices(matter, rule) {
+    const form = el('form', 'pm-decision-list');
+    form.append(el('p', 'pm-decision-prompt', rule.instruction));
+    const confirm = el('button', 'pm-btn-solid', '确认复用所选原件');
+    confirm.type = 'submit';
+    confirm.disabled = true;
+    for (const choice of rule.choices) {
+      const label = el('label', 'pm-decision-option'), box = document.createElement('input');
+      box.type = 'checkbox';
+      box.name = 'reuseAsset';
+      box.value = choice.assetId;
+      const name = [choice.title, choice.path, new Date(choice.finalizedAt).toLocaleString(), choice.bundle.slice(0, 12)];
+      label.append(box, el('span', '', name.filter(Boolean).join(' · ')));
+      form.append(label);
+    }
+    if (rule.choices.length) form.append(confirm);
+    else form.append(el('p', '', '暂时没有可选的原件。请先在这个项目中提供原件，再刷新事项。'));
+    form.addEventListener('change', () => { confirm.disabled = state.saving || !form.querySelector('input:checked'); });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const assetIds = [...form.querySelectorAll('input:checked')].map(box => box.value);
+      if (!assetIds.length || confirm.disabled || !assetIds.every(id => rule.choices.some(choice => choice.assetId === id))) return;
+      const res = await sendMatterControl(matter, 'confirmReuseAssets', { ruleDigest: rule.ruleDigest, assetIds });
+      if (res.ok) showToast('已确认原件');
+    });
+    return form;
+  }
+
+  function sendMatterControl(matter, action, fields = {}) {
+    return sendMutation('/api/projects-matters/matters', { id: matter.id, action, ...fields }, matter);
   }
 
   async function confirmOptionOnMatter(m, idx) {
     const options = m.options || [];
     const opt = options[idx];
     if (attentionPresentation(m)?.acceptance || (!opt && (options.length || m.activeQuestionId || m.actionType === 'clarify'))) return;
-    const replyText = opt?.replyText || (opt ? `确认按方案「${opt.title}」推进` : '确认继续推进');
-    const res = await sendMutation('/api/projects-matters/matters', {
-      action: 'record_decision',
-      id: m.id,
-      ...(opt ? { optionId: opt.id } : { reason: replyText }),
-    }, m);
-    if (!res.ok) return;
-    await submitMatterChatNotice({
-      matterId: m.id,
-      text: replyText,
-      workRef: m.activeWorkRef,
-      ...(m.activeQuestionId && liveWorkRef(m) ? { questionId: m.activeQuestionId } : {}),
-    }, `已决定：${opt?.title || '继续推进'}`);
+    const answer = opt?.replyText || opt?.title || '确认继续推进';
+    const res = await sendMatterControl(m, 'answer', {
+      ...(opt ? { optionId: opt.id } : { answer }),
+    });
+    if (res.ok) showToast(`已决定：${opt?.title || '继续推进'}`);
     return res;
   }
 
   async function acceptDoneOnMatter(m) {
     if (m.activeQuestionId) return { ok: false };
-    const res = await sendMutation('/api/projects-matters/matters', { action: 'accept_done', id: m.id }, m);
+    const res = await sendMatterControl(m, 'review', { decision: 'accept_done' });
     if (!res.ok) return res;
     if (getMatter(m.id)?.status !== 'done') {
       showToast('还不能确认事项已完成，请刷新后核对验收结果', { warning: true });
@@ -697,78 +884,129 @@
 
   async function acceptAdvanceOnMatter(m, nextMilestone) {
     if (m.activeQuestionId) return { ok: false };
-    const res = await sendMutation('/api/projects-matters/matters', {
-      action: 'accept_advance',
-      id: m.id,
-      nextMilestone,
-    }, m);
-    if (!res.ok) return;
-    const prev = m.targetMilestone || '当前阶段';
-    await submitMatterChatNotice({
-      matterId: m.id,
-      text: `已验收「${m.title}」的「${prev}」，请继续推进至「${nextMilestone}」。`,
-      workRef: m.activeWorkRef,
-    }, `已验收当前阶段，继续推进至「${nextMilestone}」`);
+    const res = await sendMatterControl(m, 'review', {
+      decision: 'accept_advance', nextMilestone,
+    });
+    if (res.ok) showToast(`已验收当前阶段，已提交「${nextMilestone}」的请求`);
     return res;
   }
 
-  function deletedWorkStillLive(id, ref, savedTrash, latestTrash) {
-    const matches = entry => entry.kind === 'matter' && entry.matter?.id === id;
-    const deleted = savedTrash?.find(matches);
-    const latest = latestTrash?.find(matches);
-    if (!latest || (deleted && deleted.id !== latest.id)) return false;
-    return latest.matter.activeWorkCanSubmit === true && liveWorkRef(latest.matter) === ref;
-  }
-
-  async function finishMatter(m, action, outcome, stopText) {
-    const sheetSeq = openMatterSeq;
-    const confirmedMode = state.stageInlineMode;
-    const { ref, shared } = stopNoticeFor(m);
-    const res = await sendMutation('/api/projects-matters/matters', { action, id: m.id }, m);
-    if (!res.committed) return;
-
-    // Recheck for restored peers and stopped work. Close/cancel PUTs can also
-    // omit work hints for other cards, even when this one needs no stop notice.
-    const refreshPeers = action !== 'delete' && state.matters.some(other => other.id !== m.id && other.activeWorkRef);
-    const check = ref || refreshPeers ? await refresh({ force: true }) : null;
+  async function finishMatter(m, action, outcome) {
+    const { shared } = stopNoticeFor(m);
+    const res = await sendMatterControl(m, action);
+    if (!res.ok) return;
     const current = getMatter(m.id);
-    const expectedStatus = action === 'cancel' ? 'cancelled' : 'done';
-    const stillApplied = action === 'delete' ? !current : current?.status === expectedStatus;
-    if (!stillApplied) {
-      // A restore or reopen superseded this confirmation. Leave any newly opened sheet alone.
-      if (sheetSeq === openMatterSeq && state.stageInlineMode === confirmedMode) closeInlineAction();
+    if (action === 'delete' ? current : current?.status !== (action === 'cancel' ? 'cancelled' : 'done')) {
+      showToast('还没有确认操作结果，请核对最新状态。', { warning: true });
       return;
     }
-    if (action === 'delete' && state.activeMatterId === m.id) {
-      closeSheet({ silent: true });
-      renderSidebar();
-    }
-    if (ref && (!check?.ok || check.error)) {
-      const shortOutcome = action === 'delete' ? '已移入回收站' : outcome;
-      return showToast(`无法核实关联任务的最新状态，未自动通知停止任务（${shortOutcome}），请按需在对话中确认`, { warning: true });
-    }
-    if (shared || sharesWorkOrder(ref, m.id)) return showToast(`${outcome}，未请求停止共享任务`);
-    if (!ref) return showToast(outcome);
-    const stillLive = action === 'delete'
-      ? deletedWorkStillLive(m.id, ref, res.data.trash, state.trash)
-      : liveWorkRef(current) === ref;
-    if (!stillLive) return showToast(outcome);
-    await submitMatterChatNotice({ matterId: m.id, workRef: ref, text: stopText(ref) }, outcome, { stopWork: true });
+    showToast(shared ? `${outcome}，其他事项仍在使用共享任务` : outcome);
   }
 
   function closeEarlyOnMatter(m) {
-    return finishMatter(m, 'close_early', '已提前完成',
-      ref => `请停止事项「${m.title}」当前工单（${ref}）的后续执行，我已提前完成。`);
+    return finishMatter(m, 'complete', '已提前完成');
   }
 
   function cancelOnMatter(m) {
-    return finishMatter(m, 'cancel', '已取消该事项',
-      ref => `请取消并停止事项「${m.title}」当前工单（${ref}）的后续执行。`);
+    return finishMatter(m, 'cancel', '已取消该事项');
   }
 
   function deleteOnMatter(m) {
-    return finishMatter(m, 'delete', '已移入回收站（可在项目管理回收站还原）',
-      ref => `事项「${m.title}」已移入回收站，请停止当前工单（${ref}）的后续执行。`);
+    return finishMatter(m, 'delete', '已移入回收站，可在项目管理中还原');
+  }
+
+  function renderGhostWork(ghostWork) {
+    const card = el('section', 'pm-meta-block pm-inline-strip');
+    card.dataset.ghostWork = ghostWork.workRef;
+    card.append(el('strong', 'pm-inline-label', `${ghostWork.title || '未结束的任务'} · ${ghostWork.workRef}`));
+    const question = typeof ghostWork.pendingQuestion === 'string' ? ghostWork.pendingQuestion : ghostWork.pendingQuestion?.text;
+    card.append(el('span', 'pm-audit-note', [ghostWork.reason, question].filter(Boolean).join(' · ') || '任务仍在进行，请核对。'));
+    const actions = el('div', 'pm-inline-btns');
+    for (const [action, title] of [['reopen', '重新打开'], ['cancel', '立即停止']]) {
+      const button = el('button', 'pm-btn-ghost', title);
+      button.type = 'button';
+      button.disabled = state.saving;
+      button.addEventListener('click', () => controlGhostWork(ghostWork, action));
+      actions.append(button);
+    }
+    card.append(actions);
+    return card;
+  }
+
+  async function controlGhostWork(ghostWork, action) {
+    const { matterId: id, workRef } = ghostWork;
+    if (!state.ghostWorks.some(row => row.matterId === id && row.workRef === workRef &&
+        row.questionId === ghostWork.questionId && row.reason === ghostWork.reason)) {
+      showToast('任务状态已变化，请核对后再操作。', { warning: true });
+      return;
+    }
+    if (action === 'cancel' && !window.confirm(`确定立即停止任务 ${workRef} 吗？已发出的外部操作可能仍会完成。`)) return;
+    const res = await sendMutation('/api/projects-matters/matters', { id, workRef, action, ghostWork: true }, getMatter(id));
+    if (res.ok) showToast(action === 'cancel' ? '已停止任务' : '已重新打开事项');
+  }
+
+  function needsAutonomyConfirmation(m) {
+    return m.involvement === 'auto' && (m.autonomyGranted === false ||
+      m.autonomyGrant?.valid === false || m.autonomyGrant?.remaining === 0);
+  }
+
+  function blockerReason(m) {
+    return controlReason(m.control) || m.blockerReason || m.failureReason || m.shortSub || m.needAction ||
+      (m.status === 'failed' ? '任务没有完成。' : '暂时无法继续。');
+  }
+
+  function renderBlockerReason(m) {
+    const box = el('div', 'pm-meta-block pm-inline-strip');
+    box.append(el('strong', 'pm-inline-label', m.status === 'failed' ? '未完成的原因' : '受阻原因'),
+      el('span', 'pm-contract-value', blockerReason(m)),
+      el('span', 'pm-contract-value', m.nextStep || m.needAction || '请查看任务记录，核对原因后再继续。'));
+    return box;
+  }
+
+  function renderProgress(m, parent) {
+    const steps = m.completedSteps || m.progress?.completedSteps || [];
+    const completed = Array.isArray(steps) ? steps : [];
+    const texts = completed.map(step => typeof step === 'string' ? step : step?.title || step?.text).filter(Boolean);
+    if (texts.length) {
+      const list = el('ul', 'pm-accept-checks');
+      for (const step of texts) list.append(el('li', 'pm-accept-check-item', step));
+      parent.append(el('div', 'pm-meta-label', '已完成的步骤'), list);
+    }
+    // Older records carry real progress only in their timeline. Keep it visible
+    // even if subsequent errors have displaced the most recent eight entries.
+    if (m.status === 'blocked' || m.status === 'failed') parent.append(renderBlockerReason(m));
+    parent.append(buildProgressBlock(m));
+  }
+
+  function renderResponseForm(m, rework) {
+    const key = JSON.stringify([m.id, m.createdAt, m.activeWorkRef, m.activeQuestionId, m.needAction, rework]);
+    const form = el('form', 'pm-edit-strip');
+    const field = el('textarea', 'pm-textarea full');
+    field.id = 'pm-direct-response';
+    field.rows = 3;
+    field.required = true;
+    field.placeholder = rework ? '请写明要改什么，以及怎么验收' : '请输入你的答复';
+    field.setAttribute('aria-label', rework ? '修改要求' : '答复内容');
+    field.value = responseDrafts.get(key) || '';
+    field.addEventListener('input', () => responseDrafts.set(key, field.value));
+    const submit = el('button', 'pm-btn-solid', rework ? '提交修改要求' : '提交答复');
+    submit.type = 'submit';
+    submit.disabled = state.saving;
+    form.append(field, submit);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const text = field.value.trim();
+      if (!text || !form.isConnected || state.saving) return;
+      const res = rework
+        ? await sendMatterControl(m, 'review', { decision: 'rework', reason: text })
+        : await sendMatterControl(m, 'answer', { answer: text });
+      if (res.ok) {
+        responseDrafts.delete(key);
+        if (state.activeMatterId === m.id) closeInlineAction();
+        showToast(rework ? '已提交修改要求' : '已提交答复');
+      }
+    });
+    return form;
   }
 
   function showMatterAction(m, mode) {
@@ -898,8 +1136,8 @@
       addItem('pause', '暂停…', 'paused', false, () => showMatterAction(m, 'pause'));
     } else if (m.status === 'paused') {
       addItem('resume', '恢复推进', 'active', false, async () => {
-        const res = await sendMutation('/api/projects-matters/matters', { action: 'resume', id: m.id }, m);
-        if (res.ok) showToast('已恢复推进');
+        const res = await sendMatterControl(m, 'resume');
+        if (res.ok) showToast(res.data.control?.reason || '已恢复推进');
       });
     }
 
@@ -909,7 +1147,7 @@
       addItem('cancel', '取消事项…', 'cancelled', true, () => showMatterAction(m, 'cancel'));
     } else {
       addItem('reopen', '重新打开', 'active', false, async () => {
-        const res = await sendMutation('/api/projects-matters/matters', { action: 'reopen', id: m.id }, m);
+        const res = await sendMatterControl(m, 'reopen');
         if (res.ok) showToast('已重新打开');
       });
     }
@@ -1012,17 +1250,19 @@
     const msBlock = el('div', 'pm-meta-block');
     msBlock.append(el('div', 'pm-meta-label', '做到哪一步'));
     const msTrack = el('div', 'pm-milestones-track');
-    const targetIdx = MILESTONES.indexOf(m.targetMilestone || '');
     MILESTONES.forEach((step, idx) => {
       if (idx > 0) msTrack.append(el('span', 'pm-ms-sep', '→'));
       const isTarget = step === m.targetMilestone;
-      const isPassed = targetIdx > idx;
+      const isPassed = m.completedSteps?.includes(step) || m.timeline?.some(entry =>
+        entry.text?.startsWith(`已验收「${step}」`) || entry.text?.startsWith(`验收通过「${step}」`));
       const pill = el('button', `pm-ms-pill${isTarget ? ' is-target' : ''}${isPassed ? ' is-passed' : ''}`, step);
       pill.type = 'button';
       pill.setAttribute('data-milestone', step);
       pill.disabled = state.saving;
       pill.addEventListener('click', async () => {
-        if (step === m.targetMilestone) return;
+        if (step === m.targetMilestone || !checkCurrentCard(m)) return;
+        if (['合并 main', '更新生产'].includes(step) &&
+            !window.confirm(`将「${m.title}」的目标改为「${step}」？合并或发布前还需要你确认具体版本。`)) return;
         const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, targetMilestone: step }, m);
         if (res.ok) showToast(`目标阶段已调至「${step}」`);
       });
@@ -1126,7 +1366,7 @@
     const isInquiry = m.kind === 'inquiry';
     const nextAttn = findNextAttentionMatter(m.id);
     const isMenuOpen = state.openMenuScope?.zone === 'stage' && state.openMenuScope.matterId === m.id;
-    const statusLabels = { attention: '需要我', active: '推进中', blocked: '阻塞与待处理', plan: '计划中', idea: '备忘', paused: '已暂停', done: '已完成', cancelled: '已取消' };
+    const statusLabels = { attention: '需要我', active: '推进中', blocked: '受阻', failed: '未完成', plan: '计划中', idea: '备忘', paused: '已暂停', done: '已完成', cancelled: '已取消' };
 
     const sheet = el('div', 'pm-matter-sheet');
     sheet.tabIndex = -1;
@@ -1153,7 +1393,7 @@
     });
 
     const chip = el('span', `pm-status-chip ${m.status}`);
-    chip.append(svgIcon(m.status, 11), el('span', '', statusLabels[m.status] || m.status));
+    chip.append(svgIcon(m.status, 11), el('span', '', m.control?.state === 'paused_unknown' ? '暂停待核实' : statusLabels[m.status] || m.status));
     hLeft.append(backBtn, titleEl, projBtn, chip);
     if (isInquiry) hLeft.append(el('span', 'pm-mini-badge inquiry', '仅查询'));
 
@@ -1209,8 +1449,8 @@
       resumeBtn.id = 'pm-sheet-resume-btn';
       resumeBtn.disabled = state.saving;
       resumeBtn.addEventListener('click', async () => {
-        const res = await sendMutation('/api/projects-matters/matters', { action: 'resume', id: m.id }, m);
-        if (res.ok) showToast('已恢复推进');
+        const res = await sendMatterControl(m, 'resume');
+        if (res.ok) showToast(res.data.control?.reason || '已恢复推进');
       });
       hRight.append(resumeBtn);
     } else if (ENDED_STATUSES.includes(m.status)) {
@@ -1219,7 +1459,7 @@
       reopenBtn.id = 'pm-sheet-reopen-btn';
       reopenBtn.disabled = state.saving;
       reopenBtn.addEventListener('click', async () => {
-        const res = await sendMutation('/api/projects-matters/matters', { action: 'reopen', id: m.id }, m);
+        const res = await sendMatterControl(m, 'reopen');
         if (res.ok) showToast('已重新打开');
       });
       hRight.append(reopenBtn);
@@ -1325,7 +1565,8 @@
     }
 
     // Inline Confirm Strip
-    if ((state.stageInlineMode === 'pause' && !PAUSABLE_STATUSES.includes(m.status)) ||
+    if ((state.stageInlineMode === 'rework' && !attentionPresentation(m)?.acceptance) ||
+        (state.stageInlineMode === 'pause' && !PAUSABLE_STATUSES.includes(m.status)) ||
         (['closeEarly', 'cancel'].includes(state.stageInlineMode) && ENDED_STATUSES.includes(m.status))) {
       state.stageInlineMode = null;
     }
@@ -1369,17 +1610,38 @@
           }
         });
         btns.append(unBtn);
+      } else if (state.stageInlineMode === 'history') {
+        inner.append(el('span', 'pm-inline-label', '请选择要接着讨论的任务。'));
+        const select = el('select');
+        select.setAttribute('aria-label', '选择历史任务');
+        for (const workRef of m.workRefs || []) select.append(new Option(workRef, workRef));
+        const go = el('button', 'pm-btn-solid', '继续讨论');
+        go.type = 'button';
+        go.addEventListener('click', () => openInMainChatWithTag(m, '', { selectedWorkRef: select.value }));
+        btns.append(select, go);
+      } else if (state.stageInlineMode === 'rework') {
+        inner.append(el('span', 'pm-inline-label', '请写明修改要求，原来的验收记录会保留。'));
       } else if (state.stageInlineMode === 'pause') {
-        inner.append(el('span', 'pm-inline-label', '暂时停一下这件事，随时可以恢复。'));
-        const okPause = el('button', 'pm-btn-solid', '确认暂停');
+        inner.append(el('span', 'pm-inline-label', '本地工作会暂停。已发出的推送、合并或部署请求，等当前这步完成后暂停。'));
+        const okPause = el('button', 'pm-btn-solid', '安全暂停');
         okPause.type = 'button';
         okPause.id = 'pm-confirm-pause-btn';
         okPause.disabled = state.saving;
-        okPause.addEventListener('click', async () => {
-          const res = await sendMutation('/api/projects-matters/matters', { action: 'pause', id: m.id }, m);
-          if (res.ok) showToast('已暂停该事项');
-        });
-        btns.append(okPause);
+        const force = el('button', 'pm-btn-ghost danger', '强行中断');
+        force.id = 'pm-confirm-force-btn';
+        force.type = 'button';
+        force.disabled = state.saving;
+        const pause = async mode => {
+          if (mode === 'force' && window.confirm(`确定强行中断「${m.title}」吗？外部操作可能已完成，继续前必须先核实结果。`) !== true) return;
+          const res = await sendMatterControl(m, 'pause', { mode, ...(mode === 'force' ? { confirmedForce: true } : {}) });
+          if (res.ok) {
+            const current = getMatter(m.id);
+            showToast(controlReason(current?.control) || (current?.status === 'paused' ? '已暂停该事项' : '已请求暂停'));
+          }
+        };
+        okPause.addEventListener('click', () => pause('safe'));
+        force.addEventListener('click', () => pause('force'));
+        btns.append(okPause, force);
       } else if (state.stageInlineMode === 'closeEarly') {
         const { ref, hint } = stopNoticeFor(m);
         inner.append(el('span', 'pm-inline-label', `确认提前完成？已有成果将保留。${hint}`));
@@ -1423,12 +1685,46 @@
     const shortcut = quickAction(m);
     const attention = attentionPresentation(m);
 
+    if (m.pendingReuse?.length) {
+      const chooser = el('div', 'pm-decision-list');
+      const select = el('button', 'pm-btn-solid', '选择原件');
+      select.type = 'button';
+      select.id = 'pm-select-reuse';
+      chooser.append(el('p', 'pm-decision-prompt', m.pendingReuse[0].reason), select);
+      select.addEventListener('click', async () => {
+        if (!checkCurrentCard(m)) return;
+        const epoch = bindingEpoch;
+        select.disabled = true;
+        try {
+          const { rules } = await jarvis.api(`/api/matters/${encodeURIComponent(m.id)}/reuseChoices`, 'POST',
+            { revision: state.revision });
+          if (epoch !== bindingEpoch || !chooser.isConnected || !checkCurrentCard(m)) return;
+          if (!rules.length) return refresh({ force: true });
+          chooser.replaceChildren(...rules.map(rule => renderReuseChoices(m, rule)));
+        } catch (error) {
+          if (epoch === bindingEpoch) showToast(error.message || '暂时无法查看原件，请稍后再试');
+        } finally { select.disabled = false; }
+      });
+      actionCol.append(chooser);
+    }
+    if (controlReason(m.control)) actionCol.append(el('div', 'pm-inline-strip', controlReason(m.control)));
     if (attention?.acceptance) {
+      if (state.stageInlineMode === 'rework') actionCol.append(renderResponseForm(m, true));
       const hero = el('div', 'pm-accept-hero');
       const aLabel = el('div', 'pm-accept-label');
       aLabel.append(svgIcon('attention', 14), el('span', '', attention.title));
       hero.append(aLabel);
       if (m.needAction) hero.append(el('p', 'pm-decision-prompt', m.needAction));
+      const batch = releaseBatchFor(m);
+      if (batch?.settled.length) {
+        for (const row of batch.settled) hero.append(el('p', 'pm-decision-prompt', settledReleaseText(row)));
+        for (const row of batch.versions) {
+          const item = el('p', 'pm-decision-prompt pm-pending-release',
+            `${row.repository} 的 PR #${row.prNumber} 等你确认${row.action === 'merge' ? '合并' : '上线'}。`);
+          item.dataset.repository = row.repository;
+          hero.append(item);
+        }
+      }
 
       const checks = acceptanceReport(m);
       const ul = el('ul', 'pm-accept-checks');
@@ -1448,9 +1744,13 @@
       foot.append(doneBtn);
 
       const curIdx = MILESTONES.indexOf(m.targetMilestone || '方案设计');
-      const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
+      // An earlier PR can reach this milestone before its siblings. Never
+      // advance from merge to production while the next merge needs consent.
+      const remaining = batch?.settled.length && batch.versions[0].action === releaseAction(m.targetMilestone);
+      const nextMs = remaining ? m.targetMilestone : curIdx >= 0 ? MILESTONES[curIdx + 1] : null;
       if (!isInquiry && nextMs) {
-        const nextBtn = el('button', 'pm-btn-ghost primary-tint', `通过，进入「${nextMs}」`);
+        const nextBtn = el('button', 'pm-btn-ghost primary-tint', remaining
+          ? `确认其余版本${batch.versions[0].action === 'merge' ? '合并' : '上线'}` : `通过，进入「${nextMs}」`);
         nextBtn.type = 'button';
         nextBtn.id = 'pm-accept-next-btn';
         nextBtn.disabled = state.saving;
@@ -1461,7 +1761,7 @@
       const rejectBtn = el('button', 'pm-btn-ghost', '退回修改');
       rejectBtn.type = 'button';
       rejectBtn.id = 'pm-reject-btn';
-      rejectBtn.addEventListener('click', () => openInMainChatWithTag(m, '退回修改：', { bindWork: Boolean(m.activeWorkRef) }));
+      rejectBtn.addEventListener('click', () => showMatterAction(m, 'rework'));
       foot.append(rejectBtn);
 
       hero.append(foot);
@@ -1528,7 +1828,8 @@
         actionCol.append(foot);
       } else {
         const foot = el('div', 'pm-action-footer');
-        const replyBtn = el('button', 'pm-btn-solid', '去对话回复 →');
+        if (m.activeQuestionId) actionCol.append(renderResponseForm(m, false));
+        const replyBtn = el('button', 'pm-btn-ghost', '去对话回复 →');
         replyBtn.type = 'button';
         replyBtn.id = 'pm-reply-in-chat-btn';
         replyBtn.addEventListener('click', () => openInMainChatWithTag(m, '', { bindWork: true }));
@@ -1552,7 +1853,8 @@
           : isInquiry ? '团队正在核实，查完会把答复发给你，这件事会自动结束。'
             : '团队正在处理，有重要进展或结果会告诉你。',
         blocked: '这件事受阻了，解决问题后才能继续。',
-        paused: '这件事已暂停',
+        failed: '这次处理未完成，已完成的步骤会保留。',
+        paused: m.control?.state === 'paused_unknown' ? '暂停待核实' : '这件事已暂停',
         done: '该事项已完成并归档',
         cancelled: '该事项已取消',
       }[m.status] || statusLabels[m.status] || m.status;
@@ -1599,11 +1901,9 @@
           showToast('原任务或验证状态已变化，请重新核对');
           return;
         }
-        const sent = await jarvis.submitFromMatter?.({ matterId: m.id, workRef: m.activeWorkRef,
-          text: '项目测试连接已配置。请在原工单核对当前授权，只继续尚未发送的模型验证，结果未知的请求不要重发。' });
-        const admitted = sent?.submitted && await sent.admitted;
-        if (!admitted?.ok) return showToast('通知未确认，请查看原对话');
-        showToast('已通知贾维斯核对原任务，尚未确认执行');
+        const res = await sendMatterControl(current, 'resume', { modelTestResume: true });
+        if (!res.ok) return;
+        showToast('已请团队核对原任务，尚未确认执行');
         closeSheet({ silent: true });
       });
       row.append(el('span', '', '测试连接已设置，正在等待团队核对原任务。'), resume);
@@ -1625,31 +1925,61 @@
 
     // Right Column: Single-Source Metadata & Collapsed Audit
     const metaCol = el('div', 'pm-sheet-meta-col');
-    metaCol.append(buildProgressBlock(m));
+    renderProgress(m, metaCol);
+    const siblings = (m.siblingMatterIds || []).map(getMatter).filter(other => other && other.projectId === m.projectId);
+    if (siblings.length) {
+      const related = el('div', 'pm-meta-block');
+      related.append(el('div', 'pm-meta-label', '关联事项'));
+      for (const sibling of siblings) {
+        const link = el('button', 'pm-btn-ghost', sibling.title);
+        link.type = 'button';
+        link.addEventListener('click', () => openMatter(sibling.id));
+        related.append(link);
+      }
+      metaCol.append(related);
+    }
+    if (m.workRefs?.length > 1) {
+      const history = el('button', 'pm-btn-ghost', '选择历史任务继续讨论');
+      history.type = 'button';
+      history.addEventListener('click', () => showMatterAction(m, 'history'));
+      metaCol.append(history);
+    }
 
     const invBlock = el('div', 'pm-meta-block');
     const invRow = el('div', 'pm-meta-label-row');
     invRow.append(el('span', 'pm-meta-label', '协作方式'));
     const invSeg = el('div', 'pm-seg-toggle');
     for (const [key, baseLabel] of [['deep', '重要节点问我'], ['auto', '自动推进']]) {
-      const needsReconfirm = key === 'auto' && m.involvement === 'auto' && m.autonomyGranted === false;
+      const needsReconfirm = key === 'auto' && needsAutonomyConfirmation(m);
       const isActive = m.involvement === key && !needsReconfirm;
-      const label = needsReconfirm ? '确认自动推进' : baseLabel;
+      const label = needsReconfirm ? '去对话确认' : baseLabel;
       const btn = el('button', `pm-seg-btn${isActive ? ' active' : ''}`, label);
       btn.type = 'button';
       btn.setAttribute('data-involvement', key);
       btn.setAttribute('aria-pressed', String(isActive));
-      if (needsReconfirm) btn.title = '请重新确认是否允许贾维斯在当前范围内自动推进';
+      if (key === 'auto' && !isActive) btn.title = '在对话中确认是否允许贾维斯在当前范围内自动推进';
       btn.disabled = state.saving;
       btn.addEventListener('click', async () => {
-        if (m.involvement === key && !needsReconfirm) return;
-        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, involvement: key }, m);
-        if (res.ok) showToast(key === 'auto' ? '已确认自动推进，原有安全限制仍然有效' : '已切回「重要节点问我」');
+        if (isActive || !checkCurrentCard(m)) return;
+        if (key === 'auto') {
+          if (!jarvis.contextTags?.setMatterContext) {
+            showToast('暂时无法在对话中选中这个事项，请刷新后重试。', { warning: true });
+            return;
+          }
+          return openInMainChatWithTag(m, '', { forAutonomy: true });
+        }
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, involvement: 'deep' }, m);
+        if (res.ok) showToast('已切回「重要节点问我」');
       });
       invSeg.append(btn);
     }
     invRow.append(invSeg);
     invBlock.append(invRow);
+    if (needsAutonomyConfirmation(m)) {
+      invBlock.append(el('div', 'pm-audit-note', '需要你重新确认自动推进。请在对话中说明是否允许这件事继续自动推进。'));
+    } else if (Number.isSafeInteger(m.autonomyGrant?.remaining)) {
+      invBlock.append(el('div', 'pm-audit-note', `本次授权还可自动推进 ${m.autonomyGrant.remaining} 次`));
+    }
     metaCol.append(invBlock);
 
     const critBlock = el('div', 'pm-meta-block');
@@ -1672,7 +2002,7 @@
       const decBlock = el('div', 'pm-meta-block');
       decBlock.append(el('div', 'pm-meta-label', `关键决定记录（${m.decisions.length} 条）`));
       const decList = el('div', 'pm-decision-list');
-      for (const dec of m.decisions.slice(0, 8)) {
+      for (const dec of m.decisions) {
         const card = el('div', 'pm-decision-item');
         const head = el('div', 'pm-dec-head');
         const roleTone = dec.actorRole === 'user' ? 'user' : dec.actorRole === 'root' ? 'root' : 'dept';
@@ -1688,6 +2018,7 @@
         }
         if (dec.chosen) card.append(el('div', 'pm-dec-chosen', `结论：${dec.chosen}`));
         if (dec.rationale) card.append(el('div', 'pm-dec-line muted', `依据：${dec.rationale}`));
+        if (dec.workRef || dec.evidence) card.append(el('div', 'pm-dec-line muted', [dec.workRef, dec.evidence].filter(Boolean).join(' · ')));
         decList.append(card);
       }
       decBlock.append(decList);
@@ -1697,7 +2028,7 @@
     const tlBlock = el('div', 'pm-meta-block');
     tlBlock.append(el('div', 'pm-meta-label', '进展时间线'));
     const tlList = el('div', 'pm-timeline');
-    for (const item of (m.timeline || []).slice(0, 8)) {
+    for (const item of m.timeline || []) {
       const row = el('div', 'pm-tl-row');
       row.append(
         el('span', `pm-tl-dot${item.wait ? ' wait' : m.status === 'active' ? ' active' : ''}`),
@@ -1758,9 +2089,10 @@
     }
     if (m.kind === 'inquiry') top.append(el('span', 'pm-mini-badge inquiry', '仅查询'));
     if (m.pinned) top.append(el('span', 'pm-mini-badge pin', '置顶'));
-    if (m.status === 'blocked') top.append(el('span', 'pm-mini-badge warn', '受阻'));
+    if (m.status === 'blocked' || m.status === 'failed') top.append(el('span', 'pm-mini-badge warn', '受阻'));
     main.append(top);
-    if (m.shortSub) main.append(el('span', 'pm-row-sub', m.shortSub));
+    const sub = controlReason(m.control) || (needsAutonomyConfirmation(m) ? '需要你重新确认自动推进' : m.shortSub);
+    if (sub) main.append(el('span', 'pm-row-sub', sub));
 
     const right = el('div', 'pm-row-right');
     const attention = attentionPresentation(m);
@@ -2262,7 +2594,8 @@
     scroller.setAttribute('aria-labelledby', `pm-project-tab-${state.activeProjectTab}`);
     const filtered = sortedMatters(mattersForTab(state.activeProjectTab));
     const attnMatters = filtered.filter(m => m.status === 'attention');
-    const activeMatters = filtered.filter(m => m.status === 'active' || m.status === 'blocked');
+    const activeMatters = filtered.filter(m => ['active', 'blocked', 'failed'].includes(m.status));
+    for (const ghostWork of state.ghostWorks) scroller.append(renderGhostWork(ghostWork));
     const pausedMatters = filtered.filter(m => m.status === 'paused');
     const endedMatters = filtered.filter(m => ENDED_STATUSES.includes(m.status));
     const showProjTag = state.activeProjectTab === 'all';
@@ -2899,6 +3232,8 @@
     function reset() {
       // Remember each switch even when the previous visit still has a read in flight.
       bindingEpoch++;
+      responseDrafts.clear();
+      state.ghostWorks = [];
       scope = bindingKey();
       mattersConversationId = null;
       clearWork();
@@ -3131,6 +3466,11 @@
     isSheetOpen: () => Boolean(state.activeMatterId),
     getMatter,
     getProject,
+    releaseCandidateFor,
+    controlGhostWork,
+    blockerReason,
+    controlReason,
+    needsAutonomyConfirmation,
     getLiveProgress: live.get,
     findMatterForTurn,
     isSharedWorkRef,
@@ -3151,6 +3491,7 @@
       revision: state.revision,
       projects: state.projects.slice(),
       matters: state.matters.slice(),
+      ghostWorks: state.ghostWorks.slice(),
       trash: state.trash.slice(),
       organizations: state.organizations.slice(),
       organizationsAvailable: state.organizationsAvailable,

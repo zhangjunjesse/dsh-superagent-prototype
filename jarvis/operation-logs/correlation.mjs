@@ -13,10 +13,51 @@ function sessionRefs(key, requestId) {
   return id ? { delegationId: id } : {};
 }
 
-const stableRefs=refs=>Object.fromEntries(Object.entries(refs).filter(([key])=>!['assignmentId','evalId','decisionId','callId','toolName'].includes(key)));
+const stableRefs=refs=>Object.fromEntries(Object.entries(refs).filter(([key])=>!['assignmentId','evalId','decisionId','callId','toolName','attribution'].includes(key)));
 const payloadOf=data=>{try{return JSON.parse((data.content??[]).filter(block=>block.type==='text').map(block=>block.text).join('\n'));}catch{return null;}};
 const key=(...values)=>nativeHash(values).slice(0,32);
 const reviewKey=(ticket,assignment,review,evidence,summary,chars)=>nativeHash([ticket,assignment,review,evidence,summary,chars]);
+
+// Only the producer's envelope can name the executing department and role.
+// Never read these fields from a user's text, tool arguments or a model reply.
+export function operationAttribution(value, org, role, refs={}) {
+  const id = v => typeof v==='string' && /^[^\s\x00-\x1f\x7f]{1,500}$/u.test(v) && !v.includes('[REDACTED');
+  if (!value || typeof value!=='object' || Array.isArray(value) || value.instanceId!==org ||
+      !id(org) || !id(value.role) || !id(value.workRef) && !id(value.ticketId)) return;
+  const mapped = value.role==='orchestrator' ? 'router' : value.role;
+  if (!['router','jarvis','worker'].includes(mapped) ||
+      ['router','jarvis','worker'].includes(role) && mapped!==role) return;
+  const attribution={instanceId:org,role:mapped};
+  for (const field of ['workRef','ticketId','assignmentId']) {
+    if (value[field]==null) continue;
+    if (!id(value[field]) || refs[field]!=null && refs[field]!==value[field]) return;
+    attribution[field]=value[field];
+  }
+  if (attribution.assignmentId && !attribution.ticketId) return;
+  return attribution;
+}
+
+export function attributedRefs(refs, attribution) {
+  if (!attribution) return refs;
+  const {instanceId,role,...identities}=attribution;
+  return {...refs,...identities,attribution};
+}
+
+export function eventAttribution(event, org, role, refs={}) {
+  const source=event?.data?.source;
+  const trusted=source?.kind==='dsh-superagent' || source?.kind==='jarvis-gateway' ||
+    source?.kind==='superjarvis-process' && source.instanceId===org;
+  if (event?.type==='user/message' && !trusted) return;
+  const value=event?.attribution ?? event?.data?.attribution ?? (trusted ? source.attribution : undefined);
+  return operationAttribution(value,org,role,refs);
+}
+
+export function verifiedDelivery(record) {
+  const {input,id,hash,authority,state}=record??{};
+  return state==='acknowledged' && authority?.role==='orchestrator' &&
+    typeof input?.sessionId==='string' && typeof input.requestId==='string' &&
+    id===nativeHash([input.sessionId,input.requestId]) && hash===nativeHash(input);
+}
 
 export function reviewFailure(assignment) {
   const report = assignment?.report, review = assignment?.resultReviews?.at(-1);
@@ -289,7 +330,8 @@ export class Correlations {
   }
   userRequest(org,turn) {
     if(!turn?.requestId)return;
-    const refs={userMessageId:turn.id,conversationId:turn.conversationId,generation:turn.generation};
+    const refs=attributedRefs({userMessageId:turn.id,conversationId:turn.conversationId,generation:turn.generation},
+      operationAttribution(turn.attribution,org,'jarvis'));
     const works=this.worksByMessage.get(this.key(org,'message',turn.id));if(works)refs.relatedWorkRefs=[...works];
     const key=this.key(org,'request',turn.requestId),prev=this.requests.get(key);
     if(prev && JSON.stringify(prev)===JSON.stringify(refs))return;
@@ -341,11 +383,17 @@ export class Correlations {
         this.put(this.routerTurns,turnKey,turn);this.relateRouter(binding.organizationId);
       }
       // Router may receive several candidates in one model turn. Shared model/tool events retain all explicit related tasks.
-      this.put(this.turns,turnKey,binding.role==='router'?{...binding.refs,sessionId:binding.sessionId,nativeTurn}:refs);
+      const inputAttribution=eventAttribution(event,binding.organizationId,binding.role,refs);
+      refs=attributedRefs(refs,inputAttribution);
+      const context=binding.role==='router'?{...binding.refs,sessionId:binding.sessionId,nativeTurn,
+        ...(inputAttribution && {attribution:inputAttribution})}:refs;
+      if((this.turns.get(turnKey)?.sessionSeq??-1)<event.seq)this.put(this.turns,turnKey,{...context,sessionSeq:event.seq});
     }else if(nativeTurn!==undefined){
-      const persisted=this.turns.get(turnKey)??this.store.turnContext(binding.sessionId,nativeTurn,event.seq,binding.historyId);
+      const latest=this.turns.get(turnKey);
+      const persisted=latest?.sessionSeq<=event.seq ? latest : this.store.turnContext(binding.sessionId,nativeTurn,event.seq,binding.historyId);
       if(persisted){
-        const context=binding.role==='router'?{relatedWorkRefs:persisted.relatedWorkRefs,relatedTriggerIds:persisted.relatedTriggerIds}:persisted;
+        const context=binding.role==='router'?{relatedWorkRefs:persisted.relatedWorkRefs,relatedTriggerIds:persisted.relatedTriggerIds,
+          ...(persisted.attribution && {attribution:persisted.attribution})}:persisted;
         const {callId,toolName,observedAt,timeBasis,sessionSeq,...turnRefs}=context;refs={...refs,...turnRefs};
       }
     }
@@ -361,10 +409,15 @@ export class Correlations {
         :data.name;
     }
     const router=this.routerTurns.get(turnKey);if(router){refs.relatedTriggerIds=[...router.triggerIds];refs.relatedWorkRefs=[...new Set([...(refs.relatedWorkRefs??[]),...router.workRefs])];}
+    const envelope=eventAttribution(event,binding.organizationId,binding.role,refs) ??
+      operationAttribution(refs.attribution,binding.organizationId,binding.role,refs);
+    refs=attributedRefs(refs,envelope);
+    if(envelope && event.type==='turn/start' && (this.turns.get(turnKey)?.sessionSeq??-1)<event.seq)
+      this.put(this.turns,turnKey,{...refs,sessionSeq:event.seq});
     const link=this.find(binding.organizationId,refs);
     refs={...stableRefs(link.refs),...refs};
-    const traceId=(binding.role==='router'?null:link.traceId)??`turn:${owner}:${nativeTurn??'event-'+event.seq}`;
-    if(event.type==='user/message'&&nativeTurn!==undefined&&binding.role!=='router')this.store.linkTurn(binding.sessionId,nativeTurn,refs,traceId,binding.historyId);
+    const traceId=(binding.role==='router'&&!envelope?null:link.traceId)??`turn:${owner}:${nativeTurn??'event-'+event.seq}`;
+    if(event.type==='user/message'&&nativeTurn!==undefined&&binding.role!=='router'&&!envelope)this.store.linkTurn(binding.sessionId,nativeTurn,refs,traceId,binding.historyId);
     return {refs,traceId};
   }
 }

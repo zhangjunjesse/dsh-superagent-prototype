@@ -3,8 +3,12 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { workerHelpSnapshot } from '../core/worker-help.ts'
+import { dispatchAcceptance } from '../core/dispatch.ts'
 import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewRecovering, type Assignment, type DelegationAuthority, type Mandate, type Trigger, type Ticket } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
+import type { MasterAssessor } from '../app/assessment.ts'
+import type { SourceRegistry } from '../sources/registry.ts'
+import { DeterministicAdmission, verifyOriginalRequirementRef, type DelegationBrief } from './deterministic-admission.ts'
 import { z } from 'zod'
 import { family, record } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
@@ -27,7 +31,7 @@ export function acceptsNote(snapshot: DelegationSnapshot): boolean {
 interface Command { noteReceipt?: 'applied'; helpReceipt?: 'applied' | 'ignored'; request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
 interface Continuation { originId: string; previousId: string }
 interface PreparationAttempt {
-  continuation?: Continuation; completedNormally?: true; deterministic?: true
+  continuation?: Continuation; completedNormally?: true; deterministic?: true; requirementRef?: string
   number: number; deadlineAt: number; bindingHash: string; retryAt?: number; suspendedNonce?: number; pausedAt?: number
   saved?: { summaryHash: string; call?: PreparationCall }
 }
@@ -53,7 +57,8 @@ function preparationAuthority(row: Incoming) {
   // handoff. Ancestor instructions, user input and all grants stay fixed.
   const ancestors = lineage?.map((link, index) => index === lineage.length - 1 ? { ...link, childAssignmentId: undefined } : link)
   return fingerprint([row.source, parentTicketId, parentDecisionId, targetInstanceId, tools, path, ancestors ?? [],
-    scope, strength, original(source), sourceInputs?.map(input => ({ ...input, source: original(input.source) })) ?? [], materialRequirements ?? [], ...(materialMode ? [materialMode] : [])])
+    scope, strength, original(source), sourceInputs?.map(input => ({ ...input, source: original(input.source) })) ?? [], materialRequirements ?? [],
+    ...(materialMode ? [materialMode] : []), ...(row.request.acceptanceSpec ? [row.request.acceptanceSpec] : [])])
 }
 const commandIndex = family<string, [string]>('process-delegation:trigger:')
 /** Current host-verified tool intersection for one configured direct parent. */
@@ -71,8 +76,10 @@ export const sameDelegationParent = (a: DelegationRequest, b: DelegationRequest)
   && a.parentAssignmentId === b.parentAssignmentId && a.parentDecisionId === b.parentDecisionId && a.targetInstanceId === b.targetInstanceId
   && fingerprint(a.tools) === fingerprint(b.tools) && fingerprint(a.path) === fingerprint(b.path)
   && fingerprint(a.lineage ?? []) === fingerprint(b.lineage ?? [])
+  && fingerprint(a.acceptanceSpec ?? null) === fingerprint(b.acceptanceSpec ?? null)
   && fingerprint(taskMaterial(a) ?? null) === fingerprint(taskMaterial(b) ?? null)
-type Config = { instanceId: string; allowedParents?: string[]; workerTools: string[]; stateDir?: string; deterministicPreparation?: boolean }
+type Config = { instanceId: string; allowedParents?: string[]; workerTools: string[]; stateDir?: string; deterministicPreparation?: boolean
+  delegationTargets?: readonly unknown[] }
 /** Only a receipt read may reconcile an interrupted invocation. */
 export interface PreparationHost {
   historyIndex?: HistoryReader
@@ -91,13 +98,50 @@ export function delegationScanVersion(store: Store): string | undefined {
 /** Owns durable machine commands and task-specific preparation before core admission. */
 export class InboundDelegations {
   private readonly jobs = new Map<string, Promise<void>>()
+  private readonly admissions = new Map<string, Promise<void>>()
+  private readonly deterministicAdmission: DeterministicAdmission
+  private assessor?: MasterAssessor
   private closing = false
   private idleVersion?: string
   // One decoded SQLite row, never an authorization, receipt or file proof.
   private handoffRow?: { id: string; revision: string; row: Incoming }
   private readonly queryRows = new Map<string, { version: symbol; row: Incoming }>()
   constructor(private config: Config, private store: Store, private engine: Engine,
-    private callbacks: PreparationHost & { admitted?(id: string): boolean; acceptNew?(): boolean; recovering?(ticket: Ticket): boolean }) {}
+    private callbacks: PreparationHost & { admitted?(id: string): boolean; acceptNew?(): boolean; recovering?(ticket: Ticket): boolean }) {
+    this.deterministicAdmission = new DeterministicAdmission(config, store, engine, trigger => {
+      const binding = this.authorize(trigger)
+      if (!binding || this.closing || callbacks.admitted?.(binding.delegationId) === false) return
+      const row = store.get(incoming(binding.delegationId))
+      if (!row || row.phase !== 'routed' || !row.prepared || !row.preparation?.deterministic
+        || row.preparation.requirementRef !== trigger.meta.requirementRef || this.blockedMaterials(row.request)) return
+      return this.directBrief(row)
+    })
+  }
+  /** The capability owner installs the same assessor and source registry used for ordinary work. */
+  bindAssessor(assessor: MasterAssessor, sources: SourceRegistry): void {
+    this.assessor = assessor
+    this.deterministicAdmission.sources = sources
+    assessor.bindDeterministicAdmission(this.deterministicAdmission)
+  }
+  pendingAdmissionJobs(): string[] { return [...new Set([...this.jobs.keys(), ...this.admissions.keys()])] }
+  private directBrief(row: Incoming): DelegationBrief | undefined {
+    if (!this.deterministicAdmission.isInternalLeaf() || this.config.deterministicPreparation === false
+      || this.config.stateDir && existsSync(join(this.config.stateDir, '.disable-deterministic-preparation'))) return
+    const { request, preparation } = row, { delegationId, taskContext } = request
+    const command = this.originalSubmit(delegationId, row)
+    if (!command || !taskContext || preparation?.continuation || this.allowedTools(row).length !== request.tools.length) return
+    // Only a parent-bound index can authorize views. An unindexed structured suffix may
+    // still contain earlier work, so send it through preparation without decoding it here.
+    const sources = [taskContext.source, ...taskContext.sourceInputs?.map(input => input.source) ?? []]
+    if (this.store.get(inboundHistory(delegationId)) || sources.some(({ userContext }) =>
+      userContext?.requirements?.rework || userContext?.requirementsBatch?.some(item => item.rework))) return
+    const pinned = request.acceptanceSpec && '\n\n' + JSON.stringify({ acceptanceSpec: request.acceptanceSpec })
+    if ([taskContext, ...request.lineage ?? []].some(({ assignment }) =>
+      (pinned && assignment.endsWith(pinned) ? assignment.slice(0, -pinned.length) : assignment).includes('\n\n{'))) return
+    // This path reads and verifies the entire persisted command, including every ancestor
+    // and subsequent input. The inline limit only governs what fits in a model preparation turn.
+    return verifyOriginalRequirementRef(request, command.hash)
+  }
 
   private related(source: string, request: DelegationRequest): boolean {
     return source !== this.config.instanceId && !!this.config.allowedParents?.includes(source)
@@ -161,7 +205,8 @@ export class InboundDelegations {
     if (!id || !row || !this.permitted(row.source, row.request, row)) return
     const saved = row.commands[trigger.dispatch?.commandId ?? '']?.trigger
     if (saved && fingerprint(saved) === fingerprint(trigger)
-      && (trigger.dispatch?.operation !== 'new' || row.phase === 'routed' && this.originalSubmit(id, row))) return this.authority(row)
+      && (trigger.dispatch?.operation !== 'new' || row.phase === 'routed' && this.originalSubmit(id, row)
+        && fingerprint(trigger.dispatch.acceptanceSpec ?? null) === fingerprint(row.request.acceptanceSpec ?? null))) return this.authority(row)
   }
   revalidate(mandate: Mandate): boolean {
     if (mandate.basis.via !== 'delegation') return false
@@ -205,8 +250,26 @@ export class InboundDelegations {
     if (!row || !this.revalidate(ticket.mandate) || this.ticket(row)?.id !== ticket.id)
       throw new Error('Delegated task no longer has its original authorized parent binding')
     if (row.request.taskContext?.researchSource) throw new Error('Research source cannot be forwarded to another organization')
+    const source = row.request.taskContext?.source
+    if (!source) throw new Error('Historical delegation has no verified original parent task context for another hop')
+    const originInstanceId = row.request.path[0]
+    const workspaceOrigin = source.kind === 'jarvis' && source.triggerId.startsWith('jarvis:') && originInstanceId
+      ? { originInstanceId, originTriggerId: source.triggerId } : undefined
+    if (workspaceOrigin && process.env.SUPERJARVIS_WORKSPACE_PROTOCOL === '1') {
+      const submit = this.originalSubmit(row.request.delegationId, row)
+      if (row.phase !== 'routed' || !submit?.trigger || submit.trigger.id !== ticket.origin.triggerId)
+        throw new Error('无法核对最初交办这项任务的组织，请检查委派记录。')
+    }
+    const original = this.store.triggers.get(ticket.origin.triggerId)
+    if (!original || !this.authorize(original) || original.dispatch?.payloadHash !== fingerprint(row.request))
+      throw new Error('无法核对最初交办的要求，请检查委派记录。')
+    const { acceptanceSpec } = row.request
+    if (acceptanceSpec && (fingerprint(ticket.acceptanceSpec ?? null) !== fingerprint(acceptanceSpec)
+      || fingerprint(assignment.acceptanceSpec ?? null) !== fingerprint(acceptanceSpec)))
+      throw new Error('这次交办的验收要求已变化，请核对原始要求。')
     return { history: this.history(row), path: [...row.request.path, this.config.instanceId], lineage: [...row.request.lineage ?? [], this.link(row, ticket, assignment)],
-      source: row.request.taskContext!.source, sourceInputs: row.request.taskContext?.sourceInputs ?? [], handoff: row.request.taskContext?.handoff ?? [],
+      ...dispatchAcceptance(undefined, acceptanceSpec),
+      source, workspaceOrigin, sourceInputs: row.request.taskContext?.sourceInputs ?? [], handoff: row.request.taskContext?.handoff ?? [],
       materialMode: row.request.taskContext?.materialMode,
       materialRequirements: row.request.taskContext?.materialRequirements ?? [], materialFacts: row.request.taskContext?.materialFacts ?? [] }
   }
@@ -426,12 +489,38 @@ export class InboundDelegations {
     }
     throw new Error('Delegation binding changed repeatedly during query')
   }
-  private query(source: string, request: DelegationRequest): DelegationSnapshot {
-    return this.projectIncoming<DelegationSnapshot>(request.delegationId, row => {
+  /** Only an already received, authorized, undelivered command can cross this crash boundary.
+   * A query never creates a command, replays a model, or wakes a stopped owner. */
+  private async recoverExistingDelegationAdmission(id: string): Promise<void> {
+    const pending = this.admissions.get(id)
+    if (pending) return pending
+    const row = this.store.get(incoming(id))
+    if (this.closing || row?.phase !== 'routed' || !row.preparation?.requirementRef
+      || this.callbacks.admitted?.(id) === false || !this.deterministicAdmission.isInternalLeaf()) return
+    const trigger = this.originalSubmit(id, row)?.trigger
+    if (!trigger || this.engine.commandReceipt(trigger.id)?.consumption || !this.authorize(trigger)) return
+    const resume = async () => {
+      const candidate = this.engine.candidate(trigger.id)
+      if (!candidate || candidate.thread.evaluating?.delivered) return
+      // The assessment effect owns any fallback delivery. Never deliver it from a query.
+      if (this.assessor) await this.assessor.prepareCandidate(candidate)
+      else this.deterministicAdmission.accept(candidate)
+    }
+    const job = resume().finally(() => this.admissions.delete(id))
+    this.admissions.set(id, job)
+    return job
+  }
+  private async query(source: string, request: DelegationRequest, readOnly = false): Promise<DelegationSnapshot> {
+    const read = () => this.projectIncoming(request.delegationId, row => {
       this.checkPermission(source, request, row)
-      return row ? this.snapshot(row) : { delegationId: request.delegationId,
+      const snapshot: DelegationSnapshot = row ? this.snapshot(row) : { delegationId: request.delegationId,
         parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId, childInstanceId: this.config.instanceId, status: 'missing', receipts: {} }
+      return { snapshot, recover: row?.phase === 'routed' && !!row.preparation?.requirementRef && snapshot.status === 'pending' }
     })
+    const current = read()
+    if (readOnly || !current.recover) return current.snapshot
+    await this.recoverExistingDelegationAdmission(request.delegationId)
+    return read().snapshot
   }
   async receive(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {
     const request = DelegationRequestSchema.parse(envelope.request), source = envelope.sourceInstanceId
@@ -447,6 +536,7 @@ export class InboundDelegations {
         && old.noteReceipt === 'applied' && !old.trigger && old.request.operation === 'append'
         && old.hash === fingerprint({ ...request, operation: 'append' })
       if (old.hash !== hash && !legacy) throw new Error('Command identity was reused with different content')
+      if (request.operation === 'submit' && row?.preparation?.requirementRef) return this.query(source, request)
       return this.snapshot(row!)
     }
     if (request.operation === 'note') {
@@ -485,6 +575,10 @@ export class InboundDelegations {
         this.store.set(grantedTools(request.delegationId), this.allowedTools(row!))
         row!.commands[request.commandId] = command; this.store.set(incoming(request.delegationId), row!)
       })
+      if (this.directBrief(row)) {
+        this.tick(request.delegationId)
+        await this.idle(request.delegationId)
+      }
     } else {
       const ticket = this.ticket(row)
       if (request.operation === 'stop' && !ticket) {
@@ -547,7 +641,7 @@ export class InboundDelegations {
         return historical
       })
     }
-    if (request.operation === 'query') return this.query(envelope.sourceInstanceId, request)
+    if (request.operation === 'query') return this.query(envelope.sourceInstanceId, request, true)
     await this.receive({ ...envelope, request })
     const row = this.store.get(incoming(request.delegationId))!, command = row.commands[request.commandId]
     const trigger = command?.trigger
@@ -570,17 +664,22 @@ export class InboundDelegations {
     const trigger: Trigger = { id, source: 'delegation', threads: [{ source: 'delegation', id }],
       actor: { source: 'delegation', id: row.source }, human: false, addressed: 'direct', at: command.at, text: r.text!,
       meta: { delegationId: r.delegationId, summary: row.summary ?? r.text,
+        ...(r.operation === 'submit' && row.preparation?.requirementRef && { requirementRef: row.preparation.requirementRef }),
         ...(row.request.lineage?.length ? { delegationConstraints: row.request.lineage.map(link => DelegationTaskConstraintSchema.parse(link)) } : {}),
         ...(row.request.taskContext ? { taskContext: { ...taskMaterial(row.request),
           ...(row.request.taskContext.materialMode === 'pull' && { handoff: undefined, materialFacts: undefined }),
           ...(sourceInputs.length ? { sourceInputs } : {}) } } : {}) },
       dispatch: { commandId: r.commandId, payloadHash: command.hash, operation: r.operation === 'submit' ? 'new' : r.operation as 'append' | 'answer' | 'stop',
+        ...(r.operation === 'submit' && dispatchAcceptance(undefined, r.acceptanceSpec)),
         expectedInitialRecipients: [], ...(ticket ? { targetTicketId: ticket.id, controlPrecondition: { mandateDecisionId: ticket.decisionId } } : {}),
         ...(r.questionId ? { attentionId: r.questionId } : {}) } }
     this.store.atomic(() => {
       command.trigger = trigger; row.commands[r.commandId] = command; row.phase = 'routed'
       this.store.set(incoming(r.delegationId), row); this.store.set(commandIndex(id), r.delegationId)
       this.engine.receive(trigger)
+      // Commit the evaluation and its durable assessment effect with the received command.
+      // Retrying a query must never run the clock of an unrelated thread.
+      if (r.operation === 'submit' && row.preparation?.requirementRef) this.engine.evaluateDue()
     })
   }
   private boundSubmit(id: string, row: Incoming): Command | undefined {
@@ -734,10 +833,10 @@ export class InboundDelegations {
   }
   /** Save the whole local result in one commit, without creating a fictitious
    * native turn or a reusable Session. The normal admission transaction follows. */
-  private prepareDirectly(id: string, invocation: PreparationInvocation, launch: PreparationAttempt, summary: string) {
+  private prepareDirectly(id: string, invocation: PreparationInvocation, launch: PreparationAttempt, summary: string, brief?: DelegationBrief) {
     // Business children inherit only an allowlist of environment variables.
     // The instance owner may opt out in its existing state directory.
-    if (launch.number !== 1 || launch.continuation || launch.suspendedNonce || this.config.deterministicPreparation === false
+    if (!this.deterministicAdmission.isInternalLeaf() || launch.number !== 1 || launch.continuation || launch.suspendedNonce || this.config.deterministicPreparation === false
       || this.config.stateDir && existsSync(join(this.config.stateDir, '.disable-deterministic-preparation'))) return false
     return this.store.atomic(() => {
       const active = this.activePreparation(id, invocation)
@@ -747,6 +846,7 @@ export class InboundDelegations {
       if (this.allowedTools(row).length !== row.request.tools.length) return false
       attempt.saved = { summaryHash: fingerprint(summary) }
       attempt.deterministic = true; attempt.completedNormally = true
+      if (brief) attempt.requirementRef = brief.requirementRef
       row.summary = summary; row.prepared = true
       this.store.set(incoming(id), row)
       return true
@@ -767,14 +867,22 @@ export class InboundDelegations {
         if (!active()) throw new Error('Delegation changed while reading history')
         this.store.set(name, index ?? null)
       }
-      const { text, summary } = this.preparationPayload(id, invocation)
-      if (!active()) throw new Error('Delegation changed before preparing')
+      const current = active()
+      if (!current) throw new Error('Delegation changed before preparing')
       if (number > 1 && !retryFits(Date.now(), attempt.deadlineAt)) throw new Error('Delegation preparation retry deadline reached')
-      result = summary && this.prepareDirectly(id, invocation, launch, summary)
-        ? 'deterministic' : await this.callbacks.prepare(id, preparationLaunch(text), invocation)
+      const brief = this.directBrief(current.row)
+      if (brief && this.prepareDirectly(id, invocation, launch, brief.title, brief)) result = 'deterministic'
+      else {
+        const { text, summary } = this.preparationPayload(id, invocation)
+        result = summary && this.prepareDirectly(id, invocation, launch, summary)
+          ? 'deterministic' : await this.callbacks.prepare(id, preparationLaunch(text), invocation)
+      }
     }
     catch (error) { result = { status: 'failed', text: '', error: String(error) } }
-    if (result === 'deterministic' || this.finishAttempt(id, number, result)) this.admitPrepared(id)
+    if (result === 'deterministic' || this.finishAttempt(id, number, result)) {
+      this.admitPrepared(id)
+      if (result === 'deterministic') await this.recoverExistingDelegationAdmission(id)
+    }
   }
   private track(id: string, number: number, start: () => Promise<void>) {
     const job = Promise.withResolvers<void>()
@@ -788,11 +896,11 @@ export class InboundDelegations {
     }
     void run().then(job.resolve, job.reject)
   }
-  tick(): void {
+  tick(onlyId?: string): void {
     if (this.closing) return
     let idle = delegationScanVersion(this.store)
-    if (idle !== undefined && this.idleVersion === idle) return
-    for (const name of this.store.keys(incoming)) {
+    if (!onlyId && idle !== undefined && this.idleVersion === idle) return
+    for (const name of onlyId ? [incoming(onlyId)] : this.store.keys(incoming)) {
       const row = this.store.get(name)!, id = name.slice(incoming.prefix.length)
       if (row.phase !== 'queued' && row.phase !== 'preparing') continue
       idle = undefined
@@ -817,7 +925,7 @@ export class InboundDelegations {
       const launch = this.store.atomic(() => {
         const headKey = preparationHead(fingerprint([row.source, row.request.targetInstanceId, row.request.parentTicketId]))
         const head = !previous && this.store.get(headKey)
-        const continuation = head ? this.continuation(row, head) : undefined
+        const continuation = head && !this.directBrief(row) ? this.continuation(row, head) : undefined
         const bindingHash = preparationBinding(row.source, command.hash, continuation)
         row.phase = 'preparing'; row.preparation = { number, deadlineAt, bindingHash,
           ...(continuation && { continuation }), ...(suspendedNonce > 0 ? { suspendedNonce } : {}) }
@@ -827,7 +935,7 @@ export class InboundDelegations {
       })
       this.track(id, number, () => this.runAttempt(id, launch, row.request))
     }
-    this.idleVersion = idle
+    if (!onlyId) this.idleVersion = idle
   }
   recover(): PreparationInvocation[] {
     const pending: PreparationInvocation[] = []
@@ -847,10 +955,12 @@ export class InboundDelegations {
       // A committed local result has no host receipt. Reproduce it from the
       // immutable original command before tick rechecks admission and submits.
       if (attempt?.deterministic) {
+        const direct = attempt.requirementRef && verifyOriginalRequirementRef(row.request, attempt.requirementRef)
+        const summary = attempt.requirementRef ? direct && direct.title
+          : preparationMessage(row.request, undefined, undefined, invocationFor(id, attempt)).summary
         if (!row.prepared || !attempt.completedNormally || attempt.number !== 1 || attempt.continuation || attempt.suspendedNonce
           || !row.summary || attempt.saved?.call || attempt.saved?.summaryHash !== fingerprint(row.summary)
-          || !this.originalSubmit(id, row)
-          || preparationMessage(row.request, undefined, undefined, invocationFor(id, attempt)).summary !== row.summary)
+          || !this.originalSubmit(id, row) || summary !== row.summary)
           this.fail(id, row, 'The saved local preparation no longer matches the original delegation')
         continue
       }
@@ -891,7 +1001,10 @@ export class InboundDelegations {
     }
   }
   /** Wait for only this fixed delegation's preparation turn to settle after cancellation. */
-  async idle(id: string): Promise<void> { await this.jobs.get(id) }
+  async idle(id: string): Promise<void> {
+    await this.jobs.get(id)
+    await this.admissions.get(id)
+  }
   async close(keepReceipt?: (invocation: PreparationInvocation) => boolean, suspendInFlight = false): Promise<void> {
     if (!this.closing) {
       this.closing = true
@@ -924,6 +1037,6 @@ export class InboundDelegations {
         this.fail(id, row, 'Organization stopped during the original delegation preparation')
       }
     }
-    await Promise.allSettled([...this.jobs.values()])
+    await Promise.allSettled([...this.jobs.values(), ...this.admissions.values()])
   }
 }

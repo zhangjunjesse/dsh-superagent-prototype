@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { copyJarvisModules } from '../process-runtime/native-host-fixture.mjs';
 
 const launcher = fileURLToPath(new URL('./start.ps1', import.meta.url));
 const shell = process.env.JARVIS_TEST_POWERSHELL ?? 'powershell.exe';
@@ -206,9 +207,8 @@ function noToken(result) {
 
 async function copyLauncher(packageRoot) {
   const installed = join(packageRoot, 'jarvis', 'dsh');
-  await mkdir(installed, { recursive: true });
-  for (const name of ['start.ps1', 'launch-local.mjs', 'local-shutdown.mjs', 'listener-identity.ps1', 'profile.mjs']) await copyFile(new URL('./' + name, import.meta.url), join(installed, name));
-  await copyFile(new URL('../vault.mjs', import.meta.url), join(installed, '..', 'vault.mjs'));
+  copyJarvisModules(packageRoot);
+  for (const name of ['start.ps1', 'listener-identity.ps1']) await copyFile(new URL(name, import.meta.url), join(installed, name));
   return join(installed, 'start.ps1');
 }
 

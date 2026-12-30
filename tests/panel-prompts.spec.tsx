@@ -89,6 +89,61 @@ it('describes and restores the complete history draft including built-in overrid
   expect(server.requests.some(request => request.path === 'prompts' && request.method === 'PUT')).toBe(false)
   await click(zh.save)
   expect(server.prompts.current.config).toEqual(historical)
+  expect(server.requests.find(request => request.path === 'prompts' && request.method === 'PUT')?.body)
+    .toEqual({ config: historical, baseRevision: 2, restoreFromRevision: 1 })
+})
+
+it('saves a historical profile even when its prompt text matches and keeps the source across edits and a conflict', async () => {
+  const version = promptVersion(2, defaultPrompts())
+  server.prompts.revision = 3
+  server.prompts.current = promptVersion(3, defaultPrompts())
+  server.prompts.revisions = [{ ...version, changed: [] }]
+  server.promptVersions[2] = version
+  at({ page: 'settings', query: { group: 'prompts' } })
+  await mount()
+  await click(tab(zh.promptViewHistory))
+  await click(zh.promptRestore)
+  expect(document.querySelector('.dt-savebar')?.textContent).toContain('历史版本 2')
+  await click(tab(zh.promptViewFull))
+  expect(server.requests.find(request => request.path === 'prompts/preview')?.body).not.toHaveProperty('restoreFromRevision')
+  await click(tab(zh.promptViewEdit))
+  await type(field<HTMLTextAreaElement>(zh.promptBody), 'Temporary edit')
+  await click(zh.promptResetSection)
+  expect(document.querySelector('.dt-savebar')?.textContent).toContain('历史版本 2')
+  await type(field<HTMLTextAreaElement>(zh.promptBody), 'Revised historical instructions')
+  server.prompts.revision = 4
+  server.prompts.current = promptVersion(4, { ...defaultPrompts(), scope: 'Concurrent change' })
+  await click(zh.save)
+  await click(zh.save)
+  const saves = server.requests.filter(request => request.path === 'prompts' && request.method === 'PUT')
+  expect(saves.map(request => request.body)).toMatchObject([
+    { baseRevision: 3, restoreFromRevision: 2, config: { communication: 'Revised historical instructions' } },
+    { baseRevision: 4, restoreFromRevision: 2, config: { communication: 'Revised historical instructions', scope: 'Concurrent change' } },
+  ])
+  expect(server.prompts.current.config).not.toHaveProperty('restoreFromRevision')
+  await type(field<HTMLTextAreaElement>(zh.promptBody), 'Ordinary edit')
+  await click(zh.save)
+  expect(server.requests.filter(request => request.method === 'PUT').at(-1)?.body).not.toHaveProperty('restoreFromRevision')
+})
+
+it('preserves revision zero on a profile-only restore and clears the source when the whole draft is replaced by defaults', async () => {
+  const version = promptVersion(0, { ...defaultPrompts(), communication: 'Original' })
+  server.prompts.revision = 3
+  server.prompts.current = promptVersion(3, version.config)
+  server.prompts.revisions = [{ ...version, changed: [] }]
+  server.promptVersions[0] = version
+  at({ page: 'settings', query: { group: 'prompts' } })
+  await mount()
+  await click(tab(zh.promptViewHistory))
+  await click(zh.promptRestore)
+  await click(zh.save)
+  const saves = () => server.requests.filter(request => request.path === 'prompts' && request.method === 'PUT')
+  expect(saves()[0]?.body).toMatchObject({ baseRevision: 3, restoreFromRevision: 0 })
+  await click(all('.dt-row-actions button').at(-1)!)
+  await click(zh.promptDefaults)
+  await click(zh.save)
+  expect(saves()).toHaveLength(2)
+  expect(saves()[1]?.body).not.toHaveProperty('restoreFromRevision')
 })
 
 it('shows 复制自 <源组织> in prompt history for revisions created by organization copy', async () => {

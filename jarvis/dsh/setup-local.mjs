@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,7 +9,58 @@ import { parseProfilePatch, standardWorkspacePatch } from './profile.mjs';
 import { ensureWorkspaceBoundary, WORKSPACE_MARKER } from '../process-runtime/workspace-boundary.mjs';
 
 const workerPreset = 'dsh-superagent-worker';
+const routerPreset = 'dsh-superagent-router';
+const childPreset = 'dsh-superagent-worker-child';
 const foregroundMs = 60000, maxForegroundMs = 600000;
+
+// A preset is shared by every organization. Only common, explicitly configured
+// roots belong here. NativeHost registers the organization roots on each Agent.
+export function migrateCordisPatch(entries, installedStandard) {
+  const roles = fileURLToPath(new URL('../../skills/sj-roles', import.meta.url));
+  const common = [existsSync(roles) && roles, process.env.DSH_BUNDLED_SKILL_DIR].filter(Boolean);
+  const presets = entries.flatMap(row => row.insert ?? [row]);
+  const standard = presets.find(row => row.id === 'preset-standard' && row.config?.id === 'standard') ?? installedStandard;
+  let addChild = false;
+  function plugins(rows, preset) {
+    return rows.map(row => {
+      const name = row.name ?? '@deepseek-ai/dsh-' + row.id;
+      if (Array.isArray(row.config) && (row.group || name === 'cordis:group'))
+        return { ...row, config: plugins(row.config, preset) };
+      if (name === '@deepseek-ai/dsh-skill-filesystem') {
+        const customSkillDirs = [...new Set([...(row.config?.customSkillDirs ?? []), ...common])];
+        return { ...row, config: { ...row.config, includeDefaultRoots: false, customSkillDirs } };
+      }
+      if (name === '@deepseek-ai/dsh-agent-instructions') {
+        const markers = row.config?.projectRootMarkers ?? [];
+        // DSH checks every marker in the current directory before moving up.
+        if (markers.includes(WORKSPACE_MARKER) && markers.includes('.git')) return row;
+        const projectRootMarkers = [...new Set([WORKSPACE_MARKER, '.git', ...markers])];
+        return { ...row, config: { ...row.config, projectRootMarkers } };
+      }
+      if ([workerPreset, childPreset].includes(preset) && name === '@deepseek-ai/dsh-tool-subagent' &&
+          row.config?.provider === 'spawn' && [undefined, 'standard', childPreset].includes(row.config.agentPreset)) {
+        addChild = true;
+        return { ...row, config: { ...row.config, agentPreset: childPreset } };
+      }
+      return row;
+    });
+  }
+  function migrate(row) {
+    if (Array.isArray(row.insert)) return { ...row, insert: row.insert.map(migrate) };
+    if (!Array.isArray(row.config?.plugins) || row.name && row.name !== '@deepseek-ai/dsh-agent-preset') return row;
+    const id = row.config.id ?? row.id?.replace(/-preset$/, '');
+    if (![workerPreset, routerPreset, childPreset].includes(id)) return row;
+    return { ...row, config: { ...row.config, plugins: plugins(row.config.plugins, id) } };
+  }
+  const result = entries.map(migrate);
+  if (addChild && standard && !presets.some(row => row.config?.id === childPreset)) {
+    // Keep the user's independent standard preset intact. The Worker may
+    // spawn its complete composition, with the same discovery limits.
+    const child = migrate({ ...standard, id: childPreset + '-preset', config: { ...standard.config, id: childPreset } });
+    result.push({ insert: [child] });
+  }
+  return result;
+}
 
 // Scope the migration to plugin rows. Arbitrary settings and other presets (including
 // the installed standard preset) may also contain a five-second timeout.
@@ -94,6 +145,16 @@ async function yamlProfile(text, dshPackage) {
 }
 
 export async function migrateLocalTimeouts(home, dshPackage) {
+  // The launcher also uses this path on subsequent starts. Only traverse
+  // real directories belonging to the profile, never a linked checkout.
+  const workspace = join(home, 'workspace');
+  if (lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory()) ensureWorkspaceBoundary(workspace);
+  const roots = join(home, 'jarvis-state', 'superjarvis', 'workspaces');
+  if (lstatSync(roots, { throwIfNoEntry: false })?.isDirectory()) {
+    for (const dir of readdirSync(roots, { withFileTypes: true })) {
+      if (dir.isDirectory()) ensureWorkspaceBoundary(join(roots, dir.name));
+    }
+  }
   const path = join(home, 'profiles/jarvis/cordis.patch.yml');
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (!info) return false;
@@ -106,8 +167,16 @@ export async function migrateLocalTimeouts(home, dshPackage) {
     throw new Error('配置文件格式有误，请检查 cordis.patch.yml。');
   }
   const changes = [];
-  const updated = upgradeTimeouts(profile.patch, changes);
-  if (!changes.length) return false;
+  const rows = upgradeTimeouts(profile.patch, changes);
+  const presets = rows.flatMap(row => row.insert ?? [row]);
+  const needsChild = plugins => Array.isArray(plugins) && plugins.some(row =>
+    ((row.name === '@deepseek-ai/dsh-tool-subagent' || row.id === 'tool-subagent') && row.config?.provider === 'spawn')
+    || needsChild(row.config));
+  const installed = dshPackage && !presets.some(row => [childPreset, 'standard'].includes(row.config?.id))
+    && presets.some(row => (row.config?.id === workerPreset || row.id === workerPreset + '-preset') && needsChild(row.config?.plugins))
+    ? await standardWorkspacePatch(dshPackage, WORKSPACE_MARKER) : undefined;
+  const updated = migrateCordisPatch(rows, installed);
+  if (isDeepStrictEqual(profile.patch, updated)) return false;
   const output = profile.encode(updated, changes);
   if (!isDeepStrictEqual(profile.parse(output), updated)) throw new Error('无法保留原有配置，已取消更新。');
   const temp = path + '.' + randomUUID() + '.tmp';
@@ -119,7 +188,7 @@ export async function migrateLocalTimeouts(home, dshPackage) {
   return true;
 }
 
-// Create a separate profile or upgrade only old timeout defaults. Never recreate an existing home.
+// Create a separate profile or migrate managed presets. Never recreate an existing home.
 async function setupLocal(homeArg, dshPackageArg) {
   if (!homeArg || !dshPackageArg) throw new Error('Usage: setup-local.mjs <DSH_HOME> <installed dsh package directory>');
   const home = resolve(homeArg), dshPackage = resolve(dshPackageArg);
@@ -186,7 +255,7 @@ async function setupLocal(homeArg, dshPackageArg) {
           { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
           { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
           presetPlugin('dsh-superagent-worker', 'tool-jobs'),
-          { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
+          presetPlugin(workerPreset, 'skill-filesystem'),
           { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
           presetPlugin('dsh-superagent-worker', 'compaction'),
           {
@@ -196,7 +265,7 @@ async function setupLocal(homeArg, dshPackageArg) {
             isolate: { workflowEngine: true },
             config: [
               { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' },
-              { id: 'tool-subagent', name: '@deepseek-ai/dsh-tool-subagent', config: { provider: 'spawn', toolName: 'subagent', modelSelection: true, modelDiscovery: true, agentPreset: 'standard' } },
+              { id: 'tool-subagent', name: '@deepseek-ai/dsh-tool-subagent', config: { provider: 'spawn', toolName: 'subagent', modelSelection: true, modelDiscovery: true, agentPreset: childPreset } },
             ],
           },
           { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
@@ -217,7 +286,7 @@ async function setupLocal(homeArg, dshPackageArg) {
           shellGroup('dsh-superagent-router'),
           { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { write: false, edit: false } },
           presetPlugin('dsh-superagent-router', 'tool-jobs'),
-          { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
+          presetPlugin(routerPreset, 'skill-filesystem'),
           { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
           presetPlugin('dsh-superagent-router', 'compaction'),
         ],
@@ -252,7 +321,7 @@ async function setupLocal(homeArg, dshPackageArg) {
       writeFileSync(join(home, 'credential-source.json'), JSON.stringify({ dataFile: source, endpoint: model.endpoint }));
     }
   }
-  writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch, null, 2), { flag: 'wx' });
+  writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(migrateCordisPatch(patch), null, 2), { flag: 'wx' });
   const launch = { home, dshPackage, profile: 'jarvis', port: 4318 };
   if (Number(process.versions.node.split('.')[0]) >= 24) launch.nodePath = process.execPath;
   writeFileSync(join(home, 'launch.json'), JSON.stringify(launch, null, 2));

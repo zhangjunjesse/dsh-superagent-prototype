@@ -493,3 +493,16 @@ git diff --cached --quiet
 3. **关键受控基准证据**：
    - Wave 1：单文件本地读 16 文件 2.8 MB 耗时 `131.83 ms`（P95 `9.69 ms`，父确认 `68× → 1×`、EOF `32× → 1×`）；O(1) 委派索引 `22.79 ms → 0.48 ms`（**47.2×**）；218 并发停机只读 `0` 次 `management-open`；Worker `cordis.patch.yml` 实测迁移 4 处超时字段且 Router 保持 `5000ms`。
    - Wave 2：热工作槽二次借用 `159–236 ms`（`0 ms` 依赖安装）；Python `pip install .` 源码变化自动触发重装、同提交再借 `0 ms` 复用。
+
+## 2026-12-29 · v2 核心机制零补丁全面重构整体验收（分支 `feat/v2-zero-patchwork-architecture`）
+
+| 验收维度 | 实测命令与样本规模 | 实际通过情况（`task-3650`，exit `0`） |
+|---|---|---|
+| TypeScript 与捆绑构建 | `pnpm typecheck && pnpm build` | 通过（`lib/client.js`、`lib/organization.js`、`lib/process-runtime.js`、`lib/core-CVniWTsX.js` 等全部重编完成） |
+| Vitest 核心规范与画像脱敏 | `pnpm exec vitest run --configLoader runner --no-cache tests/v2-project-profile.spec.ts tests/prompts.spec.ts tests/docs.spec.ts tests/class-docs.spec.ts tests/role-template-purity.spec.ts tests/stage.spec.ts` | **6/6 文件，1,073/1,073 通过（0 失败）** |
+| 73 项全仓门禁与打包健康 | `node scripts/verify-v2-redesign-gate.mjs --batch all`；`node scripts/rsi-package-health.mjs "$(pwd)"` | **73/73 通过，0 错误**（基线 `322/4926/249` → 工作区 `367/6260/249`，0 新增条件忽略）；30 项前端资源通过（digest `c74ae1ae1fd56051d1e54fa3c1a200f5d75fbdf2270edf4025829536fbce6c99`） |
+| 原件约束、授权、迁移、人话文案与回收 | `env -u TMPDIR node --test jarvis/v2-matter-control.test.mjs jarvis/v2-host-attested-constraints.test.mjs`；`TMPDIR=/private/tmp node --test jarvis/dsh/self-update.test.mjs jarvis/v2-migration.test.mjs jarvis/plain-language-copy.test.mjs jarvis/v2-workspace-reclaim.test.mjs` | **479/479 通过** + **187/187 通过**（含人话检查 `32/32`；0 失败、0 新增条件忽略） |
+| 影子预演与 Hard E2E | `shadow-rehearsal-report.json`；`run-hard-e2e.mjs`；`git diff --check` | 影子预演 **42/42 GO**；Hard E2E **4/4 场景（15/15、32/32、27/27、37/37）、111/111 检查通过**（54.0s）；格式检查通过 |
+| 独立盲审签发（26 轮对抗） | Neon + Gemini Pro（Rounds 20–26；Codex Ultra 因外部配额于第 20 轮后退出） | 两位评审在 Round 26 均一致签发 **`FULL V2 APPROVED (0 P0, 0 P1)`** |
+
+- **验收等级与部署状态**：上述实证全部在本机与受控隔离工作区跑通，严格按证据准则评定为 **L3**。在线 `4318` 实例（`.artifacts/jarvis-dsh`）保持原状未动，用户确认后可按标准自升级流程切换并开启 L4 实机验收。

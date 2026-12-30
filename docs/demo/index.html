@@ -1559,15 +1559,39 @@
       font-variant-numeric: tabular-nums;
       line-height: 1;
     }
+    .matter-notice {
+      width: min(780px, calc(100% - 32px)); margin: 12px auto 0; flex: none;
+      display: flex; gap: 10px; align-items: center; padding: 9px 12px;
+      border-radius: 10px; border: 1px solid #f3dfaf; background: #fffbef; color: #784510;
+    }
+    .matter-notice[hidden] { display: none; }
+    .matter-notice button { color: inherit; font-size: 13px; flex: none; }
+    .matter-notice .notice-reason { min-width: 0; flex: 1; text-align: left; line-height: 1.6; }
+    .matter-notice small { font-size: 12px; color: #88602f; }
+    .matter-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .matter-tools button { white-space: normal; height: auto; min-height: 30px; }
+    .matter-tools .interrupt { color: #aa3425; }
+    .matter-result {
+      padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+      display: grid; gap: 10px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; margin-top: 6px;
+    }
+    .matter-result small { font-size: 12px; color: var(--muted); }
+    .matter-result input, .matter-result select { min-width: 0; width: 100%; border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 8px; font: inherit; }
+    .matter-sample { display: flex; align-items: center; padding: 6px 12px; gap: 12px; border: 1px solid var(--line); border-radius: 12px; }
+    .matter-sample input { border: none; background: transparent; }
+    .matter-sample svg { flex: none; color: var(--primary); }
+    .matter-result strong { font-size: 14px; }
+    .matter-result .pm-btn-ghost { justify-self: start; }
   </style>
 </head>
 <body>
   <div class="shell">
     <div class="shell-main">
-    <!-- TAB 1: REAL 4318 HOMEPAGE (工作台：对话 + 右侧「项目与事项」+ 居中浮动事项处理浮层) -->
+    <!-- TAB 1: REAL 4318 HOMEPAGE (工作台：对话 + 右侧「项目与事项」+ 居中浮动事项处理面板) -->
     <main class="chat-workspace overview-open" id="view-chat" aria-label="工作台">
       <div class="cockpit-grid">
         <section class="conversation" id="chat-conversation" aria-label="对话记录与输入框">
+          <div class="matter-notice" id="matter-notice" role="status" aria-live="polite" hidden></div>
           <div class="thread" id="chat-scroll" aria-label="对话记录">
             <div id="chat-stream"></div>
           </div>
@@ -1594,20 +1618,20 @@
       </div>
     </main>
 
-    <!-- TAB 2: PROJECT MANAGEMENT (项目管理 -> 子Tab: 项目视图 | 总览视图) -->
+    <!-- TAB 2: PROJECT MANAGEMENT (项目管理 -> 子Tab: 项目详情 | 全部项目) -->
     <section class="main-scroll" id="view-workbench" aria-label="项目管理" hidden>
       <div class="subtab-bar">
         <div class="subtab-inner">
           <div class="subtab-list" role="tablist" aria-label="项目管理子视图">
-            <button type="button" class="subtab-btn" role="tab" data-sub-tab="projects" id="subtab-projects" aria-selected="true">项目视图</button>
+            <button type="button" class="subtab-btn" role="tab" data-sub-tab="projects" id="subtab-projects" aria-selected="true">项目详情</button>
             <button type="button" class="subtab-btn" role="tab" data-sub-tab="overview" id="subtab-overview" aria-selected="false">
-              <span>总览视图</span>
+              <span>全部项目</span>
               <span class="nav-badge" id="subtab-overview-badge" hidden>0</span>
             </button>
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
             <button type="button" class="btn btn-xs btn-primary" id="btn-global-capture">
-              <span>+ 随手记</span>
+              <span>+ 记录想法</span>
               <span class="kbd-hint" style="background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.25);color:#fff;">⌘K</span>
             </button>
             <button type="button" class="btn btn-xs" data-action="open-new-project">+ 新建项目</button>
@@ -1692,7 +1716,7 @@
   <!-- STICKY BATCH DISPATCH BAR -->
   <div class="batch-bar" id="batch-bar" hidden>
     <span class="batch-bar-label" id="batch-bar-label">已选 0 项</span>
-    <button type="button" class="batch-btn-primary" id="btn-batch-dispatch">一键下发</button>
+    <button type="button" class="batch-btn-primary" id="btn-batch-dispatch">一键交办</button>
     <button type="button" class="batch-btn-light" id="btn-batch-chat">带到对话讨论</button>
     <button type="button" class="batch-btn-light" id="btn-batch-clear">取消选择</button>
   </div>
@@ -1723,9 +1747,9 @@
   </dialog>
 
   <div class="modal-backdrop" id="capture-modal-backdrop" hidden>
-    <div class="modal" role="dialog" aria-label="随手记一条">
+    <div class="modal" role="dialog" aria-label="记录想法一条">
       <div class="modal-head">
-        <h3 class="modal-title">+ 随手记一条需求 / 想法</h3>
+        <h3 class="modal-title">+ 记录想法一条需求 / 想法</h3>
         <button type="button" class="btn btn-sm btn-ghost" id="btn-close-capture">关闭</button>
       </div>
       <form id="capture-form">
@@ -1748,7 +1772,7 @@
               <select class="select" id="cap-cat">
                 <option value="plan">计划与需求</option>
                 <option value="active">正在推进</option>
-                <option value="blocked">卡点与待定</option>
+                <option value="blocked">受阻与待定</option>
                 <option value="idea">备忘与想法</option>
               </select>
             </div>
@@ -1761,7 +1785,7 @@
         <div class="modal-foot">
           <button type="button" class="btn" id="btn-cancel-capture">取消</button>
           <button type="submit" class="btn" id="btn-submit-capture">保存</button>
-          <button type="button" class="btn btn-primary" id="btn-submit-capture-dispatch" hidden>保存并下发</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-capture-dispatch" hidden>保存并交办</button>
         </div>
       </form>
     </div>
@@ -1802,7 +1826,7 @@
             <input class="input" id="pm-groups" placeholder="例如：日历, 提醒, 加分, 报表">
           </div>
           <div class="field">
-            <label class="field-label" for="pm-guardrail">项目红线 / 长期护栏（可选）</label>
+            <label class="field-label" for="pm-guardrail">项目红线 / 长期约定（可选）</label>
             <input class="input" id="pm-guardrail" placeholder="例如：提醒取消只改状态不删数据">
           </div>
         </div>
@@ -1824,7 +1848,7 @@
       const MILESTONES = ['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产'];
       const CAT_SHORT = {
         active: '正在推进',
-        blocked: '卡点与待定',
+        blocked: '受阻与待定',
         plan: '计划与需求',
         idea: '备忘与想法',
         done: '已完成'
@@ -1866,12 +1890,12 @@
               name: '天天积分 APP',
               mode: 'sj',
               orgName: 'TTJF-研发管理部',
-              goal: '家长端与孩子端共同使用的日常习惯与积分激励应用，全部产品功能由 TTJF 研发团队承接推进。',
+              goal: '家长端与孩子端共同使用的日常习惯与积分激励应用，全部产品功能由 TTJF 研发团队负责。',
               guardrail: '提醒「取消」只改状态不删历史记录（区别于显式「删除」）；首页加分项点击是「确认流程」，不是「修改功能」。',
               groups: ['日历', '提醒', '加分', '报表'],
               upstreamDeps: [],
               logs: [
-                { id: 'l-ttjf-1', time: '今天 10:25', text: 'AI 助手输入框录音图标 BUG 已完成需求分析初稿，等待你拍板固定在右侧还是左侧。' },
+                { id: 'l-ttjf-1', time: '今天 10:25', text: 'AI 助手输入框录音图标 BUG 已完成需求分析初稿，等待你决定固定在右侧还是左侧。' },
                 { id: 'l-ttjf-2', time: '3 天前', text: '首页快捷加分基础版已完成上线，后续围绕日历、提醒、加分体验和每日积分报表做迭代。' }
               ]
             },
@@ -1886,7 +1910,7 @@
               upstreamDeps: [],
               logs: [
                 { id: 'l-sj-1', time: '今天', text: 'P0 委派托管模式透传、状态快照竞态修复与上下文压缩已构建生效于 4318 服务。' },
-                { id: 'l-sj-2', time: '进行中', text: '正在打磨项目管理（项目视图 + 总览视图）三层结构，确认后接入 4318 正式版。' }
+                { id: 'l-sj-2', time: '进行中', text: '正在打磨项目管理（项目详情 + 全部项目）三层结构，确认后接入 4318 正式版。' }
               ]
             },
             {
@@ -1912,7 +1936,7 @@
               groups: ['前置环境链'],
               upstreamDeps: [],
               logs: [
-                { id: 'l-env-1', time: '今天上午', text: '正在处理住宅 IP 购买与开通口径，同时等待 KYC 验证审核结果回执。' }
+                { id: 'l-env-1', time: '今天上午', text: '正在处理住宅 IP 购买与开通口径，同时等待 KYC 验证审核结果通知。' }
               ]
             },
             {
@@ -1946,24 +1970,25 @@
             // ---------- 天天积分 APP ----------
             {
               id: 'ttjf-bug-mic',
+              artifact: '录音按钮位置 · 第 2 份方案',
               projectId: 'ttjf',
               cat: 'active',
               group: '加分',
               title: '修复 AI 助手输入框录音图标位置跳动 BUG',
-              shortSub: '等待拍板：固定在输入框右侧还是左侧',
-              next: '空输入与输入文字状态下录音图标位置稳定一致，功能正常；PR 经测试质量审合合并至 main；生产环境完成更新与线上验证。',
+              shortSub: '等待你决定：固定在输入框右侧还是左侧',
+              next: '空输入与输入文字状态下录音图标位置稳定一致，功能正常；PR 经测试与审核后，经你确认再合并至 main。发布也要经你确认，随后核实线上结果。',
               scope: '排查并修复 TTJF AI 助手输入框刚进入与输入文字时录音图标从左侧跳到右侧的 BUG，推进研发修复、独立测试、质量审核、PR 合并至 main 及生产环境更新验证。',
               note: '',
               involvement: 'managed',
               targetMilestone: '更新生产',
               passedMilestones: ['方案设计'],
               sjTicket: 'JW-9841bb809fd5',
-              sjStep: '方案设计（等拍板） → 修复自测 → 提交 PR → 更新生产',
+              sjStep: '方案设计（等你决定） → 修复自测 → 提交 PR → 更新生产',
               needsDecision: true,
-              decisionPrompt: '请拍板录音图标应固定在输入框右侧还是左侧（交付终点默认维持合并 PR 并更新生产）。',
+              decisionPrompt: '请决定录音图标应固定在输入框右侧还是左侧（合并和发布需要另行确认）。',
               decisionOptions: [
-                { id: 'right', label: '固定在右侧（推荐）', desc: '空输入与输入文字全程固定在右侧动作区；维持原授权推进至合并 PR 并更新生产。', recommended: true },
-                { id: 'left', label: '固定在左侧', desc: '空输入与输入文字全程固定在左侧；维持原授权推进至合并 PR 并更新生产。', recommended: false },
+                { id: 'right', label: '固定在右侧（推荐）', desc: '空输入与输入文字全程固定在右侧动作区；合并和发布前会分别请你确认。', recommended: true },
+                { id: 'left', label: '固定在左侧', desc: '空输入与输入文字全程固定在左侧；合并和发布前会分别请你确认。', recommended: false },
                 { id: 'right-draft', label: '固定在右侧，先提草稿 PR', desc: '录音图标固定在右侧，但本次先交付草稿 PR 供审阅，暂不合并及更新生产。', recommended: false }
               ],
               depIds: [],
@@ -1974,7 +1999,7 @@
                   time: '10:26',
                   title: '录音槽采用 48px 固定右列 Grid 布局',
                   situation: '空输入与输入文字切换时 inline-flex 子项顺序重排导致录音按钮左右跳动 192px',
-                  options: ['方案A：3列 Grid 固定 48px 右列（推荐）', '方案B：absolute 绝对定位浮层'],
+                  options: ['方案A：3列 Grid 固定 48px 右列（推荐）', '方案B：absolute 绝对定位面板'],
                   chosen: '采用 3 列 Grid（minmax(0,1fr) auto 48px），录音槽始终锚定第 3 列',
                   rationale: '零遮挡多行长文本，且在手机/iPad 5 种视口下 10 种状态实测偏移均为 0px'
                 },
@@ -1986,12 +2011,12 @@
                   situation: '部门询问录音按钮固定在右侧还是左侧，以及是否维持直推生产',
                   options: ['固定在右侧并推进更新生产', '固定在左侧'],
                   chosen: '按 IM 主流交互固定在输入框右侧动作区，维持「更新生产」授权终点继续推进',
-                  rationale: '用户已开启「托管少打扰」，且符合项目护栏与原立项验收标准'
+                  rationale: '用户已开启「自动推进」，且符合项目约定与原立项验收标准'
                 }
               ],
               logs: [
-                '10:25 需求分析初稿已完成，等待用户拍板录音图标固定位置（左/右）后进入代码定位与修复。',
-                '10:22 切换为「托管少打扰」',
+                '10:25 需求分析初稿已完成，等待用户决定录音图标固定位置（左/右）后进入代码定位与修复。',
+                '10:22 切换为「自动推进」',
                 '10:21 已由集团贾维斯立项并交办（JW-9841bb809fd5）'
               ]
             },
@@ -2165,6 +2190,7 @@
             // ---------- SuperJarvis ----------
             {
               id: 'sj-p0-active',
+              externalStep: '核对线上运行情况',
               projectId: 'superjarvis',
               cat: 'active',
               group: '当前迭代',
@@ -2187,7 +2213,7 @@
                   time: '10:26',
                   title: '录音槽采用 48px 固定右列 Grid 布局',
                   situation: '空输入与输入文字切换时 inline-flex 子项顺序重排导致录音按钮左右跳动 192px',
-                  options: ['方案A：3列 Grid 固定 48px 右列（推荐）', '方案B：absolute 绝对定位浮层'],
+                  options: ['方案A：3列 Grid 固定 48px 右列（推荐）', '方案B：absolute 绝对定位面板'],
                   chosen: '采用 3 列 Grid（minmax(0,1fr) auto 48px），录音槽始终锚定第 3 列',
                   rationale: '零遮挡多行长文本，且在手机/iPad 5 种视口下 10 种状态实测偏移均为 0px'
                 },
@@ -2199,7 +2225,7 @@
                   situation: '部门询问录音按钮固定在右侧还是左侧，以及是否维持直推生产',
                   options: ['固定在右侧并推进更新生产', '固定在左侧'],
                   chosen: '按 IM 主流交互固定在输入框右侧动作区，维持「更新生产」授权终点继续推进',
-                  rationale: '用户已开启「托管少打扰」，且符合项目护栏与原立项验收标准'
+                  rationale: '用户已开启「自动推进」，且符合项目约定与原立项验收标准'
                 }
               ],
               logs: ['今天 已将 P0-1/P0-2/P0-3 代码更新到 4318 运行实例。']
@@ -2209,7 +2235,7 @@
               projectId: 'superjarvis',
               cat: 'plan',
               group: '当前迭代',
-              title: '项目管理（项目视图 + 总览视图）接入 4318 正式版',
+              title: '项目管理（项目详情 + 全部项目）接入 4318 正式版',
               shortSub: '确认 Demo 后接入 4318',
               next: '确认当前交互 Demo 方案后，将后端持久化与前端工作台完整接入 4318。',
               scope: '',
@@ -2396,7 +2422,7 @@
               sjTicket: null, sjStep: '', needsDecision: false, depIds: [], logs: []
             },
 
-            // ---------- 待归类 / 随手记 ----------
+            // ---------- 待归类 / 记录想法 ----------
             {
               id: 'inbox-sound',
               projectId: null,
@@ -2404,9 +2430,9 @@
               group: '',
               title: '孩子端加分完成后加个轻快音效和鼓励动效',
               shortSub: '可归入天天积分 APP',
-              next: '正反馈更强，可归入「天天积分 APP」加分模块，若归入后可直接下发评估。',
+              next: '正反馈更强，可归入「天天积分 APP」加分模块，若归入后可直接交办评估。',
               scope: '',
-              note: '随手记',
+              note: '记录想法',
               sjTicket: null, sjStep: '', needsDecision: false, depIds: [], logs: []
             },
             {
@@ -2434,7 +2460,7 @@
               id: 'm-2',
               role: 'assistant',
               time: '10:25',
-              text: 'TTJF-研发管理部 已完成「修复 AI 助手输入框录音图标位置跳动 BUG」的需求分析初稿。\n现在卡在一个交互位置确认：请拍板录音图标应固定在输入框右侧还是左侧，选定后研发团队会直接推进修复与更新生产。',
+              text: 'TTJF-研发管理部 已完成「修复 AI 助手输入框录音图标位置跳动 BUG」的需求分析初稿。\n现在卡在一个交互位置确认：请决定录音图标应固定在输入框右侧还是左侧，选定后研发团队会直接推进修复与更新生产。',
               anchorItemId: 'ttjf-bug-mic'
             },
             {
@@ -2448,7 +2474,7 @@
               id: 'm-4',
               role: 'assistant',
               time: '11:22',
-              text: '没问题。首页「工作台」（保留日常对话与右侧既有的「项目与事项」推进栏）全部原样保留，仅在顶栏新增「项目管理」（内含「项目视图」和「总览视图」）。你在「项目管理」把某条计划下发给 SuperJarvis 部门后，它会自动出现在右侧「项目与事项」里推进。',
+              text: '没问题。首页「工作台」（保留日常对话与右侧既有的「项目与事项」推进栏）全部原样保留，仅在顶栏新增「项目管理」（内含「项目详情」和「全部项目」）。你在「项目管理」把某条计划交给 SuperJarvis 部门后，它会自动出现在右侧「项目与事项」里推进。',
               anchorItemId: null
             }
           ]
@@ -2463,6 +2489,10 @@
             if (parsed && Array.isArray(parsed.projects) && Array.isArray(parsed.items)) {
               // 每次刷新默认展开右侧栏
               parsed.companionOpen = true;
+              for (const item of parsed.items) {
+                if (item.id === 'ttjf-bug-mic') item.artifact ??= '录音按钮位置 · 第 2 份方案';
+                if (item.id === 'sj-p0-active' && !('externalStep' in item)) item.externalStep = '核对线上运行情况';
+              }
               return parsed;
             }
           }
@@ -2646,12 +2676,12 @@
       /* ======================== MUTATIONS ======================== */
       function dispatchItems(itemIds) {
         const valid = itemIds.map(getItem).filter((it) => {
-          if (!it || !it.projectId) return false;
+          if (!it || !it.projectId || it.pause || it.release || it.externalStep) return false;
           const proj = getProject(it.projectId);
           return proj && proj.mode === 'sj' && it.cat !== 'done';
         });
         if (valid.length === 0) {
-          showToast('请先归入支持 SuperJarvis 执行的项目后再下发');
+          showToast('请先归入支持 SuperJarvis 执行的项目后再交办');
           return;
         }
         const firstProj = getProject(valid[0].projectId);
@@ -2662,17 +2692,17 @@
           if (!it.sjTicket) {
             it.sjTicket = `${ticketPrefix}-${Math.floor(1000 + Math.random() * 8999)}`;
           }
-          it.sjStep = '已承接评估 → 执行修复中 → 待验收';
-          it.shortSub = '已下发承接推进中';
+          it.sjStep = '已完成评估 → 执行修复中 → 待验收';
+          it.shortSub = '已交给团队，正在处理';
           it.passedMilestones = ['方案设计'];
           it.logs = it.logs || [];
-          it.logs.unshift(`${nowLabel()} 已一键下发至「${firstProj.orgName || 'SuperJarvis'}」执行。`);
+          it.logs.unshift(`${nowLabel()} 已交给「${firstProj.orgName || 'SuperJarvis'}」执行。`);
           titles.push(it.title);
         });
         firstProj.logs.unshift({
           id: nextId('log'),
           time: nowLabel(),
-          text: `已将 ${valid.length} 项需求下发给 ${firstProj.orgName || 'SuperJarvis'}：${titles.join('、')}`
+          text: `已将 ${valid.length} 项需求交给 ${firstProj.orgName || 'SuperJarvis'}：${titles.join('、')}`
         });
         state.selectedIds = state.selectedIds.filter((id) => !itemIds.includes(id));
 
@@ -2680,40 +2710,40 @@
         addChatMessage(
           'user',
           valid.length === 1
-            ? `把「${valid[0].title}」直接下发给「${firstProj.orgName}」推进。`
-            : `把以下 ${valid.length} 项需求一起下发给「${firstProj.orgName}」推进：\n- ${titles.join('\n- ')}`,
+            ? `把「${valid[0].title}」直接交给「${firstProj.orgName}」推进。`
+            : `把以下 ${valid.length} 项需求一起交给「${firstProj.orgName}」推进：\n- ${titles.join('\n- ')}`,
           null
         );
         addChatMessage(
           'assistant',
-          `已受理并生成工单派发给 ${firstProj.orgName}（托管少打扰模式已透传）：\n${valid.map((x) => `• ${x.sjTicket} · ${x.title}`).join('\n')}\n右侧「项目与事项」与「项目管理」已同步更新。`,
+          `已受理并生成工单派发给 ${firstProj.orgName}（团队会按你的托管设置处理）：\n${valid.map((x) => `• ${x.sjTicket} · ${x.title}`).join('\n')}\n右侧「项目与事项」与「项目管理」已同步更新。`,
           anchorItem.id
         );
         saveState();
         renderAll();
-        showToast(`已下发 ${valid.length} 项到 ${firstProj.orgName}`);
+        showToast(`已交办 ${valid.length} 项到 ${firstProj.orgName}`);
       }
 
       function resolveDecision(itemId, optionId) {
         const it = getItem(itemId);
-        if (!it || !it.needsDecision) return;
+        if (!it || !it.needsDecision || it.pause || it.release) return;
         const opt = (it.decisionOptions || []).find((o) => o.id === optionId) || (it.decisionOptions || [])[0];
         if (!opt) return;
         const proj = getProject(it.projectId);
         it.needsDecision = false;
-        it.sjStep = `已拍板「${opt.label}」 → 研发改代码与自测 → 待审 PR`;
+        it.sjStep = `已决定「${opt.label}」 → 研发改代码与自测 → 待审 PR`;
         it.shortSub = `已选用：${opt.label}`;
         it.next = `已确认采用「${opt.label}」，${proj ? proj.orgName : '研发团队'}正在按此修复并推进 PR 合并。`;
         it.passedMilestones = ['方案设计', '交互 Demo'];
         it.logs = it.logs || [];
-        it.logs.unshift(`${nowLabel()} 你已拍板选用「${opt.label}」，团队继续推进修复。`);
+        it.logs.unshift(`${nowLabel()} 你已选择「${opt.label}」，团队继续推进修复。`);
         it.decisions = it.decisions || [];
         it.decisions.unshift({
           actorRole: 'user',
           actorName: '用户',
           time: nowLabel(),
-          title: it.decisionPrompt || `拍板「${it.title}」`,
-          situation: it.decisionPrompt || '待用户拍板事项',
+          title: it.decisionPrompt || `决定「${it.title}」`,
+          situation: it.decisionPrompt || '待用户决定事项',
           options: (it.decisionOptions || []).map((o) => o.label),
           chosen: opt.label,
           rationale: opt.desc || '用户在事项卡片确认该方案'
@@ -2722,10 +2752,10 @@
           proj.logs.unshift({
             id: nextId('log'),
             time: nowLabel(),
-            text: `已拍板「${it.title}」→ ${opt.label}，${proj.orgName || '团队'}已恢复执行。`
+            text: `已决定「${it.title}」→ ${opt.label}，${proj.orgName || '团队'}已恢复执行。`
           });
         }
-        addChatMessage('user', `拍板「${it.title}」：选用「${opt.label}」，直接推进。`, null);
+        addChatMessage('user', `决定「${it.title}」：选用「${opt.label}」，直接推进。`, null);
         addChatMessage(
           'assistant',
           `收到决策：${it.sjTicket || ''} 已确认「${opt.label}」，已通知 ${proj ? proj.orgName : '执行团队'} 继续修复并合并 PR。`,
@@ -2733,12 +2763,13 @@
         );
         saveState();
         renderAll();
-        showToast(`已拍板：${opt.label}`);
+        showToast(`已决定：${opt.label}`);
       }
 
       function markItemDone(itemId) {
         const it = getItem(itemId);
         if (!it) return;
+        if (it.pause || it.release || it.externalStep) return showToast('请先核实当前操作的结果。');
         const unmet = getUnmetDeps(it);
         if (unmet.length > 0 && it.id !== 'env-kyc') {
           showToast(`前置「${unmet[0].title}」尚未完成，建议先完成前置步骤`);
@@ -2865,6 +2896,165 @@
       }
 
       /* ======================== RENDER REAL 4318 HOMEPAGE (#view-chat) ======================== */
+      let noticeIndex = 0;
+      let matterPanel = null;
+      const matterButton = (item, action, label, tone = '') =>
+        `<button type="button" class="pm-btn-ghost ${tone}" data-action="${action}" data-item-id="${esc(item.id)}">${esc(label)}</button>`;
+
+      function workStatus(item) {
+        if (item.pause === 'unknown') return '已请求暂停 · 外部结果待核实';
+        if (item.pause === 'waiting') return '已请求暂停 · 等当前这步完成';
+        if (item.pause === 'paused') return '已暂停';
+        if (item.release) return '等你确认' + item.release.kind;
+        if (item.cat === 'blocked') return '受阻';
+        return '';
+      }
+
+      function renderMatterAttentionBar() {
+        const bar = document.getElementById('matter-notice');
+        const items = state.items.filter(m => m.cat !== 'done' && (
+          m.pause === 'unknown' || m.release || (!m.pause && (m.needsDecision || m.cat === 'blocked') && getProject(m.projectId)?.mode === 'sj')
+        )).sort((a, b) => Number(b.pause === 'unknown') - Number(a.pause === 'unknown'));
+        bar.hidden = !items.length;
+        if (!items.length) { bar.replaceChildren(); return; }
+        noticeIndex %= items.length;
+        const m = items[noticeIndex], org = getProject(m.projectId)?.orgName || '负责团队';
+        const reason = m.pause === 'unknown' ? workStatus(m) : m.release ? '等你确认' + m.release.kind :
+          m.needsDecision ? m.decisionPrompt : m.shortSub || m.next || '工作受阻';
+        const next = m.pause === 'unknown' ? '核实结果后再继续' : m.release ? '查看影响并决定' : m.needsDecision ? '选择方案' : '查看进度和下一步';
+        bar.innerHTML = `${svgIconMarkup('attention', 16)}
+          <button type="button" class="notice-reason" data-action="open-chat-sheet" data-item-id="${esc(m.id)}">
+            <strong>${esc(org)}</strong> · ${esc(reason)} <small>${next} ›</small>
+          </button>
+          ${items.length > 1 ? `<button type="button" data-action="next-notice" aria-label="下一条提醒">${noticeIndex + 1} / ${items.length} ›</button>` : ''}`;
+      }
+
+      function previewArtifact(item) {
+        return `<div class="matter-result" data-preview>
+          <small>${esc(getProject(item.projectId)?.name)} · 成果与记录</small>
+          <strong>${esc(item.artifact)}</strong>
+          <div class="matter-sample">
+            <input aria-label="试试输入文字" placeholder="输入文字，查看录音按钮的位置">
+            <svg aria-label="录音按钮在右侧" role="img" width="19" height="22" viewBox="0 0 20 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="6" y="2" width="8" height="13" rx="4"/><path d="M3 11a7 7 0 0 0 14 0M10 18v4m-4 0h8"/></svg>
+          </div>
+          <small>输入或清空文字，录音按钮都在右侧。查看已有成果不会新建事项。</small>
+          <div class="matter-tools">${matterButton(item, 'open-chat-sheet', '查看原事项')}</div>
+        </div>`;
+      }
+
+      function matterControls(m) {
+        const button = (action, label, tone) => matterButton(m, action, label, tone);
+        const record = m.pause || m.release || m.externalStep
+          ? `<small>${esc(m.externalStep || m.sjStep || m.shortSub)} · ${esc(workStatus(m) || '正在进行')}</small>` : '';
+        const related = (m.relatedIds || []).map(getItem).filter(Boolean);
+        let body = '';
+        if (m.cat === 'active' || m.cat === 'blocked') {
+          if (m.pause === 'unknown' || m.pause === 'waiting' || m.externalStep) {
+            const verify = `<label>在外部服务核对后，填写结果和依据
+              <input id="outside-proof" maxlength="250" placeholder="例如，发布记录的版本号和时间"></label>
+              <div class="matter-tools">${button('verified-done', '我已核实，这步已完成')}
+              ${m.pause === 'unknown' ? button('verified-absent', '我已核实，操作未生效') : ''}</div>`;
+            body = m.pause === 'unknown' ? `<strong>已请求暂停 · 外部结果待核实</strong>
+              外部操作可能已生效。核实前不会继续或重复操作。${verify}` :
+              matterPanel === 'interrupt' ? `<strong>确定要强行中断吗？</strong>
+                只能停止本地等待。外部操作可能继续，恢复前必须核实结果。
+                <div class="matter-tools">${button('force-stop', '确认强行中断', 'interrupt')}${button('dismiss-panel', '取消')}</div>` :
+              `<div class="matter-tools">${m.pause !== 'waiting' ? button('safe-stop', '等当前这步完成后暂停（安全暂停）', 'primary-tint') : ''}
+                ${button('ask-stop', '强行中断', 'interrupt')}</div>${verify}`;
+          } else if (m.pause === 'paused') {
+            body = `进度已保留。继续后不会重复已核实的操作。${button('resume-matter', '继续这件事', 'primary-tint')}`;
+          } else if (m.release) {
+            body = `<strong>确认${esc(m.release.kind)}吗？</strong>
+              <span>${esc(m.release.version)} → ${esc(m.release.target)}</span>
+              <span>${m.release.kind === '合并' ? '会更改主分支。合并后仍需单独确认发布。' : '会更改线上版本，影响所有用户。请先核实测试和恢复方案。'}</span>
+              <div class="matter-tools">${button('approve-release', '确认' + m.release.kind, 'primary-tint')}${button('decline-release', '暂不' + m.release.kind)}</div>`;
+          } else if (matterPanel === 'split') {
+            body = `<label>另一个可以单独验收的目标<input id="peer-goal" maxlength="120" placeholder="例如，单独核对录音权限提示"></label>
+              <label>怎样算完成<input id="peer-accept" maxlength="300" placeholder="写下可核对的结果"></label>
+              原事项会保留进度，两件事可以分别暂停和验收。
+              <div class="matter-tools">${button('create-peer', '创建并列事项', 'primary-tint')}${button('dismiss-panel', '取消')}</div>`;
+          } else if (matterPanel === 'release' || matterPanel === 'merge') {
+            const merge = matterPanel === 'merge';
+            body = `<label>${merge ? '要合并的提交或 PR 编号' : '已测试的发布版本'}<input id="release-version" maxlength="140"></label>
+              <label>${merge ? '目标仓库和分支' : '发布目标和环境'}<input id="release-target" maxlength="140"></label>
+              <div class="matter-tools">${button('review-release', '查看影响并确认', 'primary-tint')}${button('dismiss-panel', '取消')}</div>`;
+          } else {
+            body = `<div class="matter-tools">${button('pause-local', '暂停这件事')}${button('split-matter', '拆成并列事项')}
+              ${!m.needsDecision && m.cat !== 'blocked' ? button('ask-merge', '申请合并') + button('ask-release', '申请发布') : ''}</div>`;
+          }
+        }
+        return `<section class="matter-result">
+          <strong>成果与记录</strong>${record}${body}
+          ${m.artifact ? button('preview-matter', '直接查看 Demo') : ''}
+          ${related.length ? `<small>同一项目的并列事项</small>${related.map(peer => button('open-chat-sheet', peer.title + ' · ' +
+            (workStatus(peer) || (peer.cat === 'done' ? '已完成' : '进行中')))).join('')}` : ''}
+        </section>`;
+      }
+
+      function handleMatterAction(action, itemId) {
+        if (action === 'next-notice') { noticeIndex++; renderMatterAttentionBar(); return true; }
+        const m = getItem(itemId);
+        if (!m || itemId !== state.activeChatMatterId) return false;
+        const log = text => { (m.logs ||= []).unshift(nowLabel() + ' ' + text); };
+        const value = id => document.getElementById(id)?.value.trim();
+        if (action === 'preview-matter' && m.artifact) {
+          addChatMessage('assistant', '这是已保存的交互方案。', null);
+          state.messages.at(-1).previewId = m.id;
+          state.activeChatMatterId = null;
+        } else if (action === 'dismiss-panel') matterPanel = null;
+        else if (action === 'ask-stop' && m.externalStep) matterPanel = 'interrupt';
+        else if (action === 'force-stop' && matterPanel === 'interrupt' && m.externalStep) {
+          m.pause = 'unknown';
+          log(workStatus(m));
+        } else if (action === 'safe-stop' && m.externalStep && !m.pause) {
+          m.pause = 'waiting';
+          log(workStatus(m));
+        } else if (action === 'pause-local' && !m.externalStep && !m.release) {
+          m.pause = 'paused';
+          log('已暂停，保留当前进度');
+        } else if (action === 'resume-matter' && m.pause === 'paused' && !m.externalStep) {
+          m.pause = null;
+          log('已继续');
+        } else if ((action === 'verified-done' || action === 'verified-absent' && m.pause === 'unknown') && m.externalStep) {
+          const proof = value('outside-proof');
+          if (!proof) { showToast('请先写下核实结果和依据。'); return true; }
+          log(`你已核实「${m.externalStep}」${action === 'verified-done' ? '已完成' : '未生效'}。${proof}`);
+          m.externalStep = null;
+          if (m.pause) m.pause = 'paused';
+        } else if (action === 'split-matter') matterPanel = 'split';
+        else if (action === 'create-peer' && matterPanel === 'split') {
+          const title = value('peer-goal'), next = value('peer-accept');
+          if (!title || !next || title === m.title) { showToast('请写下不同的目标和验收标准。'); return true; }
+          const peers = [m, ...(m.relatedIds || []).map(getItem).filter(Boolean)];
+          const item = { id: nextId('item'), projectId: m.projectId, group: m.group, title, next, cat: 'active',
+            scope: title, shortSub: '已拆出，待开始', sjStep: '待开始', passedMilestones: [], depIds: [],
+            involvement: 'focus', targetMilestone: '方案设计', relatedIds: peers.map(p => p.id), logs: [nowLabel() + ' 从「' + m.title + '」拆出'] };
+          for (const peer of peers) (peer.relatedIds ||= []).push(item.id);
+          state.items.unshift(item);
+          log('已拆出并列事项「' + title + '」');
+          addChatMessage('assistant', '已拆成两件可以分别暂停、验收的事项。原来的进度已保留。', item.id);
+          state.activeChatMatterId = item.id;
+        } else if (action === 'ask-merge' || action === 'ask-release') matterPanel = action === 'ask-merge' ? 'merge' : 'release';
+        else if (action === 'review-release') {
+          const version = value('release-version'), target = value('release-target');
+          if (!version || !target) { showToast('请指定一个版本和一个目标。'); return true; }
+          m.release = { kind: matterPanel === 'merge' ? '合并' : '发布', version, target };
+          log(`${workStatus(m)}「${version}」到「${target}」`);
+        } else if (action === 'approve-release' && m.release && !m.pause) {
+          m.externalStep = `${m.release.kind}「${m.release.version}」到「${m.release.target}」`;
+          log('你已确认' + m.externalStep + '。尚未核实外部结果。');
+          m.release = null;
+        } else if (action === 'decline-release' && m.release) {
+          log('暂不' + m.release.kind + '「' + m.release.version + '」');
+          m.release = null;
+        } else return false;
+        if (!['ask-stop', 'split-matter', 'ask-merge', 'ask-release'].includes(action)) matterPanel = null;
+        saveState();
+        renderAll();
+        if (action === 'preview-matter') document.getElementById('chat-scroll').scrollTop = document.getElementById('chat-scroll').scrollHeight;
+        return true;
+      }
+
       function renderChatMatterRow(it, showProjBadge) {
         const proj = getProject(it.projectId);
         const statusKey = it.needsDecision ? 'attention' : (it.cat === 'done' ? 'done' : 'active');
@@ -2872,7 +3062,7 @@
 
         let rightHtml = '';
         if (statusKey === 'attention') {
-          rightHtml = `<span class="pm-row-cta">拍板 ›</span>`;
+          rightHtml = `<span class="pm-row-cta">决定 ›</span>`;
         } else if (it.doneAt) {
           rightHtml = `<span class="pm-row-time">${esc(it.doneAt)}</span>`;
         } else if (it.sjTicket) {
@@ -2887,7 +3077,7 @@
                 <span class="pm-row-title">${esc(it.title)}</span>
                 ${showProjBadge && proj ? `<span class="pm-mini-badge">${esc(proj.name)}</span>` : ''}
               </div>
-              ${it.shortSub || it.next ? `<div class="pm-row-sub">${esc(it.shortSub || it.next)}</div>` : ''}
+              ${it.shortSub || it.next ? `<div class="pm-row-sub">${esc(workStatus(it) || it.shortSub || it.next)}</div>` : ''}
             </div>
             <div class="pm-row-right">${rightHtml}</div>
           </div>
@@ -2919,7 +3109,7 @@
           const recOpt = m.decisionOptions.find((o) => o.recommended) || m.decisionOptions[0];
           actionColHtml = `
             <div class="pm-hero-head-row">
-              <div class="pm-decision-label">${svgIconMarkup('attention', 14)}<span>需要你拍板定夺</span></div>
+              <div class="pm-decision-label">${svgIconMarkup('attention', 14)}<span>需要你决定</span></div>
               <span class="pm-kbd-guide">点击选项即可选用并推进</span>
             </div>
             <p class="pm-decision-prompt">${esc(m.decisionPrompt || '')}</p>
@@ -2949,7 +3139,7 @@
             </div>
             <div class="pm-action-footer">
               <button type="button" class="pm-btn-ghost" data-action="send-to-chat" data-item-id="${esc(m.id)}">在对话中聊</button>
-              ${recOpt ? `<button type="button" class="pm-btn-ghost primary-tint" data-action="resolve-decision" data-item-id="${esc(m.id)}" data-option-id="${esc(recOpt.id)}">按推荐放行</button>` : ''}
+              ${recOpt ? `<button type="button" class="pm-btn-ghost primary-tint" data-action="resolve-decision" data-item-id="${esc(m.id)}" data-option-id="${esc(recOpt.id)}">采用推荐选项</button>` : ''}
             </div>
           `;
         } else {
@@ -2977,7 +3167,7 @@
                 <button type="button" class="pm-back-btn" data-action="close-chat-sheet">‹ 返回 <span class="pm-kbd">Esc</span></button>
                 <h3 class="pm-sheet-title">${esc(m.title)}</h3>
                 <span class="pm-proj-chip-btn">${esc(proj ? proj.name : '未归类')}</span>
-                <span class="pm-status-chip ${statusKey}">${svgIconMarkup(statusKey, 11)}<span>${statusLabels[statusKey] || ''}</span></span>
+                <span class="pm-status-chip ${statusKey}">${svgIconMarkup(statusKey, 11)}<span>${workStatus(m) || statusLabels[statusKey] || ''}</span></span>
               </div>
               <div class="pm-sheet-head-right">
                 <button type="button" class="pm-tool-btn" data-action="jump-item" data-project-id="${esc(m.projectId || '__inbox__')}" data-item-id="${esc(m.id)}">在项目管理打开 ↗</button>
@@ -2985,7 +3175,11 @@
             </div>
 
             <div class="pm-sheet-body">
-              <div class="pm-sheet-action-col">${actionColHtml}</div>
+              <div class="pm-sheet-action-col">
+                ${m.pause || m.release || m.externalStep ? `<div class="pm-status-hero"><strong>${esc(workStatus(m) || m.externalStep)}</strong>
+                  <p>${esc(m.sjStep || m.shortSub || m.next)}</p></div>` : actionColHtml}
+                ${matterControls(m)}
+              </div>
               <div class="pm-sheet-meta-col">
                 <div class="pm-meta-block">
                   <div class="pm-meta-label">做到哪一步</div>
@@ -2999,7 +3193,7 @@
 
                 <div class="pm-meta-block">
                   <div class="pm-meta-label-row">
-                    <span class="pm-meta-label">介入程度</span>
+                    <span class="pm-meta-label">如何跟进</span>
                     <div class="pm-seg-toggle">
                       <button type="button" class="pm-seg-btn ${!isManaged ? 'active' : ''}" data-action="set-chat-inv" data-item-id="${esc(m.id)}" data-inv="focus">重点</button>
                       <button type="button" class="pm-seg-btn ${isManaged ? 'active' : ''}" data-action="set-chat-inv" data-item-id="${esc(m.id)}" data-inv="managed">托管</button>
@@ -3016,7 +3210,7 @@
                   <div class="pm-meta-block">
                     <div class="pm-meta-label">目标与边界</div>
                     ${m.scope ? `<div class="pm-scope-text">${esc(m.scope)}</div>` : ''}
-                    ${proj && proj.guardrail ? `<div class="pm-scope-text" style="color:var(--muted);font-size:11.5px;">项目护栏：${esc(proj.guardrail)}</div>` : ''}
+                    ${proj && proj.guardrail ? `<div class="pm-scope-text" style="color:var(--muted);font-size:11.5px;">项目约定：${esc(proj.guardrail)}</div>` : ''}
                   </div>
                 ` : ''}
 
@@ -3064,6 +3258,7 @@
       }
 
       function renderChat() {
+        renderMatterAttentionBar();
         const stream = document.getElementById('chat-stream');
         const chipsHost = document.getElementById('composer-chips');
         const sidebar = document.getElementById('context-sidebar');
@@ -3085,8 +3280,8 @@
           let anchorHtml = '';
           if (anchorItem) {
             const st = anchorItem.needsDecision ? 'attention' : (anchorItem.cat === 'done' ? 'done' : 'active');
-            const stLabel = anchorItem.needsDecision ? '需要我' : (anchorItem.cat === 'done' ? '已完成' : '推进中');
-            const cta = anchorItem.needsDecision ? '去拍板 ›' : '查看详情 ›';
+            const stLabel = workStatus(anchorItem) || (anchorItem.needsDecision ? '需要我' : (anchorItem.cat === 'done' ? '已完成' : '推进中'));
+            const cta = anchorItem.needsDecision ? '去决定 ›' : '查看详情 ›';
             anchorHtml = `
               <button type="button"
                       class="matter-anchor-bar ${anchorItem.needsDecision ? 'is-attention' : ''}"
@@ -3110,6 +3305,7 @@
               <div>
                 <div class="message-meta"><strong>集团贾维斯</strong><span>${esc(m.time || '')}</span></div>
                 <div class="bubble"><p>${esc(m.text)}</p></div>
+                ${m.previewId && getItem(m.previewId)?.artifact ? previewArtifact(getItem(m.previewId)) : ''}
                 ${anchorHtml}
               </div>
             </div>
@@ -3201,7 +3397,7 @@
             scrollParts.push(`
               <div class="pm-empty-box">
                 <div class="pm-empty-title">当前暂无事项</div>
-                <div class="pm-empty-desc">可在左侧直接交办，或切到顶部「项目管理」把计划下发过来。</div>
+                <div class="pm-empty-desc">可在左侧直接交办，或切到顶部「项目管理」把计划交给团队。</div>
               </div>
             `);
           }
@@ -3222,7 +3418,7 @@
           const activeProjObj = currFilter !== 'all' ? getProject(currFilter) : null;
           const projStripHtml = activeProjObj ? `
             <div class="pm-proj-strip">
-              <span class="pm-proj-strip-meta">${esc([activeProjObj.orgName ? `归口：${activeProjObj.orgName}` : '', activeProjObj.guardrail || ''].filter(Boolean).join(' · ') || '点击设置配置部门与护栏')}</span>
+              <span class="pm-proj-strip-meta">${esc([activeProjObj.orgName ? `负责部门：${activeProjObj.orgName}` : '', activeProjObj.guardrail || ''].filter(Boolean).join(' · ') || '点击设置配置部门与约定')}</span>
               <button type="button" class="pm-text-btn" data-action="edit-project" data-project-id="${esc(activeProjObj.id)}">设置</button>
             </div>
           ` : '';
@@ -3303,7 +3499,7 @@
                     data-project-id="${esc(proj.id)}">
               <span class="dot ${dotClass}" aria-hidden="true"></span>
               <span>${esc(proj.name)}</span>
-              ${hasWarn && proj.mode === 'sj' ? `<span class="proj-tab-warn" title="有待拍板"></span>` : ''}
+              ${hasWarn && proj.mode === 'sj' ? `<span class="proj-tab-warn" title="有待你决定"></span>` : ''}
               <span class="proj-tab-count">${stats.totalOpen}</span>
             </button>
           `;
@@ -3337,16 +3533,16 @@
 
         let statusTag = `<span class="pill ${isSj ? 'pill-blue' : 'pill-green'}">进行中</span>`;
         if (item.needsDecision) {
-          statusTag = `<span class="pill pill-amber">等你拍板</span>`;
+          statusTag = `<span class="pill pill-amber">等你决定</span>`;
         } else if (item.cat === 'blocked') {
-          statusTag = `<span class="pill pill-amber">审核卡点</span>`;
+          statusTag = `<span class="pill pill-amber">审核受阻</span>`;
         } else if (unmet.length > 0) {
           statusTag = `<span class="pill pill-neutral">等待前置</span>`;
         }
 
         let rightCtrl = '';
         if (item.needsDecision) {
-          rightCtrl = `<button type="button" class="btn btn-xs btn-soft-amber" data-action="open-drawer" data-item-id="${esc(item.id)}">拍板 ›</button>`;
+          rightCtrl = `<button type="button" class="btn btn-xs btn-soft-amber" data-action="open-drawer" data-item-id="${esc(item.id)}">决定 ›</button>`;
         } else if (item.id === 'env-kyc') {
           rightCtrl = `
             <button type="button" class="btn btn-xs btn-soft-green" data-action="quick-done" data-item-id="${esc(item.id)}">标为通过 ✓</button>
@@ -3398,10 +3594,10 @@
         let hoverBtnHtml = '';
         if (item.cat === 'idea') {
           hoverBtnHtml = isSj
-            ? `<button type="button" class="btn btn-xs btn-soft-blue hover-act" data-action="dispatch-one" data-item-id="${esc(item.id)}">下发</button>`
+            ? `<button type="button" class="btn btn-xs btn-soft-blue hover-act" data-action="dispatch-one" data-item-id="${esc(item.id)}">交办</button>`
             : `<button type="button" class="btn btn-xs hover-act" data-action="promote-to-plan" data-item-id="${esc(item.id)}">转为计划</button>`;
         } else if (isSj) {
-          hoverBtnHtml = `<button type="button" class="btn btn-xs btn-soft-blue hover-act" data-action="dispatch-one" data-item-id="${esc(item.id)}">下发</button>`;
+          hoverBtnHtml = `<button type="button" class="btn btn-xs btn-soft-blue hover-act" data-action="dispatch-one" data-item-id="${esc(item.id)}">交办</button>`;
         } else {
           hoverBtnHtml = `<button type="button" class="btn btn-xs hover-act" data-action="move-to-active" data-item-id="${esc(item.id)}">推进</button>`;
         }
@@ -3436,7 +3632,7 @@
         if (focusItems.length > 0) {
           parts.push(`
             <div class="sheet-sec-bar">
-              <span class="sheet-sec-label">当前进行与卡点 · ${focusItems.length}</span>
+              <span class="sheet-sec-label">正在处理和受阻的事项 · ${focusItems.length}</span>
             </div>
             <div>
               ${focusItems.map((it) => renderFocusRow(it, project)).join('')}
@@ -3452,7 +3648,7 @@
           const anyCollapsed = buckets.some((b) => !isGroupExpanded(project, b.key, defaultExpandAll));
           parts.push(`
             <div class="sheet-sec-bar ${focusItems.length > 0 ? 'sheet-sec-divider' : ''}">
-              <span class="sheet-sec-label">计划分类 · ${totalPlanCount} 项（点击模块展开清单，点事项看详情）</span>
+              <span class="sheet-sec-label">事项分组 · ${totalPlanCount} 项（点击模块展开清单，点事项看详情）</span>
               ${buckets.length > 1 ? `
                 <button type="button"
                         class="btn btn-xs btn-ghost"
@@ -3489,7 +3685,7 @@
                                   data-action="dispatch-group"
                                   data-project-id="${esc(project.id)}"
                                   data-group-key="${esc(b.key)}">
-                            整组下发 ${b.items.length} 条 →
+                            整组交办 ${b.items.length} 条 →
                           </button>
                         ` : ''}
                       </div>
@@ -3541,7 +3737,7 @@
               <div class="about-key">推进方式</div>
               <div class="about-val">
                 ${project.mode === 'sj'
-                  ? `<span class="pill pill-blue">⚡ 已接入 SuperJarvis · ${esc(project.orgName || '默认研发部门')}</span>（支持在「推进与计划」内直接单个/整组/批量下发）`
+                  ? `<span class="pill pill-blue">⚡ 已接入 SuperJarvis · ${esc(project.orgName || '默认研发部门')}</span>（支持在「事项」内直接单个/整组/批量交办）`
                   : `<span class="pill pill-neutral">外部人工推进</span>（可在项目配置中随时切换为 SuperJarvis 部门）`}
               </div>
             </div>
@@ -3550,7 +3746,7 @@
               <div class="about-val">${esc(project.goal || '暂未填写')}</div>
             </div>
             <div class="about-row">
-              <div class="about-key">项目红线 / 护栏</div>
+              <div class="about-key">项目红线 / 约定</div>
               <div class="about-val">
                 ${project.guardrail
                   ? `<div class="about-guardrail">${esc(project.guardrail)}</div>`
@@ -3558,7 +3754,7 @@
               </div>
             </div>
             <div class="about-row">
-              <div class="about-key">计划分类模块</div>
+              <div class="about-key">事项分组</div>
               <div class="about-val">
                 ${groups.length > 0
                   ? groups.map((g) => `<span class="pill pill-neutral" style="margin-right:6px;">${esc(g)}</span>`).join('')
@@ -3603,7 +3799,7 @@
             <div class="sheet-head" style="padding-bottom:14px;">
               <div class="sheet-head-top">
                 <div class="sheet-title-wrap">
-                  <h1 class="sheet-title">待归类 / 随手记</h1>
+                  <h1 class="sheet-title">待归类 / 记录想法</h1>
                   <span class="pill pill-neutral">${inboxItems.length} 条待整理</span>
                 </div>
                 <button type="button" class="btn btn-sm ${state.inlineCaptureOpen ? '' : 'btn-soft-blue'}" data-action="toggle-inline-capture">
@@ -3615,7 +3811,7 @@
             ${state.inlineCaptureOpen ? `
               <div class="inline-capture-wrap">
                 <form class="inline-capture-row" id="inbox-inline-form">
-                  <input class="input inline-capture-input" id="inbox-inline-title" required placeholder="+ 随手记一句新需求或灵感，回车存入暂存池…">
+                  <input class="input inline-capture-input" id="inbox-inline-title" required placeholder="+ 记下一句新需求或灵感，回车存入待归类列表…">
                   <input class="input" id="inbox-inline-next" style="width:220px;background:var(--panel);" placeholder="可选：补充说明">
                   <button type="submit" class="btn btn-primary btn-sm">保存</button>
                 </form>
@@ -3641,7 +3837,7 @@
                           ${projOptionsHtml(defaultTargetId)}
                         </select>
                         <button type="button" class="btn btn-xs" data-action="inbox-assign" data-item-id="${esc(it.id)}">归入</button>
-                        ${isTargetSj ? `<button type="button" class="btn btn-xs btn-soft-blue" data-action="inbox-assign-dispatch" data-item-id="${esc(it.id)}">归入并下发</button>` : ''}
+                        ${isTargetSj ? `<button type="button" class="btn btn-xs btn-soft-blue" data-action="inbox-assign-dispatch" data-item-id="${esc(it.id)}">归入并交办</button>` : ''}
                       </div>
                     </div>
                   `;
@@ -3670,7 +3866,7 @@
         const activeInner = state.innerTab || 'work';
 
         const innerTabs = [
-          { id: 'work', label: '推进与计划', count: stats.totalOpen },
+          { id: 'work', label: '事项', count: stats.totalOpen },
           { id: 'logs', label: '进展记录', count: (project.logs || []).length },
           { id: 'about', label: '项目说明', count: null },
           { id: 'done', label: '已完成', count: stats.done.length }
@@ -3722,7 +3918,7 @@
                   <select class="select" id="proj-inline-cat" aria-label="分类">
                     <option value="plan">计划</option>
                     <option value="active">推进中</option>
-                    <option value="blocked">卡点</option>
+                    <option value="blocked">受阻</option>
                     <option value="idea">想法</option>
                   </select>
                   <select class="select" id="proj-inline-group" aria-label="模块">
@@ -3730,7 +3926,7 @@
                     <option value="">不分组</option>
                   </select>
                   <button type="submit" class="btn btn-sm">保存</button>
-                  ${isSj ? `<button type="button" class="btn btn-sm btn-primary" data-action="inline-add-dispatch">保存并下发</button>` : ''}
+                  ${isSj ? `<button type="button" class="btn btn-sm btn-primary" data-action="inline-add-dispatch">保存并交办</button>` : ''}
                 </form>
               </div>
             ` : ''}
@@ -3760,7 +3956,7 @@
         const proj = getProject(state.activeProjectId);
         bar.hidden = false;
         label.textContent = `已选 ${count} 项`;
-        btnDispatch.textContent = `一键下发给 ${proj && proj.orgName ? proj.orgName : 'SuperJarvis'}`;
+        btnDispatch.textContent = `一键交给 ${proj && proj.orgName ? proj.orgName : 'SuperJarvis'}`;
       }
 
       /* ======================== RENDER SIMPLIFIED OVERVIEW VIEW ======================== */
@@ -3786,7 +3982,7 @@
               <div class="ov-main">
                 <div class="ov-proj-col">
                   <span style="font-weight:600;color:var(--text);">${esc(proj ? proj.name : '')}</span>
-                  <span class="ov-type-tag is-sj">等你拍板</span>
+                  <span class="ov-type-tag is-sj">等你决定</span>
                 </div>
                 <span class="ov-status-col" style="color:var(--text);font-weight:500;">${esc(it.title)}</span>
               </div>
@@ -3809,7 +4005,7 @@
               <div class="ov-main">
                 <div class="ov-proj-col">
                   <span style="font-weight:600;color:var(--text);">环境与账号</span>
-                  <span class="ov-type-tag" style="color:var(--amber);">前置卡点</span>
+                  <span class="ov-type-tag" style="color:var(--amber);">需要先解决</span>
                 </div>
                 <span class="ov-status-col" style="color:var(--text);">KYC 验证审核 → 住宅 IP（当前阻塞 GPT 订阅与 Etsy 开店）</span>
               </div>
@@ -3845,7 +4041,7 @@
             </div>
             <div>
               ${attentionRows.length === 0
-                ? `<div class="empty-state" style="padding:20px;">当前无全局阻塞或待拍板事项 ✓</div>`
+                ? `<div class="empty-state" style="padding:20px;">当前无全局阻塞或待你决定事项 ✓</div>`
                 : attentionRows.join('')}
             </div>
           </section>
@@ -3859,9 +4055,9 @@
             : (hasWarn ? 'dot-amber' : 'dot-muted');
 
           let summary = '暂无待办';
-          if (stats.decisions.length > 0) summary = `等拍板：${stats.decisions[0].title}`;
+          if (stats.decisions.length > 0) summary = `等你决定：${stats.decisions[0].title}`;
           else if (stats.active.length > 0) summary = `推进中：${stats.active[0].title}`;
-          else if (stats.blocked.length > 0) summary = `卡点：${stats.blocked[0].title}`;
+          else if (stats.blocked.length > 0) summary = `受阻：${stats.blocked[0].title}`;
           else if (stats.upstreamBlocked.length > 0) summary = `待前置：${stats.upstreamBlocked.map((d) => d.title).join(' → ')}`;
           else if (stats.plan.length > 0) summary = `计划：${stats.plan[0].title}${stats.plan.length > 1 ? ` 等 ${stats.plan.length} 项` : ''}`;
 
@@ -3886,7 +4082,7 @@
             <span class="dot dot-muted" aria-hidden="true"></span>
             <div class="ov-main">
               <div class="ov-proj-col">
-                <span style="font-weight:600;color:var(--text-2);">待归类 / 随手记</span>
+                <span style="font-weight:600;color:var(--text-2);">待归类 / 记录想法</span>
               </div>
               <span class="ov-status-col" style="color:var(--muted);">暂存未归属项目的灵感与待办</span>
             </div>
@@ -3901,7 +4097,7 @@
               <div class="section-title-wrap">
                 <span class="dot dot-blue"></span>
                 <h2 class="section-title">全部项目</h2>
-                <span class="section-sub">${state.projects.length} 个项目 · 点击进入项目视图</span>
+                <span class="section-sub">${state.projects.length} 个项目 · 点击进入项目详情</span>
               </div>
             </div>
             <div>
@@ -3941,7 +4137,7 @@
 
         const decisionBlockHtml = item.needsDecision && Array.isArray(item.decisionOptions) ? `
           <div class="decision-box">
-            <div class="decision-title">需要你拍板定夺</div>
+            <div class="decision-title">需要你决定</div>
             <div class="decision-prompt">${esc(item.decisionPrompt || '')}</div>
             <div class="decision-actions">
               ${item.decisionOptions.map((opt) => `
@@ -3983,7 +4179,7 @@
             <div class="field">
               <label class="field-label" for="dr-project">归属项目</label>
               <select class="select" id="dr-project">
-                <option value="">待归类 / 随手记</option>
+                <option value="">待归类 / 记录想法</option>
                 ${state.projects.map((p) => `<option value="${esc(p.id)}" ${item.projectId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
               </select>
             </div>
@@ -3991,7 +4187,7 @@
               <label class="field-label" for="dr-cat">状态分类</label>
               <select class="select" id="dr-cat">
                 <option value="active" ${item.cat === 'active' ? 'selected' : ''}>正在推进</option>
-                <option value="blocked" ${item.cat === 'blocked' ? 'selected' : ''}>卡点与待定</option>
+                <option value="blocked" ${item.cat === 'blocked' ? 'selected' : ''}>受阻与待定</option>
                 <option value="plan" ${item.cat === 'plan' ? 'selected' : ''}>计划与需求</option>
                 <option value="idea" ${item.cat === 'idea' ? 'selected' : ''}>备忘与想法</option>
                 <option value="done" ${item.cat === 'done' ? 'selected' : ''}>已完成</option>
@@ -4020,7 +4216,7 @@
 
           ${(Array.isArray(item.decisions) && item.decisions.length > 0) ? `
             <div class="field">
-              <label class="field-label">重大决策记录（${item.decisions.length} 条，托管与拍板留痕）</label>
+              <label class="field-label">重大决策记录（${item.decisions.length} 条，托管与决定留痕）</label>
               <div class="pm-decision-list">
                 ${item.decisions.map((dec) => {
                   const tone = dec.actorRole === 'user' ? 'user' : dec.actorRole === 'root' ? 'root' : 'dept';
@@ -4064,7 +4260,7 @@
             ${item.cat !== 'done' ? `<button type="button" class="btn btn-sm btn-soft-green" data-action="quick-done" data-item-id="${esc(item.id)}">标为完成 ✓</button>` : ''}
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
-            ${canDispatch && item.cat !== 'active' ? `<button type="button" class="btn btn-sm btn-soft-blue" data-action="drawer-save-dispatch">保存并下发</button>` : ''}
+            ${canDispatch && item.cat !== 'active' ? `<button type="button" class="btn btn-sm btn-soft-blue" data-action="drawer-save-dispatch">保存并交办</button>` : ''}
             <button type="button" class="btn btn-sm btn-primary" id="btn-dr-save">保存修改</button>
           </div>
         `;
@@ -4083,6 +4279,10 @@
         const titleVal = titleEl ? titleEl.value.trim() : '';
         if (!titleVal) {
           showToast('事项名称不能为空');
+          return false;
+        }
+        if ((item.pause || item.release || item.externalStep) && (andDispatch || item.cat !== catEl?.value || item.projectId !== projEl?.value)) {
+          showToast('请先核实当前操作的结果。');
           return false;
         }
         item.title = titleVal;
@@ -4116,7 +4316,7 @@
           ? preselectProjectId
           : (state.activeProjectId === '__inbox__' ? '' : state.activeProjectId);
 
-        projSel.innerHTML = `<option value="">待归类 / 随手记</option>` + state.projects.map((p) => `
+        projSel.innerHTML = `<option value="">待归类 / 记录想法</option>` + state.projects.map((p) => `
           <option value="${esc(p.id)}" ${p.id === targetId ? 'selected' : ''}>
             ${esc(p.name)}${p.mode === 'sj' ? ` · ⚡ ${esc(p.orgName || 'SJ')}` : ' · 外部'}
           </option>
@@ -4283,6 +4483,8 @@
         const action = actEl.getAttribute('data-action');
         const itemId = actEl.getAttribute('data-item-id');
         const projectId = actEl.getAttribute('data-project-id');
+        if (action === 'open-chat-sheet' || action === 'close-chat-sheet') matterPanel = null;
+        if (handleMatterAction(action, itemId)) return;
 
         if (action === 'select-project' || action === 'jump-project') {
           state.activeTab = 'workbench';
@@ -4578,7 +4780,7 @@
             sjStep: '',
             needsDecision: false,
             depIds: [],
-            logs: [`${nowLabel()} 在「${proj.name}」内新建并下发。`]
+            logs: [`${nowLabel()} 在「${proj.name}」内新建并交办。`]
           };
           state.items.unshift(item);
           state.inlineCaptureOpen = false;
@@ -4718,12 +4920,12 @@
             shortSub: nextEl ? nextEl.value.trim() : '',
             next: nextEl ? nextEl.value.trim() : '',
             scope: '',
-            note: '随手记',
+            note: '记录想法',
             sjTicket: null,
             sjStep: '',
             needsDecision: false,
             depIds: [],
-            logs: [`${nowLabel()} 速记入暂存池。`]
+            logs: [`${nowLabel()} 速记入待归类列表。`]
           });
           state.inlineCaptureOpen = false;
           saveState();
@@ -4917,17 +5119,23 @@
 
         const firstCtx = ctxItems[0];
         const firstProj = firstCtx && firstCtx.projectId ? getProject(firstCtx.projectId) : null;
-        let replyText = '收到。我已记录你的要求；需要看所有项目与计划分类可随时点顶栏「项目管理」。';
+        let replyText = '收到。我已记录你的要求。查看项目和事项，请点顶栏「项目管理」。';
         let anchorItemId = null;
 
-        if (firstCtx && firstProj && firstProj.mode === 'sj') {
-          replyText = `已对齐「${firstCtx.title}」的讨论要点。确认无误后可直接在「项目管理 → ${firstProj.name}」点击「下发」，我将交由 ${firstProj.orgName} 启动执行，并同步进右侧「项目与事项」。`;
+        let preview = null;
+        if (/(?:看|打开|展示|预览|查看).*(?:demo|交互方案|原型)|(?:demo|交互方案|原型).*(?:在哪|看看|打开)/i.test(bodyText)) {
+          const candidates = (ctxItems.length ? ctxItems : state.items).filter(m => m.artifact && (!/superjarvis/i.test(bodyText) || m.projectId === 'superjarvis'));
+          preview = candidates.length === 1 ? candidates[0] : null;
+          replyText = preview ? '这是已保存的交互方案。' : candidates.length ? '有多份成果。请先选中要看的事项。' : '没有找到对应的交互方案。请核对项目和事项。';
+        } else if (firstCtx && firstProj && firstProj.mode === 'sj') {
+          replyText = `已对齐「${firstCtx.title}」的讨论要点。确认无误后可直接在「项目管理 → ${firstProj.name}」点击「交办」，我将交由 ${firstProj.orgName} 启动执行，并同步进右侧「项目与事项」。`;
           anchorItemId = firstCtx.id;
         } else if (firstCtx && firstProj) {
           replyText = `收到。外部项目「${firstProj.name}」的「${firstCtx.title}」已记在当前上下文中；需要我帮你出比对表或执行清单时随时告诉我。`;
         }
 
         addChatMessage('assistant', replyText, anchorItemId);
+        if (preview) state.messages.at(-1).previewId = preview.id;
         if (inp) inp.value = '';
         state.composerContextIds = [];
         saveState();

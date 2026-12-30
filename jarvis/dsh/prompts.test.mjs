@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { join, dirname, resolve } from 'node:path';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { copyFixturePackage } from '../process-runtime/native-host-fixture.mjs';
 import { JarvisRuntime } from './runtime.mjs';
 import { MAX_PROMPT_CHARS, defaultPromptText, fixedDailyInstructions, withoutOrgManagement } from './prompts.mjs';
 import { orgInspectToolName, orgManageToolName, orgControlToolName, orgManagementInstructions } from './org-management-tools.mjs';
@@ -392,13 +393,7 @@ test('installed DSH composes the sole role with official read guidance, tool sch
   const { Context, Service } = await load('@deepseek-ai/cordis'), { SystemPrompt, renderPrompt } = await load('@deepseek-ai/dsh-system-prompt'), { createScope } = await load('@deepseek-ai/dsh-scope');
   const nativeFs = await load('@deepseek-ai/dsh-tool-fs');
   // The copied package resolves exactly the host's peer instances; no live host is imported or connected.
-  symlinkSync(join(host, 'node_modules'), join(directory, 'node_modules'), 'junction');
-  symlinkSync(new URL('../../lib/', import.meta.url), join(directory, 'lib'), 'junction');
-  for (const name of ['dsh/runtime.mjs', 'dsh/self-update-service.mjs', 'dsh/credentials.mjs', 'dsh/credential-guard.mjs', 'dsh/read-capabilities.mjs', 'dsh/org-management-tools.mjs', 'dsh/prompts.mjs', 'dsh/prompts/jarvis.md', 'dsh/gateway.mjs', 'dsh/reply-context.mjs', 'dsh/rsi-intake.mjs', 'dsh/rsi-evidence.mjs', 'dsh/organization-gateway.mjs', 'dsh/gateway-delivery.mjs', 'dsh/model-discovery.mjs',
-    'dsh/desktop-model-client.mjs', 'dsh/desktop-entry/model-protocol.mjs', 'context-tags.mjs', 'projects-matters.mjs', 'store.mjs', 'config.mjs']) {
-    const target = join(directory, 'jarvis', name); mkdirSync(dirname(target), { recursive: true }); copyFileSync(new URL('../' + name, import.meta.url), target);
-  }
-  symlinkSync(fileURLToPath(new URL('../process-runtime/', import.meta.url)), join(directory, 'jarvis', 'process-runtime'), 'junction');
+  copyFixturePackage(directory, host);
   const { JarvisRuntime: HostRuntime } = await import(pathToFileURL(join(directory, 'jarvis/dsh/runtime.mjs')));
   const roots = []; const real = async (agent, definitions, cleanups) => {
     const root = new Context(), prompt = new SystemPrompt(root, { personaPrefix: 'You are a coding agent. Coding persona must be replaced.', personaSuffix: 'Inherited coding suffix.' }); roots.push(root);

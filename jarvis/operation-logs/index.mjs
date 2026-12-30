@@ -1,4 +1,5 @@
 import { LogStore, parseQuery, toolCallPreview, projectModelUsage, timelineFatal } from './store.mjs';
+export { rebuildOperationLogsAttribution } from './store.mjs';
 import { Correlations } from './correlation.mjs';
 import { Sources, logReadFailure, publicSourceDetail } from './sources.mjs';
 import { redactText } from './redact.mjs';
@@ -223,6 +224,7 @@ export class OperationLogs {
       if(!statuses.has('core'))this.mark('core','任务与派工','unavailable',coverageMessages.coreMissing);
       if(!statuses.has('gateway'))this.mark('gateway','交办与反馈','unavailable',coverageMessages.gatewayMissing);
       await this.backfill();
+      if (!this.store.db.isTransaction) this.store.rebuildOperationLogsAttribution({ifDirty:true,drain:false});
       // Each bounded projection batch commits before yielding. A restart can
       // resume from the durable queue without re-reading the source sessions.
       if (!this.store.db.isTransaction) this.store.usageIndex.reconcile();

@@ -1,11 +1,13 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { latestAssignment, liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { latestAssignment, liveTicket, type Assignment, type EngineForExecutor, type Repositories, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { validateWorkerReport } from '../../core/assignments.ts'
+import { PullRegistry, ticketPullIdentity } from '../../core/pull-registry.ts'
 import { WorkerHelpSchema, workerHelpSnapshot, workerHelpPending } from '../../core/worker-help.ts'
 import { DecisionRecordSchema, type DecisionInput } from '../worker-decisions.ts'
 import { IM_WORDS } from '../../infra/text.ts'
-import { claimPull, readPull } from '../../sources/github-pull.ts'
-import type { SourceContext } from '../../sources/host.ts'
+import { claimPull, hasOpenPull, readTicketPull, type PullContext } from '../../sources/github-pull.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { withReplySources } from '../cards.ts'
@@ -13,8 +15,29 @@ import { queueReport, reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import type { ResearchReceipt } from '../../process-runtime/research-receipt.ts'
-import { ArtifactSchema } from '../../process-runtime/task-files.ts'
+import { ArtifactSchema, type ArtifactInput, type TaskFiles } from '../../process-runtime/task-files.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../department-requirement.ts'
+
+/** A synchronous completion without its assignment's publication proof is invalid. */
+export class WorkspacePublicationRequired extends Error {
+  constructor(readonly ticketId: string, readonly assignmentId: string) {
+    super('尚未保存本次仓库版本，请重试后再完成或转交工单。')
+  }
+}
+
+export interface StagedReport {
+  beforeCommit?(): Promise<void>
+  files?: Awaited<ReturnType<TaskFiles['stageRegistration']>>
+  publication?: { authorize(): void; commit(): Promise<void>; discard(): Promise<void> }
+}
+
+/** The original owner's stage function runs outside the report transaction.
+ * Its synchronous registration callback commits the prepared files within it. */
+export interface ReportArtifacts {
+  (ticketId: string, artifacts: ArtifactInput[], receipt?: ResearchReceipt,
+    presentation?: { prefix: string; status: string }, files?: StagedReport['files']): string
+  stage?(ticket: Ticket, artifacts: ArtifactInput[], receipt: ResearchReceipt | undefined, ready: boolean, openPull?: boolean): Promise<StagedReport>
+}
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'pendingReview' | 'statusSuperseded' | 'workerHelpAvailable' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
@@ -22,7 +45,7 @@ export interface ExecutorToolsHost {
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
-  readonly github: SourceContext
+  readonly github: PullContext
   /** Optional immutable parent-project content, guarded by the actual task's current read intersection. */
   readonly parentRepository?: { tools(ticket: Ticket): Tool[] }
   readonly githubDraft?: { tools(ticket: Ticket): Tool[] }
@@ -30,12 +53,38 @@ export interface ExecutorToolsHost {
   materialTools?(ticket: Ticket): Tool[]
   modelVerificationTools?(ticket: Ticket): Tool[]
   researchTools?(ticket: Ticket): Tool[]
-  prepareResearch?(ticket: Ticket, artifacts: z.infer<typeof ArtifactSchema>[], ready: boolean, nativeFileAssignment?: string, summary?: string):
+  prepareResearch?(ticket: Ticket, artifacts: ArtifactInput[], ready: boolean, nativeFileAssignment?: string, summary?: string):
     { blocked: string } | ResearchReceipt | undefined
   reportDecisions?(ticket: Ticket, decisions: DecisionInput[]): void
-  reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[], receipt?: ResearchReceipt, presentation?: { prefix: string; status: string }): string
+  reportArtifacts?: ReportArtifacts
   reportMissingDepartment?(ticketId: string, requirement: DepartmentRequirement, summary: string): unknown
   sendReplies(): Promise<void>
+}
+
+/** Persist verified PR identity in the same transaction as the core's thread binding. */
+export function pullBindingWriter(tickets: Repositories['tickets']): NonNullable<PullContext['recordPullBinding']> {
+  const write: NonNullable<PullContext['recordPullBinding']> = (ticketId, thread, binding) => {
+    const ticket = tickets.get(ticketId)
+    const follow = ticket?.follows?.find(item => item.thread === thread && item.own && !item.closed)
+    const current = ticket && follow && ticketPullIdentity(ticket, follow)
+    const sameRepository = current?.repository ? current.repository === binding.repository.toLowerCase()
+      : !!follow?.repoId && follow.repoId === binding.repoId
+    if (!ticket || !liveTicket(ticket) || !follow || !current || !sameRepository
+      || (follow.repoId || current.repoId !== current.repository) && current.repoId !== binding.repoId
+      || follow.verifiedAuthor && follow.verifiedAuthor.toLowerCase() !== binding.verifiedAuthor.toLowerCase())
+      throw new Error('工单跟踪的拉取请求已变更，请重新确认。')
+    Object.assign(follow, binding)
+    tickets.save(ticket)
+  }
+  write.pullRegistry = PullRegistry.owner(tickets)
+  return write
+}
+
+/** Delivery can finish while files are being staged. Its acknowledgement never revises the report itself. */
+function reportContent(report: Assignment['report']) {
+  if (!report) return
+  const { routerRelay: _receipt, ...content } = report
+  return content
 }
 
 function formatDecisionAudit(decisions: z.infer<typeof DecisionRecordSchema>[] | undefined): string {
@@ -82,8 +131,10 @@ function reportSchema(host: ExecutorToolsHost, supportsHelp: boolean) {
     human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
     question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
     pr_number: z.number().int().positive().nullish().describe(login !== undefined
-      ? `The ticket's PR: its source PR, or one by ${login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`
-      : 'A pull request in this organization\'s verified GitHub repository; unavailable until the GitHub source and account are configured. Omit for local deliverables.'),
+      ? `The ticket's source PR or a PR by the account bound to its repository (default: ${login}) from a task branch or a branch named after this ticket (DSH_SUPERAGENT_NAME).`
+      : 'A pull request in a repository authorized for this ticket. Specify the project repository when needed. Omit for local deliverables.'),
+    repository: z.string().trim().max(300).regex(/^[\w.-]+\/[\w.-]+$/).optional()
+      .describe('With pr_number, the GitHub owner/repo of the PR. Specify it when multiple mounted repositories have the same PR number.'),
     reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
     artifacts: z.array(supportsArtifacts ? freshField(ArtifactSchema) : ArtifactSchema).optional().describe('With ready or blocked: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
     decisions: z.array(freshField(DecisionRecordSchema)).max(8).optional().describe('Record major technical, interaction, or scope decisions resolved autonomously (especially under auto/managed mode) for audit. Example: {"title":"验证版本","situation":"有两份构建","chosen":"核对交付版","rationale":"与验收范围一致","evidence":"版本清单"}. situation is required. Put business impact in summary, never an impact key.'),
@@ -175,14 +226,46 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (artifacts?.length && ((args.state !== 'ready' && args.state !== 'blocked' && !args.missing_department) || !host.reportArtifacts)) throw new Error('Verified local artifacts require a ready, blocked, or missing-department report in a task-file-enabled organization')
         if (args.missing_department && (!host.reportMissingDepartment || args.human_action || args.reply_to_trigger_id || args.pr_number))
           throw new Error('A missing department uses its bound automatic wait, without an unrelated human question, answer or PR claim')
-        if (args.pr_number != null && (!host.github.configured() || !host.github.deployment.github)) throw new Error('This organization has no verified GitHub repository and account; a local result cannot claim a pull request')
-        const confirm = args.help_resolved?.length ? await host.confirmHelp?.(current, args.help_resolved, signal) : undefined
-        const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
-        // Recheck after asynchronous lookups, before recording evidence, claiming a PR or notifying the owner.
-        if (args.help_resolved?.length || args.pr_number != null) {
-          const latest = host.store.tickets.get(ticketId)
-          if (latest && host.engine.statusSuperseded(latest)) return skipped
+        if (args.repository && args.pr_number == null) throw new Error('请同时填写仓库和拉取请求编号。')
+        const ready = args.state === 'ready' && !args.missing_department
+        const proposed: WorkerReport = { state: args.state, summary: args.summary, ...(workerHelp ? { workerHelp } : {}),
+          ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+          ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
+          ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
+        const owner = () => {
+          signal.throwIfAborted()
+          const active = host.store.tickets.get(ticketId)
+          if (!active || !liveTicket(active)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+          const assignment = args.missing_department ? latestAssignment(active)
+            : validateWorkerReport(active, proposed, host.resources.store)
+          const expected = latestAssignment(current)
+          if (!assignment || assignment.state === 'ended' || active.decisionId !== current.decisionId
+            || !expected || assignment.id !== expected.id
+            || (supportsHelp || args.decisions?.length || host.reportArtifacts?.stage) && assignment.id !== latestAssignment(ticket)?.id
+            || workerAssignment !== undefined && workerAssignment !== assignment.id
+            || nativeFileAssignment !== undefined && nativeFileAssignment !== assignment.id)
+            throw new Error('Worker report assignment changed')
+          if (args.pr_number != null && (!isDeepStrictEqual(active.execution?.taskBranchBindings, current.execution?.taskBranchBindings)
+            || !isDeepStrictEqual(active.mandate, current.mandate) || !isDeepStrictEqual(active.pullGrants, current.pullGrants)
+            || !isDeepStrictEqual(active.pullRepositories, current.pullRepositories)))
+            throw new Error('工单使用的仓库、分支或 GitHub 账号已变化，请重新确认拉取请求。')
+          if ((ready || artifacts?.length) && (assignment.execution?.revision !== expected.execution?.revision
+            || !isDeepStrictEqual(reportContent(assignment.report), reportContent(expected.report))
+            || !isDeepStrictEqual(active.inputs, current.inputs) || !isDeepStrictEqual(active.workerHelp, current.workerHelp)
+            || !isDeepStrictEqual(active.follows, current.follows) || !isDeepStrictEqual(active.attention, current.attention)))
+            throw new Error('工单有新的消息或进展，请先查看，再重新提交。')
+          return active
         }
+        const confirm = args.help_resolved?.length ? await host.confirmHelp?.(current, args.help_resolved, signal) : undefined
+        const source = host.github
+        const github: PullContext = Object.create(source, { pullRegistry: {
+          value: source.pullRegistry ?? PullRegistry.owner(host.store.tickets) } })
+        const pull = args.pr_number != null ? await readTicketPull(github, current, args.pr_number, signal, args.repository) : undefined
+        // Do not bind the PR or publish any grant during preflight.
+        const latest = owner()
+        if (host.engine.statusSuperseded(latest)) return skipped
+        const refusal = pull && claimPull(github, ticketId, pull, true)
+        if (refusal) throw new Error(refusal)
         // Running original tests must never hold the SQLite write transaction.
         const research = args.state === 'ready' || artifacts?.length
           ? host.prepareResearch?.(current, artifacts ?? [], args.state === 'ready' && !args.missing_department
@@ -195,37 +278,29 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           })
           throw new Error(research.blocked)
         }
-        // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
-        return host.store.atomic(() => {
-          if (supportsHelp) {
-            signal.throwIfAborted()
-            const active = host.store.tickets.get(ticketId)
-            const assignmentId = active && latestAssignment(active)?.id
-            if (!active || !liveTicket(active) || !assignmentId || assignmentId !== latestAssignment(ticket)?.id
-              || workerAssignment !== undefined && workerAssignment !== assignmentId
-              || nativeFileAssignment !== undefined && nativeFileAssignment !== assignmentId) throw new Error('Worker help assignment changed')
-          }
+        // Heavy artifact inspection and Git operations must finish outside
+        // the owner's savepoint, including for a PR that remains open.
+        const staged = (ready || artifacts?.length) && host.reportArtifacts?.stage
+          ? await host.reportArtifacts.stage(latest, artifacts ?? [], research, ready, pull?.state === 'open' || hasOpenPull(latest)) : undefined
+        const superseded = Symbol('superseded report')
+        const commit = () => host.store.atomic(() => {
+          const active = owner()
+          if (host.engine.statusSuperseded(active)) throw superseded
           confirm?.()
-          const refused = pull && claimPull(host.github, ticketId, pull)
+          const refused = pull && claimPull(github, ticketId, pull, false, pullBindingWriter(host.store.tickets))
           if (refused) throw new Error(refused)
           const researchVerification = research
-          if (args.decisions?.length) {
-            const active = host.store.tickets.get(ticketId)
-            if (!active || !liveTicket(active) || latestAssignment(active)?.id !== latestAssignment(current)?.id
-              || latestAssignment(active)?.id !== latestAssignment(ticket)?.id) throw new Error('Worker decision assignment changed')
-            host.reportDecisions?.(active, args.decisions)
-          }
+          if (args.decisions?.length) host.reportDecisions?.(active, args.decisions)
           const decisionText = formatDecisionAudit(args.decisions)
           const artifactText = artifacts?.length ? host.reportArtifacts!(ticketId, artifacts, researchVerification,
-            { prefix: [args.summary, decisionText].filter(Boolean).join('\n\n'), status: args.state }) : ''
+            { prefix: [args.summary, decisionText].filter(Boolean).join('\n\n'), status: args.state }, staged?.files) : ''
           const fullSummary = [args.summary, decisionText, artifactText].filter(Boolean).join('\n\n')
           if (args.missing_department) {
             const wait = host.reportMissingDepartment!(ticketId, args.missing_department, fullSummary)
             return { reported: true, notification: 'orchestrator', department_wait: wait }
           }
-          const report = { state: args.state, summary: fullSummary, ...(workerHelp ? { workerHelp } : {}), ...(args.human_action !== undefined ? { question: args.human_action } : {}),
-            ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
+          const report = { ...proposed, summary: fullSummary }
+          staged?.publication?.authorize()
           const updated = host.engine.report(ticketId, report, 'worker')
           const relay = withReplySources(host.resources.store.triggers, () => reportRelay(updated, report, host.engine))
           if (relay) queueReport(host, updated, relay)
@@ -237,7 +312,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             && assignment?.state === 'ended' && assignment.report?.state === 'ready'
             && assignment.id === latestAssignment(current)?.id && assignment.id === latestAssignment(ticket)?.id
             && (workerAssignment === undefined || workerAssignment === assignment.id)
-            && !updated.cancellation && !updated.attention && !updated.delivery && !current.undelivered.length
+            && !updated.cancellation && !updated.attention && !updated.delivery && !active.undelivered.length
             && !updated.undelivered.length && !updated.follows?.some(item => !item.closed) && !workerHelpPending(updated)
             && !reviewRequired
             ? { ticket_id: ticketId, assignment_id: assignment.id, outcome: updated.ended.outcome } : undefined
@@ -245,13 +320,30 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           // A relay alone does not imply review. Only this owner can distinguish these states.
           const reason = updated.cancellation || updated.ended?.outcome === 'stopped' ? 'cancelled'
             : reviewRequired ? 'review_required'
-            : current.undelivered.length || updated.undelivered.length ? 'pending_messages'
+            : active.undelivered.length || updated.undelivered.length ? 'pending_messages'
             : updated.delivery ? 'pending_delivery'
             : updated.follows?.some(item => !item.closed) ? 'pending_followup'
             : workerHelpPending(updated) ? 'pending_help' : undefined
           return { reported: true, notification, ...(completed ? { terminal_completion: completed } : reason && { concludeSkippedReason: reason }),
             ...(workerHelp ? { worker_help: workerHelpSnapshot(updated) } : {}), ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
         })
+        let result: ReturnType<typeof commit>
+        try {
+          await staged?.beforeCommit?.()
+          result = commit()
+        }
+        catch (error) {
+          const failures: unknown[] = []
+          try { staged?.files?.discard() } catch (cause) { failures.push(cause) }
+          try { await staged?.publication?.discard() } catch (cause) { failures.push(cause) }
+          if (failures.length) throw new AggregateError([error, ...failures], '提交失败，部分文件仍需检查。')
+          if (error === superseded) return skipped
+          throw error
+        }
+        // The durable report now owns this candidate. Never discard it on
+        // a lost promotion response, an abort, or a late cancellation.
+        if (staged?.publication) await staged.publication.commit()
+        return result
       },
     }),
   ]

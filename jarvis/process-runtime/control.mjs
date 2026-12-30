@@ -1,18 +1,21 @@
-import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hasRecoverableWork } from './delegation-activity.mjs';
-import { isDeepStrictEqual, promisify } from 'node:util';
+import { isDeepStrictEqual } from 'node:util';
 import { WORKSPACE_MARKER, ensureWorkspaceBoundary } from './workspace-boundary.mjs';
 import { ProcessManager } from './manager.mjs';
-import { CapabilityApplications } from './capability-applications.mjs';
+import { organizationSkillProvider, registerPromptWorkspace } from './native-host.mjs';
+import { workerCatalog } from './worker-catalog.mjs';
+import { CapabilityApplications, assertWorkspaceDrained } from './capability-applications.mjs';
+import { HealthInspector } from './health-inspector.mjs';
+import { WorkspaceReclaimer, undoWorkspaceReclaim } from '../workspace-hub/workspace-reclaimer.mjs';
 import { ParentRepositories, ParentRepositoryError, readParentRepository } from './parent-repository.mjs';
 import {
   COPY_SEED_FILE, COPY_SEED_FAILED_FILE, CopySeedSchema, Store, WORKER_TOOL_NAMES, WorkerSkillsSchema,
-  defaultEngineConfig, effectiveWorkerTools, normalizeEngineConfig, readExecutionSummary,
+  buildRoleContext, defaultEngineConfig, effectiveWorkerTools, normalizeEngineConfig, readExecutionSummary,
 } from '../../lib/process-runtime.js';
-import { buildCopyPlan, collectSubtreeNodes, scanSkillsDirectory, scanWorkspaceSkills } from './organization-copy.mjs';
+import { buildCopyPlan, collectSubtreeNodes, provisionOrganizationCopy, readTeamProvisions, scanSkillsDirectory, scanWorkspaceSkills } from './organization-copy.mjs';
 
 const tools = ['read', 'glob', 'grep'];
 // Read-only execution projections may round-trip with an organization form, but are never persisted or applied.
@@ -160,34 +163,30 @@ function copySkillsTree(sourceWorkspace, targetWorkspace, expectedDigest) {
   }
 }
 
-const execFileAsync = promisify(execFile);
-const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX'];
-
-function cleanGitEnv() {
-  const env = { ...process.env };
-  for (const key of GIT_LOCATION_VARS) delete env[key];
-  return env;
-}
-
-function hasAncestorGit(directory) {
-  let current = dirname(resolve(directory));
-  while (true) {
-    if (existsSync(join(current, '.git'))) return true;
-    const parent = dirname(current);
-    if (parent === current) return false;
-    current = parent;
-  }
-}
-
-async function ensureWorkspaceProjectBoundary(workspaceDir) {
+function ensureWorkspaceProjectBoundary(workspaceDir, legacyCatalog, source) {
   ensureWorkspaceBoundary(workspaceDir);
-  // The separate native skill provider still requires a Git project root.
-  if (!hasAncestorGit(workspaceDir) || existsSync(join(workspaceDir, '.git'))) return;
-  try {
-    await execFileAsync('git', ['init', '--quiet', '--template=', workspaceDir], { env: cleanGitEnv(), windowsHide: true });
-  } catch (cause) {
-    throw new SystemControlError(500, '无法为新建组织的工作目录初始化项目边界（git init 失败），请检查 git 环境', { cause });
+  // Older non-DSH catalog adapters recognize only .git when copying an
+  // explicitly marked skill root. Preserve their discovery boundary without
+  // creating a repository, copying Git settings, or invoking Git.
+  if (!legacyCatalog || !source.workerSkills?.length || !existsSync(join(source.workspace, '.git'))) return;
+  for (let dir = dirname(workspaceDir); dirname(dir) !== dir; dir = dirname(dir)) {
+    if (!existsSync(join(dir, '.git'))) continue;
+    mkdirSync(join(workspaceDir, '.git'));
+    writeFileSync(join(workspaceDir, '.git', 'HEAD'), WORKSPACE_MARKER + '\n', { mode: 0o600, flag: 'wx' });
+    return;
   }
+}
+
+// Inspect the same sealed preset used by the real Worker. The daily chat
+// preset has its own skill search policy and must never inspect an org cwd.
+async function managedCatalog(ctx, workspace, skillDirectory, modelVerification) {
+  const agentPresets = { async mount(scope, id) {
+    await ctx.agentPresets.mount(scope, id);
+    // The temporary Agent owns the provider. Use DSH's normal registry for
+    // precedence, invocation policy, discovery errors and scope disposal.
+    scope.get('skills').registerProvider(control => organizationSkillProvider(scope, control, { workspace, skillDirectory }, false));
+  } };
+  return workerCatalog({ agents: ctx.agents, agentPresets }, skillDirectory, workspace, 'dsh-superagent-worker', !!modelVerification);
 }
 
 function atomicConfig(file, value) {
@@ -241,7 +240,8 @@ function lifecycle(file, instanceId) {
 
 /** Explicitly saved local organization configuration; this owns one manager for the lifetime of its host. */
 export class SystemControl {
-  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions, parentRepositoryOptions, autoWakeChildren, executionHeld = false } = {}) {
+  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions, parentRepositoryOptions,
+    modelCatalog, requiredWorkerTools, probeModel, repoRegistry, autoWakeChildren, executionHeld = false } = {}) {
     if (typeof rootDir !== 'string' || !isAbsolute(rootDir)) throw new SystemControlError(400, '运行服务的数据根目录必须是绝对路径');
     mkdirSync(rootDir, { recursive: true });
     this.rootDir = realpathSync(rootDir); this.file = join(this.rootDir, 'system-config.json');
@@ -249,7 +249,23 @@ export class SystemControl {
     this.defaultModel = defaultModel; this.validateModel = validateModel;
     this.executionHeld = executionHeld;
     this.autoWakeChildren = Boolean(autoWakeChildren ?? managerOptions?.autoWakeChildren);
-    this.capabilityCatalog = capabilityCatalog; this.catalogCache = new Map(); this.catalogRequests = new Map();
+    this.legacyCatalog = !!capabilityCatalog && !ctx.agents;
+    this.capabilityCatalog = capabilityCatalog && managerOptions?.preset && ctx.agents && ctx.agentPresets
+      ? (directory, workspace) => managedCatalog(ctx, workspace, directory, managerOptions.modelVerification)
+      : capabilityCatalog;
+    this.catalogCache = new Map(); this.catalogRequests = new Map();
+    this.repoRegistry = repoRegistry;
+    this.healthInspector = new HealthInspector({
+      modelCatalog: modelCatalog ?? managerOptions?.modelCatalog ?? ctx.sessionController?.modelCatalog?.bind(ctx.sessionController),
+      validateModel: (model, signal) => this.checkModel(model, signal),
+      capabilityCatalog: this.capabilityCatalog && ((directory, workspace) => this.catalog(directory, true, workspace)),
+      requiredWorkerTools: requiredWorkerTools ?? managerOptions?.requiredWorkerTools,
+      probeModel: probeModel ?? managerOptions?.probeModel ?? ctx.llm?.probeModel?.bind(ctx.llm)
+        ?? (ctx.llm?.resolveModelInfo && (async ({ provider, model }, { signal }) => {
+          const info = await ctx.llm.resolveModelInfo(provider, model, signal);
+          return info?.provider === provider && info.id === model && info.available !== false && info.disabled !== true;
+        })),
+    });
     this.executionViewRequests = new Map();
     this.revision = 0; this.nodes = null; this.identities = {}; this.retiredParents = {}; this.saving = false; this.actions = new Map(); this.closing = false;
     let capabilityApplications = [];
@@ -276,13 +292,14 @@ export class SystemControl {
     try { this.capabilities = new CapabilityApplications(this, capabilityApplications); }
     catch (cause) { throw new SystemControlError(500, '已保存的 Worker 设置应用记录无效，原文件已保留，请检查服务日志', { cause }); }
     this.manager = new ProcessManager(ctx, { rootDir: this.rootDir, instances: this.nodes ? this.runtimeConfig(this.nodes) : [] },
-      { ...managerOptions, autoWakeChildren: this.autoWakeChildren, executionHeld,
+      { ...managerOptions, healthInspector: this.healthInspector, autoWakeChildren: this.autoWakeChildren, executionHeld,
         canAutoWakeTarget: id => !this.executionHeld && !this.closing && !this.saving && !this.actions.has(id)
           && !this.capabilities.affected(id) && Boolean(this.nodes?.some(n => n.id === id))
           && (typeof managerOptions?.canAutoWakeTarget === 'function' ? managerOptions.canAutoWakeTarget(id) !== false : true),
         wakeTarget: (id, checkSource) => this.autoWakeInstance(id, checkSource),
         initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: (id, options) => this.canRecoverInstance(id, options),
         onInstanceStarted: id => this.confirmRecoveredRoot(id) });
+    this.detachPromptWorkspace = registerPromptWorkspace(this.manager);
     this.parentRepositories = new ParentRepositories(this, { subprocess: ctx.subprocess, ...parentRepositoryOptions });
     if (!executionHeld) this.cleanupOrphanCopyArtifacts();
     // Read under the manager's ownership lock, before its asynchronous recovery begins.
@@ -455,6 +472,14 @@ export class SystemControl {
       ...(Object.keys(retiredParents).length ? { retiredParents } : {}) });
     this.nodes = nodes; this.identities = identities; this.revision = revision; this.retiredParents = retiredParents;
   }
+  async syncSavedRepoRegistry() {
+    // The organization file and its directories already belong to the saved
+    // configuration. A registry failure cannot roll that durable save back.
+    try { await this.manager.syncRepoRegistry(); }
+    catch (cause) {
+      throw new SystemControlError(503, '组织设置已保存，仓库权限暂时无法同步。请检查仓库连接后重试。', { cause });
+    }
+  }
   async capabilityOperation(work) {
     try { return await work(); }
     catch (error) {
@@ -470,7 +495,7 @@ export class SystemControl {
   }
   workspace(value, id) {
     const workspace = managedPath(this.rootDir, value === undefined || value === '' ? join(this.rootDir, 'workspaces', id) : value);
-    const reserved = ['instances', 'system-config.json', 'processes.json', 'root-runtime-intent.json'].map(name => join(this.rootDir, name));
+    const reserved = ['instances', 'team-provision', 'system-config.json', 'processes.json', 'root-runtime-intent.json'].map(name => join(this.rootDir, name));
     if (samePath(workspace, this.rootDir) || reserved.some(path => within(path, workspace) || within(workspace, path))) throw new SystemControlError(400, '工作目录必须与服务托管的配置和实例状态分开');
     return workspace;
   }
@@ -500,6 +525,7 @@ export class SystemControl {
       if (raw.redelegate !== undefined && typeof raw.redelegate !== 'boolean') throw new SystemControlError(400, '旧版委派配置格式无效');
       const name = text(raw.name, '组织名称', 200), brainName = text(raw.brainName, '大脑名称', 200, '贾维斯');
       if (!name || !brainName) throw new SystemControlError(400, '组织名称和大脑名称不能为空');
+      if (!name.isWellFormed() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(name)) throw new SystemControlError(400, '请使用单行组织名称，去掉换行符或无效字符。');
       const concurrency = raw.concurrency === undefined ? 3 : raw.concurrency;
       if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) throw new SystemControlError(400, '实例任务并发上限必须是 1–16 的整数');
       const workerTools = raw.workerTools === undefined ? tools : raw.workerTools;
@@ -538,11 +564,24 @@ export class SystemControl {
     }
     return nodes.sort((a, b) => a.id === 'root' ? -1 : b.id === 'root' ? 1 : a.id.localeCompare(b.id));
   }
-  runtimeConfig(nodes) {
-    return nodes.map(node => ({ instanceId: node.id, organizationName: node.name, brainName: node.brainName,
-      description: [node.description || node.name, node.capabilities && `能力标签：${node.capabilities}`].filter(Boolean).join('\n'),
-      stateDir: this.stateDirectory(node.id), workspace: node.workspace, engine: clone(node.engine), model: { ...node.model }, roleModels: clone(node.roleModels ?? {}), workerSkills: [...node.workerSkills ?? []], workerTools: [...node.workerTools], maxWorkers: node.concurrency,
-      children: nodes.filter(child => child.parent === node.id).map(child => child.id), parents: node.parent === null ? [] : [node.parent] }));
+  organizationRoleContext(node, nodes, topologyRevision) {
+    const parentInstance = nodes.find(parent => parent.id === node.parent);
+    // The organization graph supplies names, never a repository grant. Each
+    // task resolves its own channel and repository permissions independently.
+    return buildRoleContext({ instanceId: node.id, organizationName: node.name, topologyRevision,
+      parentInstanceId: node.parent, parentName: parentInstance?.name ?? null,
+      childNodes: nodes.filter(child => child.parent === node.id).map(({ id, name, parent }) => ({ id, name, parent, topologyRevision })),
+      repoRole: 'none', channelProfile: node.parent ? 'internal_delegation' : 'standalone' });
+  }
+  runtimeConfig(nodes, topologyRevision = this.revision) {
+    return nodes.map(node => {
+      const roleContext = this.organizationRoleContext(node, nodes, topologyRevision);
+      return { instanceId: roleContext.instanceId, organizationName: roleContext.organizationName, brainName: node.brainName,
+        roleContext, topologyRevision,
+        description: [node.description || node.name, node.capabilities && `能力标签：${node.capabilities}`].filter(Boolean).join('\n'),
+        stateDir: this.stateDirectory(node.id), workspace: node.workspace, engine: clone(node.engine), model: { ...node.model }, roleModels: clone(node.roleModels ?? {}), workerSkills: [...node.workerSkills ?? []], workerTools: [...node.workerTools], maxWorkers: node.concurrency,
+        children: roleContext.childNodes.map(child => child.id), parents: roleContext.parentInstanceId ? [roleContext.parentInstanceId] : [] };
+    });
   }
   assertRevision(revision) {
     this.assertExecutionAllowed();
@@ -553,13 +592,13 @@ export class SystemControl {
     signal?.throwIfAborted();
     if (this.validateModel) {
       try {
-        const available = await this.validateModel(clone(model));
+        const available = await this.validateModel(clone(model), signal);
         signal?.throwIfAborted();
-        if (available === false) throw new SystemControlError(400, '所选模型在当前 DSH 宿主中不可用');
+        if (available === false || available?.ok === false) throw new SystemControlError(400, '所选模型暂时不可用，请换一个模型。');
       } catch (cause) {
         signal?.throwIfAborted();
         if (cause instanceof SystemControlError) throw cause;
-        throw new SystemControlError(400, '所选模型或推理强度在当前 DSH 宿主中不可用', { cause });
+        throw new SystemControlError(400, '当前无法使用所选模型或思考级别，请检查模型设置。', { cause });
       }
     } else if (JSON.stringify(model) !== JSON.stringify(this.currentDefaultModel())) {
       throw new SystemControlError(400, '当前仅能选择助手已保存的宿主模型');
@@ -619,8 +658,17 @@ export class SystemControl {
   }
   async get({ view, onExecution } = {}) {
     const nodes = this.nodes ?? this.initialNodes();
+    const runtime = this.manager.workspaceRuntime;
+    // A topology read may inspect an open hub. It must never initialize a
+    // project database or run reconciliation just to show an organization.
+    let hub = runtime?.workspaceHub;
+    if (!hub && view !== 'topology' && !this.executionHeld && typeof runtime?.openWorkspaceHub === 'function' &&
+      (!runtime.workspaceDataRoot || existsSync(join(runtime.workspaceDataRoot, 'hub.sqlite')))) hub = runtime.openWorkspaceHub();
     const snapshot = { available: true, revision: this.revision, configured: this.nodes !== null, rootId: 'root',
       nodes: clone(nodes), defaults: { model: this.currentDefaultModel(), workerTools: [...tools], engine: defaultEngineConfig() },
+      teamProvisions: readTeamProvisions(this.rootDir),
+      workspaceTrash: hub?.db?.isOpen
+        ? new WorkspaceReclaimer({ db: hub.db, dataRoot: hub.dataRoot, stateDir: this.rootDir }).list() : [],
       catalogs: {}, runtime: this.manager.status() };
     // The graph needs saved organization identities and live process state, not management-owner startup or skill discovery.
     if (view === 'topology') return { ...snapshot, view: 'topology' };
@@ -662,7 +710,7 @@ export class SystemControl {
       if (this.capabilityCatalog && !this.executionHeld) {
         try {
           if (view.executionError) throw new Error(view.executionError);
-          catalog = await this.catalog(view.execution?.directory ?? node.workspace);
+          catalog = await this.catalog(view.execution?.directory ?? node.workspace, false, node.workspace);
         } catch { catalog = { tools: [], skills: [], complete: false, error: '暂时无法读取当前执行目录的工具与技能，请重新连接后再试。' }; }
       }
       return { node: { ...node, ...view }, catalog };
@@ -732,7 +780,7 @@ export class SystemControl {
     const view = await this.executionView(node, { inspection: false, purpose: 'capabilities' });
     if (view.executionError && !this.capabilities.affected(id)) throw new SystemControlError(503, view.executionError);
     const catalog = view.executionError ? { tools: [], skills: [], complete: false, error: view.executionError }
-      : this.capabilityCatalog ? await this.catalog(view.execution?.directory ?? node.workspace)
+      : this.capabilityCatalog ? await this.catalog(view.execution?.directory ?? node.workspace, false, node.workspace)
       : { tools: [], skills: [], complete: false, error: '暂时无法读取当前组织的工具与技能，请重试。' };
     const application = await this.capabilities.view(id);
     const current = this.nodes.find(item => item.id === id), pending = this.capabilities.pending(id);
@@ -958,26 +1006,27 @@ export class SystemControl {
   previewPrompts(id, input) {
     throw new SystemControlError(410, '旧五段提示词预览已停用，请进入当前组织的任务引擎 → 提示词查看原 Superagent 完整提示词。');
   }
-  async catalog(workspace, fresh = false) {
-    const old = this.catalogCache.get(workspace);
+  async catalog(directory, fresh = false, workspace = directory) {
+    const key = JSON.stringify([directory, workspace]);
+    const old = this.catalogCache.get(key);
     if (!fresh && old && Date.now() - old.at < 120000) return clone(old.value);
     // Save/start validation always performs a fresh inspection; concurrent page reads may share their own in-flight scan.
     if (fresh) {
-      const value = await this.capabilityCatalog(workspace);
-      this.catalogCache.set(workspace, { at: Date.now(), value: clone(value) });
+      const value = await this.capabilityCatalog(directory, workspace);
+      this.catalogCache.set(key, { at: Date.now(), value: clone(value) });
       return value;
     }
-    let request = this.catalogRequests.get(workspace);
+    let request = this.catalogRequests.get(key);
     if (!request) {
-      request = Promise.resolve().then(() => this.capabilityCatalog(workspace));
-      this.catalogRequests.set(workspace, request);
+      request = Promise.resolve().then(() => this.capabilityCatalog(directory, workspace));
+      this.catalogRequests.set(key, request);
     }
     try {
       const value = await request;
-      this.catalogCache.set(workspace, { at: Date.now(), value: clone(value) });
+      this.catalogCache.set(key, { at: Date.now(), value: clone(value) });
       return clone(value);
     } finally {
-      if (this.catalogRequests.get(workspace) === request) this.catalogRequests.delete(workspace);
+      if (this.catalogRequests.get(key) === request) this.catalogRequests.delete(key);
     }
   }
   async checkExecution(node, purpose = 'validation', signal) {
@@ -985,7 +1034,7 @@ export class SystemControl {
     const view = await this.executionView(node, { inspection: false, purpose });
     signal?.throwIfAborted();
     if (view.executionError) throw new SystemControlError(503, view.executionError);
-    await this.validateExecution(node, view.execution, signal);
+    return this.validateExecution(node, view.execution, signal);
   }
   async validateExecution(node, execution, signal) {
     const roleModels = execution ? [execution.evalModel, execution.workerModel] : Object.values(node.roleModels ?? {});
@@ -997,11 +1046,12 @@ export class SystemControl {
       if (node.workerTools.some(name => !tools.includes(name)) || node.workerSkills?.length) throw new SystemControlError(400, '宿主未提供 Worker 能力目录');
       return;
     }
-    const catalog = await this.catalog(execution?.directory ?? node.workspace, true);
+    const catalog = await this.catalog(execution?.directory ?? node.workspace, true, node.workspace);
     signal?.throwIfAborted();
     for (const name of node.workerTools) if (!catalog.tools.some(tool => tool.name === name && tool.available)) throw new SystemControlError(400, `Worker 工具 ${name} 在当前宿主不可用`);
     if (node.workerSkills?.length && !catalog.complete) throw new SystemControlError(400, '技能目录尚未完整读取，请稍后再试');
     for (const name of node.workerSkills ?? []) if (!catalog.skills.some(skill => skill.name === name)) throw new SystemControlError(400, `Worker 技能 ${name} 在当前工作目录不可用`);
+    return catalog;
   }
   saveNodes(input) {
     if (!object(input) || Object.keys(input).some(key => !['revision', 'nodes', 'update'].includes(key))
@@ -1025,8 +1075,11 @@ export class SystemControl {
         .filter(key => !previous || !isDeepStrictEqual(previous[key], node[key])) };
     });
   }
-  async checkChangedModels(changes, signal) {
-    const checked = new Set();
+  // Older embedded hosts can only resolve an individual selection. Restrict
+  // that adapter to references the host has positively resolved, including
+  // the exact effort. Never substitute it for a failing live catalog.
+  async resolveSelectedModels(changes, signal, checked) {
+    const groups = [];
     for (const { node, previous, keys } of changes) {
       const models = [];
       if (keys.includes('model')) models.push(node.model);
@@ -1037,9 +1090,34 @@ export class SystemControl {
           await this.checkModel(model, signal);
           signal?.throwIfAborted();
           checked.add(key);
+          let group = groups.find(item => item.id === model.provider);
+          if (!group) groups.push(group = { id: model.provider, models: [] });
+          let descriptor = group.models.find(item => item.id === model.model);
+          if (!descriptor) group.models.push(descriptor = { id: model.model, reasoning: { efforts: [] } });
+          if (model.reasoningEffort) descriptor.reasoning.efforts.push({ id: model.reasoningEffort });
         }
       }
     }
+    return { groups };
+  }
+  async inspectSaveHealth(nodes, signal, catalogs) {
+    const changes = this.nodeChanges(nodes), checked = new Set();
+    const policiesChanged = changes.some(({ previous, keys }) => !previous || keys.includes('parent') || keys.includes('workerTools'));
+    const runtime = this.manager.workspaceRuntime;
+    const repoRegistry = policiesChanged ? this.repoRegistry ?? runtime?.repoRegistry ?? runtime?.workspaceHub?.repoRegistry
+      ?? this.manager.workspaceAllocator?.broker?.registry : undefined;
+    const health = await this.healthInspector.checkSave({ nodes, previousNodes: this.nodes, signal, repoRegistry,
+      // Reuse the fresh scan of the actual execution directory, which may
+      // differ from the organization's working directory.
+      ...(this.capabilityCatalog && { capabilityCatalog: (directory, workspace) =>
+        catalogs.get(workspace) ?? this.catalog(directory, true, workspace) }),
+      ...(this.healthInspector.options?.modelCatalog == null && {
+        modelCatalog: () => this.resolveSelectedModels(changes, signal, checked),
+        validateModel: model => checked.has(JSON.stringify(model)),
+      }),
+    });
+    signal?.throwIfAborted();
+    if (!health.ok) throw new SystemControlError(400, health.message);
   }
   async saveCopy(input, { signal } = {}) {
     signal?.throwIfAborted();
@@ -1106,7 +1184,7 @@ export class SystemControl {
         const sourceNode = this.nodes.find(node => node.id === unit.sourceId);
         signal?.throwIfAborted();
         copySkillsTree(sourceNode.workspace, workspaceDir, unit.skillsDigest);
-        await ensureWorkspaceProjectBoundary(workspaceDir);
+        ensureWorkspaceProjectBoundary(workspaceDir, this.legacyCatalog, sourceNode);
         signal?.throwIfAborted();
         if (unit.seed) {
           atomicConfig(join(stateDir, COPY_SEED_FILE), {
@@ -1161,16 +1239,20 @@ export class SystemControl {
         identities[node.id] = node.workspace;
       }
 
+      const catalogs = new Map();
       for (const newId of newIdSet) {
-        await this.checkExecution(nodes.find(node => node.id === newId), 'validation', signal);
+        const node = nodes.find(node => node.id === newId);
+        catalogs.set(node.workspace, await this.checkExecution(node, 'validation', signal));
         signal?.throwIfAborted();
       }
+      await this.inspectSaveHealth(nodes, signal, catalogs);
       this.assertRevision(input.revision);
-      const runtime = this.runtimeConfig(nodes);
-      this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime));
       const revision = this.revision + 1;
+      const runtime = this.runtimeConfig(nodes, revision);
+      this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime), []);
       const persist = () => {
         signal?.throwIfAborted();
+        this.assertRevision(input.revision);
         this.commitConfiguration({ revision, nodes, identities });
         // Once the configuration owns these directories, a late cancellation
         // must never remove them, even before reconfigureManaged resolves.
@@ -1179,6 +1261,7 @@ export class SystemControl {
       signal?.throwIfAborted();
       await this.manager.reconfigureManaged(runtime, { persist, signal });
       this.invalidateExecutionView();
+      await this.syncSavedRepoRegistry();
       signal?.throwIfAborted();
 
       const followUps = plan.followUps.map(item => {
@@ -1215,12 +1298,78 @@ export class SystemControl {
       throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });
     } finally { this.saving = false; }
   }
-  async save(input, { signal } = {}) {
+  // The manager freezes the affected owners and installs the proposed links
+  // before calling persist(). Recheck both revisions and all host-side work in
+  // that same synchronous turn, while a throw can still restore the old graph.
+  reparentFreeze(move, affected, subtree) {
+    const manager = this.manager, topologyRevision = this.revision, parentRevision = manager.configurationRevision;
+    const inspectIds = [...new Set([...subtree, move.previous.parent, move.node.parent])];
+    const owners = new Map([...new Set([...affected, ...inspectIds])].map(id => {
+      const item = manager.instance(id);
+      return [id, { item, generation: item.generation, peer: item.peer, stopEpoch: item.stopEpoch }];
+    }));
+    const assertCurrent = () => {
+      this.assertRevision(topologyRevision);
+      const saved = JSON.parse(readFileSync(this.file, 'utf8'));
+      if (saved.revision !== topologyRevision || manager.configurationRevision !== parentRevision ||
+          saved.nodes.find(node => node.id === move.node.id)?.parent !== move.previous.parent ||
+          !isDeepStrictEqual(manager.instance(move.node.id).config.allowedParents, [move.node.parent]) ||
+          manager.instance(move.previous.parent).config.delegationTargets.some(target => target.instanceId === move.node.id) ||
+          !manager.instance(move.node.parent).config.delegationTargets.some(target => target.instanceId === move.node.id)) {
+        throw new SystemControlError(409, '组织的上下级关系已经变化，请刷新后再移动。');
+      }
+      for (const [id, { item, generation, peer, stopEpoch }] of owners) {
+        if (!manager.topologyTransitions.has(id) || manager.instances.get(id) !== item || item.generation !== generation ||
+            item.peer !== peer || peer?.closed || item.stopEpoch !== stopEpoch || item.operation || item.cleanupPending) {
+          throw new SystemControlError(409, '相关部门的运行状态发生变化，请稍后再移动。');
+        }
+        if (this.hasInFlightWork(id) || [...manager.foregroundRequests.values()].some(task => task.instanceId === id)) {
+          throw new SystemControlError(409, `「${item.config.organizationName}」还有工作未完成，请等处理完再移动。`);
+        }
+      }
+      assertWorkspaceDrained(manager, owners.keys());
+    };
+    return { inspectIds, assertCurrent };
+  }
+  async save(input, { signal, requireOwner, awaitWarmup = false } = {}) {
     this.assertExecutionAllowed();
     signal?.throwIfAborted();
-    if (object(input) && Object.keys(input).every(key => key === 'revision' || key === 'copy') && Object.hasOwn(input, 'copy')) {
-      return this.saveCopy(input, { signal });
+    if (input?.purgeExpiredWorkspaceTrash) {
+      const runtime = this.manager.workspaceRuntime;
+      const guard = async () => {
+        if (typeof requireOwner !== 'function' ||
+            await requireOwner?.('请从当前工作区的浏览器页面清理旧目录。') === false) {
+          throw new SystemControlError(403, '你没有权限清理这些旧目录。');
+        }
+        this.assertExecutionAllowed();
+        signal?.throwIfAborted();
+        if (this.closing || !runtime || runtime.closing || this.manager.workspaceRuntime !== runtime) {
+          throw new SystemControlError(503, '工作目录还没准备好，请稍后再试。');
+        }
+        runtime.assertWriteAllowed?.();
+        if (runtime.isDraining?.() || runtime.workspaceUpdatePending?.()) {
+          throw new SystemControlError(409, '系统正在准备升级，请稍后再清理旧目录。');
+        }
+      };
+      await guard();
+      if (input.purgeExpiredWorkspaceTrash !== true || input.confirmedPurge !== true ||
+          Object.keys(input).some(key => !['purgeExpiredWorkspaceTrash', 'confirmedPurge'].includes(key))) {
+        throw new SystemControlError(400, '请在回收站确认清理已过保护期的旧目录。');
+      }
+      const hub = runtime.openWorkspaceHub();
+      // Recheck authority after waiting for any other cleanup to release the lock.
+      const reclaimer = new WorkspaceReclaimer({ db: hub.db, dataRoot: hub.dataRoot, stateDir: this.rootDir, guard });
+      return reclaimer.purgeExpiredTrashQueue(Date.now());
     }
+    if (input?.copy || input?.rollbackTeam) {
+      // A plain copy has a single atomic publication. saveCopy removes its
+      // unpublished directories on error. Leave the journal resumable for
+      // retries of the same preview. A project + team requires compensation
+      // across both stores and keeps the provisioner's default rollback.
+      return this.capabilityOperation(() => provisionOrganizationCopy(this, input, { signal, requireOwner, awaitWarmup,
+        ...(input.copy && input.teamProject === undefined && { rollbackOnFailure: false }) }));
+    }
+    if (input?.restoreWorkspace) return undoWorkspaceReclaim(this, input, { signal, requireOwner });
     await this.initialization;
     signal?.throwIfAborted();
     const proposed = this.saveNodes(input);
@@ -1250,32 +1399,31 @@ export class SystemControl {
         identities[node.id] = node.workspace;
       }
       // Select validation from the normalized difference, never a caller's claimed scope or read-only execution projection.
-      if (scoped || moving.length) {
-        await this.checkChangedModels(changes, signal);
-        signal?.throwIfAborted();
-      } else for (const change of changes) if (change.keys.length) {
-        await this.checkExecution(change.node, 'save', signal);
+      const catalogs = new Map();
+      if (!scoped && !moving.length) for (const change of changes) if (change.keys.length) {
+        catalogs.set(change.node.workspace, await this.checkExecution(change.node, 'save', signal));
         signal?.throwIfAborted();
       }
+      await this.inspectSaveHealth(nodes, signal, catalogs);
       this.assertRevision(input.revision);
-      const runtime = this.runtimeConfig(nodes);
-      this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime));
       const revision = this.revision + 1;
+      const runtime = this.runtimeConfig(nodes, revision);
+      const affected = this.manager.affectedInstances(runtime);
+      const subtree = moving.length ? collectSubtreeNodes(this.nodes, moving[0].node.id).map(node => node.id) : [];
+      this.capabilities.assertUnrelated(affected, subtree);
+      const freeze = moving.length ? this.reparentFreeze(moving[0], affected, subtree) : undefined;
       const persist = () => {
         signal?.throwIfAborted();
+        this.assertRevision(input.revision);
+        freeze?.assertCurrent();
         this.commitConfiguration({ revision, nodes, identities });
       };
       signal?.throwIfAborted();
-      if (moving.length) {
-        const inspect = new Set(moving.map(change => change.node.id));
-        for (let count = -1; count !== inspect.size;) {
-          count = inspect.size;
-          for (const node of this.nodes) if (inspect.has(node.parent)) inspect.add(node.id);
-        }
-        await this.manager.reconfigureTopology(runtime, { persist, inspectIds: [...inspect], signal });
-      } else if (scoped) this.manager.reconfigureScoped(runtime, { persist });
+      if (freeze) await this.manager.reconfigureTopology(runtime, { persist, inspectIds: freeze.inspectIds, signal });
+      else if (scoped) this.manager.reconfigureScoped(runtime, { persist });
       else await this.manager.reconfigureManaged(runtime, { persist, signal });
       this.invalidateExecutionView();
+      if (!scoped || moving.length) await this.syncSavedRepoRegistry();
       signal?.throwIfAborted();
       if (Object.hasOwn(input, 'update')) {
         // This response acknowledges the atomic commit; it must not wait for unrelated management or capability reads.
@@ -1415,6 +1563,7 @@ export class SystemControl {
   }
   async close() {
     this.closing = true;
+    this.detachPromptWorkspace?.();
     await this.parentRepositories.close();
     await this.capabilities.close();
     return this.manager.close();

@@ -1,6 +1,8 @@
 /** Coordinates a child request in its existing owner's Store and Router, independently of aggregate review. */
-import { key, type Engine, type Ticket, type Trigger } from '../core/index.ts'
-import { WorkerHelpSnapshotSchema, type WorkerHelpRequest } from '../core/worker-help.ts'
+import { createHash } from 'node:crypto'
+import { isDeepStrictEqual, types } from 'node:util'
+import { key, latestAssignment, liveTicket, type Engine, type Ticket, type Trigger } from '../core/index.ts'
+import { SupplyReadSchema, WorkerHelpSnapshotSchema, type SupplyRead, type WorkerHelpRequest } from '../core/worker-help.ts'
 import { retryRelay, type RouterHelpOwner, type RouterHelpTodo } from '../core/router-recovery.ts'
 import { ResolveHelpSchema, type ResolveHelp } from '../app/help.ts'
 import type { Sessions } from '../app/sessions.ts'
@@ -11,6 +13,84 @@ import { artifactIdentity, type ArtifactReference } from './artifact-contract.ts
 import { DelegationRequestSchema, verifiedDelegationArtifacts, type Capability, type DelegationSnapshot } from './delegation-contract.ts'
 import type { DelegationBinding as Binding } from './delegation-executor.ts'
 import type { TaskMaterialRequirement } from './task-materials.ts'
+
+/** Only the authenticated owner supplies this policy and the original evidence, never a Worker request. */
+export interface MissingMaterial {
+  ticketId: string
+  assignmentId: string
+  materialId: string
+  policy: 'must_reuse' | 'required' | 'optional' | 'draft'
+  critical?: boolean
+  originalText?: string
+  headSha?: string
+  justification?: string
+}
+export interface MaterialDecision {
+  id: string
+  ticketId: string
+  assignmentId: string
+  materialId: string
+  policy: 'optional' | 'draft'
+  originalSha256: string
+  headSha: string
+  justification: string
+}
+export interface MaterialDecisionLedger {
+  record(decision: MaterialDecision): void
+}
+const materialDecisions = family<MaterialDecision>('process-delegation:material-decision:')
+const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
+const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
+
+function evaluateMissingMaterial(input: MissingMaterial) {
+  const { ticketId, assignmentId, materialId, policy, originalText, headSha, justification } = input
+  const blocked = (message: string) => ({ status: 'blocked' as const, needsUser: true as const, message })
+  if (policy === 'must_reuse')
+    return blocked('这项工作必须使用指定原件。请提供原件或开通读取权限，核实前不会重新制作。')
+  if ((policy !== 'optional' && policy !== 'draft') || input.critical !== false)
+    return blocked('缺少必要材料或关键证据，请补齐后再继续。')
+  if (![ticketId, assignmentId, materialId].every(text) || !text(originalText) || !text(headSha)
+    || !/^(?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(headSha) || !text(justification))
+    return blocked('请提供原始要求、完整的代码提交编号和可以不用草稿的理由。')
+  const originalSha256 = sha256(originalText)
+  const decision: MaterialDecision = {
+    id: key('material-decision', ticketId, assignmentId, materialId, policy, originalSha256, headSha),
+    ticketId, assignmentId, materialId, policy, originalSha256, headSha, justification: justification.trim(),
+  }
+  return { status: 'continue' as const, decision }
+}
+
+/** A fallback is committed synchronously before any answer can be sent. */
+export function resolveMissingMaterial(input: MissingMaterial, decisionLedger: MaterialDecisionLedger) {
+  const outcome = evaluateMissingMaterial(input)
+  if (outcome.status === 'blocked') return outcome
+  const { decision } = outcome
+  if (types.isAsyncFunction(decisionLedger.record)) throw new Error('还没确认继续工作的理由已保存，请稍后再试。')
+  const result: unknown = decisionLedger.record(Object.freeze(decision))
+  if (result !== undefined && result !== true) throw new Error('还没确认继续工作的理由已保存，请稍后再试。')
+  return outcome
+}
+
+export type SupplyAction = SupplyRead & {
+  id: string; attempt: number; instanceId: string; ticketId: string; assignmentId: string; decisionId: string
+  delegationId: string; childInstanceId: string; childAssignmentId: string; requestId: string; revision: number
+}
+export interface SupplyActionHost {
+  /** Reconstruct coordinates from the authorized parent material catalog on every check. */
+  scope(ticket: Ticket, row: Binding, request: WorkerHelpRequest): SupplyRead | undefined
+  executeSupplyAction(action: SupplyAction, signal?: AbortSignal): Promise<{ data: string; size: number; sha256: string }>
+  /** Only this trusted parent receives the verified bytes. No content enters a reply or a model card. */
+  inspect(action: SupplyAction, bytes: Buffer): void
+}
+interface SupplyAttempt {
+  action: SupplyAction
+  status: 'pending' | 'interrupted' | 'failed' | 'verified'
+  result?: { size: number; sha256: string }
+}
+const supplyAttempts = family<SupplyAttempt[]>('process-delegation:supply-action:')
+const attemptsKey = (ticketId: string, decisionId: string, delegationId: string, scope: SupplyRead) =>
+  supplyAttempts(key(ticketId, decisionId, delegationId, scope.operation, scope.repoId, scope.headSha, scope.path))
+const denied = () => new Error('当前补件请求或读取权限已失效，请重新核对。')
 
 export interface Supply {
   subscribers: string[]
@@ -33,6 +113,9 @@ interface Help extends RouterHelpTodo {
   productionLabel?: string
   forwarded?: { id: string; revision: number }
   attentionId?: string
+  blockedMaterial?: string
+  materialDecisionId?: string
+  withdrawnReplies?: { commandId: string; decision: ResolveHelp }[]
   reply?: string
   receivingAssignmentId?: string
   failure?: string
@@ -42,6 +125,48 @@ const activeRecords = family<string>('process-delegation:active-help:')
 const records = family<Help>('process-delegation:help:')
 const requestId = (row: Binding, request: Pick<WorkerHelpRequest,'id'|'revision'|'assignmentId'>) =>
   key('parent-help', row.request.delegationId, request.id, String(request.revision), request.assignmentId)
+const actionCard = (action: SupplyAction) =>
+  key('parent-help', action.delegationId, action.requestId, String(action.revision), action.childAssignmentId)
+
+function assertSupplyBinding(ticket: Ticket, row: Binding, item: Help) {
+  const { request, snapshot } = row, assignment = latestAssignment(ticket), instanceId = request.path.at(-1)
+  if (!instanceId || item.superseded || item.decision || !liveTicket(ticket) || ticket.id !== item.ticketId
+    || assignment?.id !== item.assignmentId || assignment.state === 'ended' || !row.submitAttempted
+    || row.stopped || row.finished || row.replacement || row.handoff || request.parentTicketId !== ticket.id
+    || request.parentDecisionId !== ticket.decisionId || request.parentAssignmentId !== assignment.id
+    || request.delegationId !== item.delegationId || request.taskContext?.materialMode !== 'pull'
+    || request.taskContext.researchSource || !request.tools.includes('read') || snapshot?.status === 'stopped'
+    || snapshot?.assignmentId !== item.request.assignmentId || snapshot.childInstanceId !== request.targetInstanceId
+    || snapshot.delegationId !== item.delegationId || snapshot.parentTicketId !== ticket.id || snapshot.parentAssignmentId !== assignment.id
+    || !snapshot.help?.requests.some(r => r.status === 'open' && requestId(row, r) === item.id && isDeepStrictEqual(r, item.request)))
+    throw denied()
+  return instanceId
+}
+
+/** Synchronous half of the host check. Select the read-only DB by authenticated parent identity.
+ * This confirms the pending request only. The host still checks its own lease and live repo grants. */
+export function readPendingSupplyAction(db: Store['db'], action: SupplyAction) {
+  if (db.isTransaction) throw denied()
+  const { ticketId, assignmentId, decisionId, delegationId } = action
+  const name = attemptsKey(ticketId, decisionId, delegationId, action)
+  const card = actionCard(action)
+  const rows = db.prepare(`SELECT a.value attempts, h.value help, t.value ticket, b.value branch
+    FROM kv a JOIN kv h ON h.key=? JOIN ticket t ON t.id=? JOIN kv b
+    ON lower(b.key) GLOB 'process-delegation:out:*' AND json_extract(b.value,'$.request.delegationId')=?
+    WHERE a.key=? LIMIT 2`).all(records(card), ticketId, delegationId, name)
+  if (rows.length !== 1) throw denied()
+  const row = rows[0]!, ticket: Ticket = JSON.parse(String(row.ticket)), item: Help = JSON.parse(String(row.help))
+  const branch: Binding = JSON.parse(String(row.branch))
+  const attempts: SupplyAttempt[] = JSON.parse(String(row.attempts)), saved = attempts.at(-1)
+  if (saved?.status !== 'pending' || !isDeepStrictEqual(saved.action, action) || action.attempt !== attempts.length
+    || action.id !== key('supply-action', card, name, String(action.attempt))
+    || item.id !== card || item.ticketId !== ticketId || item.assignmentId !== assignmentId || item.delegationId !== delegationId
+    || ticket.decisionId !== decisionId || branch.request.targetInstanceId !== action.childInstanceId
+    || assertSupplyBinding(ticket, branch, item) !== action.instanceId || !isDeepStrictEqual(item.request.supply,
+      { operation: action.operation, repoId: action.repoId, headSha: action.headSha, path: action.path }))
+    throw denied()
+  return saved.action
+}
 /** Production and consumption are separate. A declared build output is identified by the source,
  * action and complete inputs. A legacy request has no such identifier: require the same resource
  * label and purpose as well, preserving platform, punctuation in filenames, case and every qualifier. */
@@ -49,11 +174,14 @@ function demand(item: Help, label = item.productionLabel ?? item.request.missing
   const { id, version, purpose, preparation } = item.request
   const named = !!preparation?.outputId
   const resource = label.replace(/(?<![.。])[.。]$/u, '').trimEnd()
-  return fingerprint([version, preparation ?? null, ...(named ? [] : [resource, purpose]),
+  return fingerprint([version, preparation ?? null, ...(item.request.supply ? [item.request.supply] : []), ...(named ? [] : [resource, purpose]),
     ...(!version || !named && (!purpose || !resource) || preparation?.independent ? [item.delegationId, id] : [])])
 }
 const now = () => new Date().toISOString()
 type Host = {
+  supplyAction?: SupplyActionHost
+  /** Return null only when this request does not refer to a missing material. */
+  missingMaterial?(ticket: Ticket, row: Binding, request: WorkerHelpRequest): Omit<MissingMaterial, 'ticketId' | 'assignmentId'> | null
   store: Store
   engine: Engine
   sessions: Pick<Sessions, 'relayHelp' | 'promptedId'>
@@ -93,7 +221,7 @@ export function verifyHelpSnapshot(row: Binding, snapshot: DelegationSnapshot) {
     throw new Error('Worker help checkpoint has a gap or a stale assignment')
   for (const old of previous?.requests ?? []) {
     const item = byId.get(old.id)
-    if (!item || item.sequence < old.sequence || item.revision < old.revision
+    if (!item || item.sequence < old.sequence || item.revision < old.revision || !isDeepStrictEqual(item.supply, old.supply)
         || (item.sequence === old.sequence || old.status === 'resolved') && fingerprint(item) !== fingerprint(old)
         || item.sequence !== old.sequence && item.sequence <= previous!.sequence)
       throw new Error('Worker help checkpoint withdrew or rewrote an observed revision')
@@ -123,6 +251,7 @@ export function settleStoppedHelp(row: Binding) {
 
 /** Owns only coordination records. The original proxy still owns transport, admission, cleanup and polling. */
 export class ParentHelp implements RouterHelpOwner {
+  private readonly reading = new Set<string>()
   constructor(private readonly host: Host) {}
   private get(id: string) { return this.host.store.get(records(id)) }
   private put(item: Help) {
@@ -150,6 +279,98 @@ export class ParentHelp implements RouterHelpOwner {
       || !row.snapshot?.help?.requests.some(r => r.status === 'open' && requestId(row, r) === item.id)) return
     const ticket = this.host.current(row)
     if (ticket && ticket.decisionId === row.request.parentDecisionId) return { ticket, row }
+  }
+  private supplyScope(id: string) {
+    const item = this.get(id), current = item && !item.decision && this.active(item)
+    const adapter = this.host.supplyAction
+    if (!adapter || !item?.request.supply || !current || this.host.frozen()
+      || !this.host.engine.router.authorizeHelp(current.ticket, item.assignmentId)) throw denied()
+    const { ticket, row } = current
+    const instanceId = assertSupplyBinding(ticket, row, item)
+    if (!this.allowed(ticket, row) || this.host.missingMaterial && this.host.missingMaterial(ticket, row, item.request) !== null)
+      throw denied()
+    const scope = SupplyReadSchema.parse(adapter.scope(ticket, row, item.request))
+    if (!isDeepStrictEqual(scope, item.request.supply)) throw denied()
+    const name = attemptsKey(ticket.id, ticket.decisionId, item.delegationId, scope)
+    const attempts = this.host.store.get(name) ?? []
+    const action = (attempt: number): SupplyAction => ({
+      ...scope, id: key('supply-action', id, name, String(attempt)), attempt, instanceId, ticketId: ticket.id,
+      assignmentId: item.assignmentId, decisionId: ticket.decisionId, delegationId: item.delegationId,
+      childInstanceId: row.request.targetInstanceId, childAssignmentId: item.request.assignmentId,
+      requestId: item.request.id, revision: item.request.revision,
+    })
+    return { adapter, action, name, attempts }
+  }
+  /** Re-read the exact persisted attempt before launching, including after recovery or a child restart. */
+  authorizeSupplyAction(action: SupplyAction) {
+    const current = this.supplyScope(actionCard(action)), latest = current.attempts.at(-1)
+    if (latest?.status !== 'pending' || !isDeepStrictEqual(action, latest.action)
+      || !isDeepStrictEqual(action, current.action(current.attempts.length))) throw denied()
+    return latest.action
+  }
+  /** One in-flight inspection per file. Even a crash before the host acknowledgement consumes an attempt. */
+  async requestSupplyAction(id: string, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    const { adapter, name, action } = this.host.store.atomic(() => {
+      const { adapter, name, attempts, action } = this.supplyScope(id)
+      if (this.reading.has(name)) throw new Error('正在核对这份补件，请稍后再试。')
+      if (attempts.length >= 3) throw new Error('这份补件已尝试读取三次，请核对来源或联系用户。')
+      const prior = attempts.at(-1)
+      if (prior?.status === 'pending') prior.status = 'interrupted'
+      const next = Object.freeze(action(attempts.length + 1))
+      attempts.push({ action: next, status: 'pending' })
+      this.host.store.set(name, attempts)
+      return { adapter, name, action: next }
+    })
+    this.reading.add(name)
+    try {
+      const result = await adapter.executeSupplyAction(action, signal)
+      signal?.throwIfAborted()
+      const bytes = Buffer.from(result.data, 'base64')
+      if (bytes.length !== result.size || bytes.toString('base64') !== result.data || sha256(bytes) !== result.sha256)
+        throw new Error('补件内容与核验记录不符，请检查源文件。')
+      return this.host.store.atomic(() => {
+        this.authorizeSupplyAction(action)
+        if (types.isAsyncFunction(adapter.inspect)) throw denied()
+        const inspected: unknown = adapter.inspect(action, bytes)
+        if (inspected !== undefined && inspected !== true) throw denied()
+        signal?.throwIfAborted()
+        this.authorizeSupplyAction(action)
+        const attempts = this.host.store.get(name)!, latest = attempts.at(-1)!
+        latest.status = 'verified'
+        latest.result = { size: result.size, sha256: result.sha256 }
+        this.host.store.set(name, attempts)
+        return latest.result
+      })
+    } catch (error) {
+      this.host.store.atomic(() => {
+        const attempts = this.host.store.get(name), latest = attempts?.at(-1)
+        if (attempts && latest?.status === 'pending' && latest.action.id === action.id) {
+          latest.status = 'failed'
+          this.host.store.set(name, attempts)
+        }
+      })
+      throw error
+    } finally { this.reading.delete(name) }
+  }
+  private inspected(id: string) {
+    const { attempts, action } = this.supplyScope(id)
+    const latest = attempts.at(-1)
+    return latest?.status === 'verified' && !!latest.result && isDeepStrictEqual(latest.action, action(attempts.length))
+  }
+  /** The existing Router disposition remains synchronous. Complete any host read before committing it. */
+  async resolveWithSupply(raw: ResolveHelp, signal?: AbortSignal) {
+    const args = ResolveHelpSchema.parse(raw), prior = this.committed(args)
+    if (prior) return prior
+    const item = this.get(args.request_id)
+    if ((args.action === 'source' || args.action === 'delegate') && item?.request.supply) {
+      const active = this.active(item)
+      if (active && this.host.missingMaterial && this.host.missingMaterial(active.ticket, active.row, item.request) !== null)
+        return this.resolve(args)
+      if (!this.inspected(args.request_id)) await this.requestSupplyAction(args.request_id, signal)
+    }
+    signal?.throwIfAborted()
+    return this.resolve(args)
   }
   private items() {
     return this.host.store.keys(activeRecords).map(name => this.get(this.host.store.get(name)!)!)
@@ -187,12 +408,50 @@ export class ParentHelp implements RouterHelpOwner {
   private reply(row: Binding, item: Help, text: string, source?: string, artifacts?: ArtifactReference[]) {
     if (item.reply) return
     const { id, revision, assignmentId } = item.request
-    const commandId = key('reply-help', item.id, ...item.failure ? ['unavailable'] : [])
+    const withdrawn = item.withdrawnReplies?.at(-1)
+    const commandId = key('reply-help', item.id, ...withdrawn ? [withdrawn.commandId] : [],
+      ...item.failure ? ['unavailable'] : [])
     const request = DelegationRequestSchema.parse({ ...row.request, operation: 'help', commandId, text,
       help: { id, revision, assignmentId, text, ...(source && { source }), ...(artifacts?.length && { artifacts }) } })
     row.commands[commandId] = { request }
     item.reply = commandId
     this.put(item)
+  }
+  private recordMaterialDecision(decision: MaterialDecision) {
+    const name = materialDecisions(decision.id), prior = this.host.store.get(name)
+    if (prior && !isDeepStrictEqual(prior, decision)) throw new Error('继续工作的理由已改变，请重新核对材料。')
+    if (!prior) this.host.store.set(name, decision)
+  }
+  private applyMaterialPolicy(ticket: Ticket, row: Binding, item: Help,
+    missing = this.host.missingMaterial?.(ticket, row, item.request)) {
+    if (!this.host.missingMaterial) return
+    if (missing === null) return
+    if (!missing || !text(missing.materialId) || this.host.frozen() || !this.host.engine.router.authorizeHelp(ticket, item.assignmentId)) throw denied()
+    const result = resolveMissingMaterial({ ...missing, ticketId: ticket.id, assignmentId: item.assignmentId },
+      { record: decision => this.recordMaterialDecision(decision) })
+    item.decidedAt = now()
+    if (result.status === 'blocked') {
+      item.blockedMaterial = missing.materialId
+      item.decision = { request_id: item.id, action: 'escalate', summary: result.message }
+      if (ticket.mandate.basis.via === 'delegation') {
+        const { id, revision } = this.host.engine.forwardWorkerHelp(ticket.id, item.assignmentId, item.request, item.delegationId)
+        item.forwarded = { id, revision }
+      } else {
+        item.decision.needs_user = 'decision'
+        this.ask(this.host.store.tickets.get(ticket.id)!, item)
+      }
+    } else {
+      const source = '原始要求和代码提交 ' + result.decision.headSha
+      const summary = '缺少的是非必要草稿，已记录继续工作的理由。请按原始要求和已核实的代码版本继续。'
+      item.materialDecisionId = result.decision.id
+      item.decision = { request_id: item.id, action: 'source', summary, source }
+      this.reply(row, item, summary, source)
+    }
+  }
+  /** A text reply cannot replace a required original. The owner must verify that it is now available. */
+  private assertSupplied(ticket: Ticket, row: Binding, item: Help) {
+    if (item.blockedMaterial !== undefined && this.host.missingMaterial?.(ticket, row, item.request) !== null)
+      throw new Error('还没有核实所需原件或证据，请补齐后再继续。')
   }
   /** Ingest before aggregate questions, failures or result reviews can bypass a request. */
   observe(row: Binding, ticket: Ticket) {
@@ -255,15 +514,15 @@ export class ParentHelp implements RouterHelpOwner {
         const originalLabel = prior?.productionLabel ?? prior?.request.missing
         if (prior && originalLabel && demand(prior) === demand(item, originalLabel)) item.productionLabel = originalLabel
         if (prior?.decision && request.revision === prior.request.revision && request.assignmentId !== prior.request.assignmentId) {
-          const { decision, supplier, forwarded, decidedAt, failure, attentionId } = prior
-          Object.assign(item, { decision: { ...decision, request_id: id }, supplier, forwarded, decidedAt, failure, attentionId })
+          const { decision, supplier, forwarded, decidedAt, failure, attentionId, blockedMaterial, materialDecisionId } = prior
+          Object.assign(item, { decision: { ...decision, request_id: id }, supplier, forwarded, decidedAt, failure, attentionId, blockedMaterial, materialDecisionId })
           if (supplier) {
             const producer = this.host.rows(ticket.id).find(row => row.request.delegationId === supplier)
             if (producer?.supply) {
               this.subscribe(producer, item)
               if (producer.finished) this.deliverSupply(producer, row, item)
             }
-          } else if (!forwarded && !attentionId) this.reply(row, item, decision.summary, decision.source)
+          } else if (!forwarded && !attentionId && !blockedMaterial) this.reply(row, item, decision.summary, decision.source)
         } else if (prior && item.productionLabel) {
           const supplier = prior.supplier ?? prior.retainedSupplier
           const producer = supplier && this.host.rows(ticket.id).find(value => value.request.delegationId === supplier)
@@ -272,12 +531,14 @@ export class ParentHelp implements RouterHelpOwner {
             this.subscribe(producer, item)
           }
         }
+        if (!item.decision) this.applyMaterialPolicy(ticket, row, item)
         this.put(item)
         if (!item.decision) this.host.sessions.relayHelp(id)
       }
       if (item.forwarded && !item.reply) {
         for (const input of ticket.inputs) {
           if (input.kind !== 'worker-help' || input.answer.id !== item.forwarded.id || input.answer.revision !== item.forwarded.revision) continue
+          this.assertSupplied(ticket, row, item)
           const refs = this.allowed(ticket, row) ? this.host.forwarded(ticket, item.forwarded) : []
           this.reply(row, item, input.answer.text, input.answer.source, refs)
           this.host.engine.finishForwardedHelp(ticket.id, item.assignmentId, item.forwarded.id)
@@ -324,6 +585,7 @@ export class ParentHelp implements RouterHelpOwner {
     if (!this.active(item, row) || ticket.attention?.answeredBy?.triggerId !== trigger.id || receipt?.outcome !== 'applied'
       || receipt.inputId !== inputId || receipt.ticketId !== ticket.id || receipt.attentionId !== attentionId)
       throw new Error('Accepted help answer no longer matches this assignment')
+    this.assertSupplied(ticket, row, item)
     this.reply(row, item, trigger.text)
     row.commands[item.reply!]!.inputId = inputId
     return true
@@ -357,6 +619,15 @@ export class ParentHelp implements RouterHelpOwner {
       if (!current || this.host.frozen() || !this.host.engine.router.authorizeHelp(current.ticket, item.assignmentId))
         throw new Error('The help request, assignment or original mandate is no longer current')
       const { row, ticket } = current
+      // A newly required original supersedes a queued Router proposal.
+      this.applyMaterialPolicy(ticket, row, item)
+      if (item.decision) {
+        this.put(item)
+        this.host.save(row)
+        return this.receipt(item)
+      }
+      if (item.request.supply && (args.action === 'source' || args.action === 'delegate') && !this.inspected(item.id))
+        throw new Error('请先按当前权限核实补件来源。')
       item.decision = args
       item.decidedAt = now()
       delete item.retainedSupplier
@@ -483,6 +754,29 @@ export class ParentHelp implements RouterHelpOwner {
     if (!help) return true
     const item = this.get(requestId(row, help)), current = item && this.active(item, row)
     if (!item || !current || item.reply !== id || !this.host.engine.router.authorizeHelp(current.ticket, item.assignmentId)) return false
+    // Even a plain-text reply can tell a child to proceed. Revalidate at the last point before IPC.
+    if (this.host.missingMaterial || item.blockedMaterial || item.materialDecisionId) {
+      const missing = this.host.missingMaterial?.(current.ticket, row, item.request)
+      if (missing !== null) {
+        if (!missing || item.blockedMaterial || !item.decision || this.host.frozen()) return false
+        const outcome = evaluateMissingMaterial({ ...missing, ticketId: item.ticketId, assignmentId: item.assignmentId })
+        const matches = outcome.status === 'continue' && outcome.decision.id === item.materialDecisionId &&
+          isDeepStrictEqual(this.host.store.get(materialDecisions(outcome.decision.id)), outcome.decision)
+        if (!matches) {
+          // No receipt exists for this command. Preserve its exact history, never recycle its id.
+          this.host.store.atomic(() => {
+            command.settled = command.rejected = true
+            ;(item.withdrawnReplies ??= []).push({ commandId: id, decision: item.decision! })
+            delete item.reply
+            delete item.materialDecisionId
+            this.applyMaterialPolicy(current.ticket, row, item, missing)
+            this.put(item)
+            this.host.save(row)
+          })
+          return false
+        }
+      }
+    }
     if (!help.artifacts?.some(artifact => !this.authorize(row, artifact))) return true
     this.host.store.atomic(() => {
       command.settled = true

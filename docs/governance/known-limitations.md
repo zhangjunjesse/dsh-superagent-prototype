@@ -242,3 +242,11 @@ TTJF 各隔离补丁与研发部实际 PR 分开。远端 CI、原单新提交�
   - 既有 Windows 宿主崩溃后、未落盘 `providerExited` 前的重启边角（独立复审记录的 `P1-W01`）未在 macOS 本机复现或实测，留待 Windows 专项验证。
 - **首次从旧版 4318 升级的自举边界**：当前在线 `4318` 运行的旧快照 `rel-1798435923974-0eb647d9a1c1-3043a9f4` 内置的旧版 `self-update-stage.mjs` 尚不含 `jarvis/workspace-hub` 白名单；因此首次升级到 Wave 1+2 必须从更新后的主仓库调用新版 `scripts/self-update-stage.mjs` 并显式传 `--allow-updater-self-edit`（已获用户本轮最终更新授权）。升级完成后，后续迭代将直接运行新版打包器。
 - **既有不相关基线测试说明**：`jarvis/process-runtime/delegation-recovery.test.mjs:439` 在未修改的 `main`（`0eb647d9`）基线上同样存在 45s 超时；`tests/parent-repository-worker.spec.ts:247` 依赖 macOS 默认长 `TMPDIR`（不能设 `TMPDIR=/private/tmp`）；`npm run test:rsi` 须经 `npm` 调用（`scripts/rsi-package.mjs:391` 校验 `npm_execpath`）。本轮未运行全仓全部 126 组历史 Vitest，未豁免或弱化任何既有测试。
+
+## 2026-12-29 · v2 核心机制重构已知边界（分支 `feat/v2-zero-patchwork-architecture`）
+
+- **在线 `4318` 实例保持原状未切换**：本轮全部构建、73 项门禁、严苛端到端测试与独立盲审仅在主仓库及特性工作树完成（证据上限记为 L3）；`.artifacts/jarvis-dsh` 运行中的 `4318` 实例全程未受任何改动，在线升级须等用户明确确认后按打包自升级流程执行，真实生产环境实单验收留作升级后的下一步验证。
+- **审查工具协同边界披露**：Codex CLI（Ultra 推理）在本轮中完成前 20 轮深度实现与对抗审查后，因外部 ChatGPT 账号配额耗尽（重置时间见外部配额提示）无法继续调用；此后全部收口修复及第 20 至第 26 轮独立只读对抗验证均由 Neon 与 Gemini Pro 独立完成并一致签发零阻塞结论。
+- **前置短语语法与平台覆盖边界**：
+  - 非代词泛指名词紧贴未加引号的转述前缀（如无明确主语表覆盖的普通名词主语）或部分多文件混合否定结构在无法消歧时会安全拦截为 409 并要求用户澄清，避免静默误签或丢失保护清单；
+  - 宿主机运行与原生端到端仅在 macOS 本机验证，原生 Windows 宿主运行效果尚未在实机复验。

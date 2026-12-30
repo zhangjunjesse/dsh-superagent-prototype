@@ -2,9 +2,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { REWORK_REASONS, UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ResultRework, type Ticket }
+import { REWORK_REASONS, UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ResultReviewDecision, type ResultRework, type Ticket }
   from '../../core/index.ts'
 import { pendingStatusRequest } from '../../core/tickets.ts'
+import { AcceptanceSpecInputSchema } from '../../core/acceptance-spec.ts'
+import { dispatchAcceptance } from '../../core/dispatch.ts'
+import { dynamicVerificationDecision } from '../../core/result-reviews.ts'
+import { evaluateStage } from '../../core/stage.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, ChildTargetSchema, ParallelTargetsSchema, type InitialTarget, type InspectedTools, EvalReadSchema, WorktreeNameSchema, worktreeNameCorrection, type MasterAssessor } from '../assessment.ts'
 import { replyCapability, ticketCard, withReplySources } from '../cards.ts'
@@ -17,11 +21,19 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { ResolveHelpSchema, type ResolveHelp } from '../help.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../department-requirement.ts'
 import type { TaskMaterialRequirement } from '../../process-runtime/task-materials.ts'
+import type { RouterRequestIdentity } from '../../core/router-recovery.ts'
+import type { ScopedRouter, RouterDecision } from '../scoped-router.ts'
 
+type RouterOwner = { triggerId: string } | { ticketId: string; assignmentId: string; reviewId: string }
+type RouterBinding = RouterRequestIdentity & Pick<RouterDecision, 'stage' | 'evidenceRef'>
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 export interface MainToolsHost {
+  /** Direct command hosts can bind the same Store's router here. Native Sessions already wrap their Engine commands. */
+  readonly scopedRouter?: Pick<ScopedRouter, 'commit'>
+  /** Authenticate the original candidate or review, never a sequence or stage from tool arguments. */
+  routerRequest?(sessionId: string, owner: RouterOwner): RouterBinding
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'resolveResultReview'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'read' | 'atomic' | 'replyStatus' | 'settings'>
@@ -79,11 +91,14 @@ const RouteItemSchema = z.object({
   target_instance_id: z.string().nullish().describe('accept only: a direct child instance from this candidate\'s execution_targets; omit for this instance\'s Worker. Each child applies its own original task admission and inherited permission limits.'),
   // Invalid elements stay in this item as an unselectable ID. The strict per-item check below rejects it.
   target_instance_ids: z.array(z.string().catch('')).nullish().describe(ParallelTargetsSchema.description!),
+  // The invalid sentinel isolates the error to this decision. It is never a default in the published tool schema.
+  acceptanceSpec: AcceptanceSpecInputSchema.catch({ criteria: [], mandatoryIds: [], forbiddenChanges: [], targetMilestone: 'demo_only' })
+    .optional().meta({ default: undefined, description: 'accept only: preserve the original criteria, mandatory IDs, forbidden changes and target milestone. This grants no release authority.' }),
   missing_department: DepartmentRequirementSchema.optional().describe('accept only: no ready direct department can take the required work. Preserve the task until an eligible department becomes ready. An existing department may be stopped or lack tools; suggest creating one only if it is absent.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
-type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id' | 'missing_department' | 'target_instance_ids'>
+type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id' | 'missing_department' | 'target_instance_ids' | 'acceptanceSpec'>
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
@@ -96,6 +111,9 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
 }
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
+  if (item.acceptanceSpec && item.kind !== 'accept') return '只能在新建任务时填写验收要求。'
+  if (item.acceptanceSpec && !AcceptanceSpecInputSchema.safeParse(item.acceptanceSpec).success)
+    return '请核对验收项、必验编号、禁止修改的内容和交付目标。'
   if (item.target_instance_ids != null) {
     if (item.kind !== 'accept') return 'target_instance_ids requires accept'
     if (item.missing_department) return 'A missing department requires a wait without an execution target'
@@ -119,11 +137,37 @@ function invalid(item: RouteItem): string | undefined {
   return undefined
 }
 type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
+
+/** Pin the exact request before a target refresh. The synchronous commit rolls back the Engine command
+ * and its queued effects if the request, participant budget or stage is no longer valid. */
+function routerCommit(host: MainToolsHost, sessionId: string, owner: RouterOwner) {
+  const router = host.scopedRouter
+  const request = router && host.routerRequest?.(sessionId, owner)
+  if (router && (!request || request.sessionId !== sessionId)) throw new Error('无法核实本次分派请求。')
+  const binding = request && { ...request }
+  return <T>(apply: () => T, proof: (value: T) => Omit<RouterDecision, 'id'>) => {
+    if (host.scopedRouter !== router) throw new Error('分派权限已变化，请重新核对。')
+    if (!host.scopedRouter || !binding) return apply()
+    const current = host.routerRequest?.(sessionId, owner)
+    if (!current || current.sessionId !== sessionId || current.requestId !== binding.requestId
+      || current.routerRequestSeq !== binding.routerRequestSeq || current.stage !== binding.stage
+      || current.evidenceRef !== binding.evidenceRef) throw new Error('本次分派请求已改变，请重新核对。')
+    let result!: T
+    host.scopedRouter.commit(binding, () => {
+      result = apply()
+      return { id: key('router-decision', binding.requestId, String(binding.routerRequestSeq)),
+        stage: binding.stage, evidenceRef: binding.evidenceRef, ...proof(result) }
+    })
+    return result
+  }
+}
+
 /**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
  */
-function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>, inspected?: InspectedTools): Routed | { refused: string } {
+function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>,
+  commit: ReturnType<typeof routerCommit>, inspected?: InspectedTools): Routed | { refused: string } {
   const note = item.note ? { note: item.note } : {}
   // A Trigger an earlier item decided went with that item's Decision, also as a member of its batch.
   // A stop of it for another ticket is the Engine's to judge.
@@ -136,11 +180,25 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       if (target && !host.selectTarget) return { refused: 'This application has no delegated execution targets' }
       const decision = host.store.atomic(() => {
+        const acceptance = dispatchAcceptance(item.acceptanceSpec, host.store.triggers.get(item.trigger_id)?.dispatch?.acceptanceSpec)
         // The authenticated host adapter derives the complete material
         // contract from the task. Model text never supplies evidence.
         const run = () => host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-          acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
-        const accepted = host.selectTarget ? host.selectTarget(item.trigger_id, target, run, undefined, inspected) : run()
+          acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note, ...acceptance })
+        const accepted = commit(() => host.selectTarget ? host.selectTarget(item.trigger_id, target, run, undefined, inspected) : run(), saved => {
+          const ticket = saved.ticketId && host.store.tickets.get(saved.ticketId)
+          const first = ticket ? ticket.assignments[0] : undefined
+          if (saved.kind === 'accept' && !first) throw new Error('无法核实新任务的执行人员。')
+          const participants = first?.executionTargets ?? (first?.executionTarget ? [first.executionTarget]
+            : target ? typeof target === 'string' ? [target] : [...target] : undefined)
+          return { kind: 'dispatch', ticketId: saved.ticketId, assignmentId: first?.id,
+            targets: participants?.length === 1 && participants[0] === 'local' ? undefined : participants,
+            summary: saved.mandate?.scope.trim() || reasonText(saved.reason) || saved.kind,
+            outcome: saved.kind === 'accept' ? item.missing_department ? 'deferred' : 'accepted'
+              : saved.kind === 'unavailable' ? 'deferred' : 'rejected' }
+        })
+        if (accepted.ticketId && acceptance.acceptanceSpec && host.store.tickets.get(accepted.ticketId)?.acceptanceSpec?.acceptanceSpecDigest
+          !== acceptance.acceptanceSpec.acceptanceSpecDigest) throw new UserError('commandConflict')
         if (item.missing_department && accepted.kind === 'accept' && accepted.ticketId && accepted.id !== before)
           host.waitForDepartment!(accepted.ticketId, item.missing_department, `Waiting for required responsibility: ${item.missing_department.responsibility}`)
         return accepted
@@ -153,16 +211,17 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'attach': {
-      const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined))
+      const ticket = commit(() => host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined)),
+        saved => ({ kind: 'dispatch', outcome: 'deferred', ticketId: saved.id, summary: saved.title }))
       return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id }
     }
     // Through `engine.decide`, so only a person's message the gate admits with explicit strength stops a ticket.
-    case 'stop': {
-      const decision = host.engine.decide(item.trigger_id, { kind: 'stop', ticketId: item.ticket_id!, reason: item.reason || { code: 'humanStop' } })
-      return { ...fromDecision(decision), triggerIds: decision.triggerIds }
-    }
+    case 'stop':
     case 'ignore': {
-      const decision = host.engine.decide(item.trigger_id, { kind: 'ignore', reason: item.reason! })
+      const decision = commit(() => host.engine.decide(item.trigger_id, item.kind === 'stop'
+        ? { kind: 'stop', ticketId: item.ticket_id!, reason: item.reason || { code: 'humanStop' } }
+        : { kind: 'ignore', reason: item.reason! }),
+      saved => ({ kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
   }
@@ -171,7 +230,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
  * `orchestrator_route`: routing decisions for several triggers in one call, in order. Each runs as its own Engine command; one
  * that is refused, or fails, is answered so, and the others still run.
  */
-function routeTool(host: MainToolsHost): Tool {
+function routeTool(host: MainToolsHost, sessionId: string): Tool {
   return tool({
     name: 'orchestrator_route',
     description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
@@ -185,10 +244,11 @@ function routeTool(host: MainToolsHost): Tool {
         const problem = invalid(item)
         if (problem) { results.push({ ...head, refused: problem }); continue }
         try {
+          const commit = routerCommit(host, sessionId, { triggerId: item.trigger_id })
           const inspected = item.kind === 'accept' && host.prepareTarget
             ? await host.prepareTarget(item.trigger_id, item.target_instance_ids ?? item.target_instance_id ?? undefined) : undefined
           signal.throwIfAborted()
-          const result = route(host, item, decided, inspected || undefined)
+          const result = route(host, item, decided, commit, inspected || undefined)
           if ('refused' in result) { results.push({ ...head, ...result }); continue }
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
@@ -249,7 +309,7 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
   return [
     readTool('Read one page or batch 1–4 small resources. Follow next_resource, next_offset and unread_resources. For raw review text set offset explicitly.',
       false, (resource, offset, limit, signal) => withReplySources(host.store.triggers, () => readResource(resources, resource, offset, limit, undefined, signal))),
-    routeTool(host),
+    routeTool(host, agent.id),
     ...host.resolveHelp ? [tool({
       name: 'orchestrator_resolve_help',
       description: 'Decide one pending worker_help request in the original mandate. Give a source hint, delegate only the missing deliverable to a direct producer, escalate to your parent, or explain why unavailable. Keep independent work running. This does not grant access or approve the result.',
@@ -306,11 +366,45 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
         }
         const committed = host.store.tickets.get(args.ticket_id)?.assignments.find(item => item.id === args.assignment_id)
           ?.resultReviews?.find(item => item.id === args.review_id)?.decision
+        const commit = routerCommit(host, agent.id, { ticketId: args.ticket_id, assignmentId: args.assignment_id, reviewId: args.review_id })
+        const resolve = (decision: ResultReviewDecision) => commit(
+          () => host.engine.resolveResultReview(args.ticket_id, args.assignment_id, args.review_id, decision),
+          saved => {
+            const review = saved.assignments.find(item => item.id === args.assignment_id)?.resultReviews?.find(item => item.id === args.review_id)
+            const judged = review?.decision
+            if (!judged) throw new Error('无法核实本次验收结果。')
+            return { kind: 'review', ticketId: saved.id, assignmentId: args.assignment_id,
+              summary: judged.summary, outcome: judged.kind === 'accept' ? 'accepted' : 'continue', evidenceRef: review.evidenceRef,
+              targets: judged.kind === 'continue' ? judged.targetInstanceIds ?? (judged.targetInstanceId ? [judged.targetInstanceId] : undefined) : undefined }
+          })
         const reviewTarget = args.decision.kind === 'continue'
           ? (args.decision.target_instance_ids ?? args.decision.target_instance_id)
           : undefined
         if (args.decision.kind === 'accept' && !committed && host.prepareAcceptance)
           await host.prepareAcceptance(args.ticket_id, args.assignment_id, args.review_id)
+        if (args.decision.kind === 'accept' && !committed) {
+          signal.throwIfAborted()
+          const ticket = host.store.tickets.get(args.ticket_id), current = ticket?.assignments.at(-1)
+          if (ticket && current?.id === args.assignment_id && current.resultReviews?.at(-1)?.id === args.review_id) {
+            const stage = evaluateStage(ticket)
+            if (stage?.status === 'verified_waiting_user_confirm')
+              return { status: stage.status, reason: stage.message, ticket_id: ticket.id }
+            const reproduce = dynamicVerificationDecision(ticket)
+            if (reproduce) {
+              await host.prepareReview?.(ticket.id, reproduce.targetInstanceId, current.id, args.review_id, reproduce.rework)
+              signal.throwIfAborted()
+              // The async target check may overlap another refresh, including one that invalidates this candidate.
+              const updated = host.store.atomic(() => {
+                const latest = host.store.tickets.get(ticket.id), review = latest?.assignments.at(-1)?.resultReviews?.at(-1)
+                if (!latest || review?.id !== args.review_id || review.verificationRevision !== current.resultReviews?.at(-1)?.verificationRevision
+                  || JSON.stringify(dynamicVerificationDecision(latest)) !== JSON.stringify(reproduce))
+                  throw new Error('补测要求或候选版本已变化，请重新核对。')
+                return resolve(reproduce)
+              })
+              return { ...routed(host, { reason: reproduce.summary, ticketId: updated.id }), dynamicReviewRequest: stage?.dynamicReviewRequest }
+            }
+          }
+        }
         const rework = args.decision.kind === 'continue' ? reworkOf(args.decision.rework) : undefined
         if (args.decision.kind === 'continue' && !committed) await host.prepareReview?.(args.ticket_id, reviewTarget, args.assignment_id, args.review_id, rework)
         signal.throwIfAborted()
@@ -318,7 +412,7 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
           summary: args.decision.summary, instructions: args.decision.instructions, ...(rework && { rework }),
           ...(args.decision.target_instance_ids ? { targetInstanceIds: args.decision.target_instance_ids }
             : args.decision.target_instance_id ? { targetInstanceId: args.decision.target_instance_id } : {}) }
-        const updated = host.engine.resolveResultReview(args.ticket_id, args.assignment_id, args.review_id, decision)
+        const updated = resolve(decision)
         return { ...replyCapability(updated, host.store.triggers), ...routed(host, { reason: args.decision.kind === 'accept' ? 'Result accepted against the original goal' : 'Remaining work assigned under the original mandate', ticketId: updated.id }) }
       },
     }),

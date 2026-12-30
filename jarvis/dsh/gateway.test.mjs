@@ -12,6 +12,7 @@ import { observationInputs } from './rsi-evidence.mjs';
 import { JarvisRuntime } from './runtime.mjs';
 import { createJarvisHandler } from './index.mjs';
 import { currentInputSource, notificationText } from './gateway.mjs';
+import { materialDispatch, splitSiblingMatters } from './matter-control.mjs';
 // The Gateway package build is the public JS integration boundary for Jarvis.
 import { GatewayLedger, GatewayPump, GatewayService } from '../../lib/jarvis-gateway.js';
 import { createHash } from 'node:crypto';
@@ -60,6 +61,118 @@ function harness(t, options = {}) {
   return { runtime, ctx, calls, guards, registrations, directory, cleanup: fn => cleanups.push(fn),
     setService: value => { service = value; mount(); }, setResponder: value => { responder = value; } };
 }
+
+async function materialBatch(t) {
+  const h = harness(t);
+  const service = { identity: { deploymentId: 'group', principalId: 'owner' },
+    submit(input, origin) { h.calls.push({ input, origin }); return { status: 'denied' }; }, query() {} };
+  h.setService(service);
+  await h.runtime.ready();
+  const { store } = h.runtime;
+  const binding = store.sessionBinding(), ids = ['page', 'design'];
+  await mutateProject(store, { revision: 0, id: 'site', mode: 'sj', name: '首页', action: 'create' });
+  for (const id of ids) await mutateMatter(store, {
+    action: 'create', id, title: id, scope: '页面', acceptanceCriteria: '核对图片', targetMilestone: '交互 Demo',
+    revision: store.setting('projects-matters').revision, projectId: 'site',
+  });
+  const { revision, value } = store.setting('projects-matters');
+  for (const matter of value.matters) matter.conversationId = binding.conversationId;
+  store.save('projects-matters', revision, value);
+  const turn = { id: 'batch-source', ...binding, status: 'streaming', source: 'user', createdAt: new Date().toISOString(),
+    user: '这两个页面都必须复用原图，底部不得修改 logo.png', contextTagIds: ids.map(id => 'matter:' + id) };
+  const origin = { source: 'user', userMessageId: turn.id, text: turn.user, sessionId: binding.dshSessionId,
+    conversationId: binding.conversationId, generation: binding.generation };
+  return { ...h, ids, turn, origin, store, service };
+}
+
+test('real multi-matter chat records every mandatory clause for each selection before gateway submission', async t => {
+  const h = await materialBatch(t);
+  const { runtime, turn, store, ids } = h;
+  let result;
+  h.setResponder(async ({ tools, signal }) => {
+    result = await tools.get('jarvis_work_submit').execute({
+      operation: 'new', request: { quote: turn.user, summary: '调整页面' },
+    }, { signal });
+    return '请指定原件。';
+  });
+  await runtime.chat({ id: turn.id, text: turn.user, contextTagIds: turn.contextTagIds }, () => {}, new AbortController().signal);
+  assert.equal(store.turn(turn.id).status, 'complete', store.turn(turn.id).error);
+  assert.equal(result.status, 'denied');
+  assert.equal(result.code, 'ASSET_CLARIFICATION_REQUIRED');
+  assert.deepEqual(h.calls, []);
+  for (const id of ids) {
+    const rows = store.constraintsForMatter(id);
+    assert.deepEqual(rows.map(row => row.kind), ['must_reuse', 'must_not_touch']);
+    assert.deepEqual(rows[1].paths, ['logo.png']);
+    assert.ok(rows.every(row => row.userMessageId === turn.id && row.sourceMatterId === id));
+    assert.throws(() => store.grantAutonomy({ matterId: id, userMessageId: turn.id }), { status: 403 });
+    const workRef = 'JW-' + id;
+    assert.throws(() => store.prepareMaterialDispatch({ workRef, matterId: id,
+      conversationId: turn.conversationId }, { hostKey: runtime.materialHostKey }), { code: 'ASSET_CLARIFICATION_REQUIRED' });
+  }
+  assert.notEqual(store.constraintsForMatter(ids[0])[0].digest, store.constraintsForMatter(ids[1])[0].digest);
+});
+
+test('a protected batch cannot fall through to a rule-free ticket and each selected matter gets its own signed scope', async t => {
+  const { store, turn, origin, runtime, service, ids } = await materialBatch(t);
+  turn.user = origin.text = '这两个页面都不得修改 logo.png';
+  store.addTurn(turn);
+  assert.throws(() => materialDispatch(runtime, service, 'new', origin), /分别交办/);
+  for (const id of ids) {
+    const workRef = 'JW-' + id;
+    const envelope = store.prepareMaterialDispatch({ workRef, matterId: id, conversationId: origin.conversationId },
+      { hostKey: runtime.materialHostKey });
+    assert.equal(envelope.constraintsRequired, true);
+    assert.deepEqual(envelope.materialConstraints.map(rule => rule.matterId), [id]);
+    assert.ok(envelope.materialConstraints.every(rule => rule.workRef === workRef && /^[a-f0-9]{64}$/.test(rule.signature)));
+  }
+  // Simulate a pre-upgrade human message for which the old batch parser saved nothing.
+  const old = { ...turn, id: 'before-upgrade' };
+  store.db.prepare('INSERT INTO turns(id,value) VALUES(?,?)').run(old.id, JSON.stringify(old));
+  assert.throws(() => materialDispatch(runtime, service, 'new', { ...origin, userMessageId: old.id }), /尚未确认/);
+  const unselected = { ...old, id: 'no-selection', contextTagIds: [] };
+  store.addTurn(unselected);
+  assert.throws(() => materialDispatch(runtime, service, 'new', { ...origin, userMessageId: unselected.id }), { status: 403 });
+});
+
+test('batch validation rejects spoofed or stale selections as a whole and never grants autonomy', async t => {
+  const { store, turn, ids } = await materialBatch(t);
+  for (const invalid of [{ generation: 99 }, { dshSessionId: 'expired' }, { human: false }, { role: 'assistant' },
+    { createdAt: '2001-01-01T00:00:00Z' }, { contextTagIds: ['matter:page', 'matter:missing'] },
+    { selectedWorkRef: 'JW-other' }]) {
+    assert.throws(() => store.addTurn({ ...turn, ...invalid }), { status: 403 });
+    assert.equal(store.turn(turn.id), null);
+    for (const id of ids) assert.deepEqual(store.constraintsForMatter(id), []);
+  }
+  const { value, revision } = store.setting('projects-matters');
+  value.matters.find(item => item.id === 'design').conversationId = 'unrelated';
+  store.save('projects-matters', revision, value);
+  assert.throws(() => store.addTurn(turn), { status: 403 });
+  for (const id of ids) assert.deepEqual(store.constraintsForMatter(id), []);
+  value.matters.find(item => item.id === 'design').conversationId = turn.conversationId;
+  store.save('projects-matters', revision + 1, value);
+  store.addTurn({ ...turn, user: '开启自动推进。no_rewrite' });
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM matter_authorizations').get().n, 0);
+  for (const id of ids) assert.equal(store.constraintsForMatter(id)[0].kind, 'must_reuse');
+});
+
+test('new siblings receive the verified original turn restrictions in the split transaction, with no inherited consent', async t => {
+  const { runtime, store, turn, origin } = await materialBatch(t);
+  store.addTurn({ ...turn, contextTagIds: ['proj:site'] });
+  const input = { revision: store.setting('projects-matters').revision, projectId: 'site', requestId: 'split-originals',
+    milestones: [{ title: '看页面', targetMilestone: '交互 Demo' }, { title: '正式上线', targetMilestone: '更新生产' }] };
+  const split = () => splitSiblingMatters(runtime, input, { checkAccess: () => origin });
+  const result = await split();
+  assert.deepEqual(await split(), result);
+  assert.equal(result.matterIds.length, 2);
+  for (const id of result.matterIds) {
+    const rules = store.constraintsForMatter(id);
+    assert.deepEqual(rules.map(rule => rule.kind), ['must_reuse', 'must_not_touch']);
+    assert.ok(rules.every(rule => rule.sourceMatterId === id && rule.userMessageId === turn.id));
+    assert.equal(store.autonomyGrant(id), undefined);
+    assert.throws(() => store.assertOriginalsBound(id), { code: 'ASSET_CLARIFICATION_REQUIRED' });
+  }
+});
 
 async function notificationHarness(t, options = {}) {
   const h = harness(t, options);
@@ -451,12 +564,20 @@ test('autonomous recovery retains new receipt metadata after a lost acknowledgem
     scope: '修复布局', targetMilestone: '方案设计', acceptanceCriteria: '交付设计方案' });
   extractAndApplyMatterUpdate(store, { conversationId, contextTags: [{ kind: 'matter', matterId: 'formal' }],
     gatewayReceipts: [{ operation: 'new', workRef }] });
+  const confirmation = { id: 'formal-confirm', conversationId, generation, dshSessionId: sessionId,
+    user: '开启自动推进', source: 'user', role: 'user', contextTagIds: ['matter:formal'], status: 'streaming',
+    createdAt: new Date().toISOString() };
+  store.addTurn(confirmation);
+  store.updateTurn({ ...confirmation, status: 'complete' });
+  assert.equal(store.autonomyGrant('formal').valid, true);
   h.add({ workRef, kind: 'failure' });
   const delivery = ledger.reserve(conversationId, generation, sessionId);
   const { matter, revision } = gateway.canBackgroundAutonomy(delivery);
-  const origin = { conversationId, generation, sessionId, userMessageId: 'auto-reservation', selectedWorkRef: workRef,
+  const origin = { conversationId, generation, sessionId, source: 'background', selectedWorkRef: workRef,
+    userMessageId: `matter-autonomy:${matter.id}:${delivery.batchId}`, text: '继续', at: new Date().toISOString(),
+    userContext: { involvement: 'auto' },
     autonomy: { operation: 'new', batchId: delivery.batchId, matterId: matter.id, revision,
-      grantId: matter.autonomyGrant.id, ordinal: 1, workRef } };
+      grantId: matter.autonomyGrant.id, scopeHash: matter.autonomyGrant.scopeHash, ordinal: 1, workRef } };
   const metadata = { matterTitle: '继续修复按钮布局', projectId: 'ttjf', workKind: 'task' };
   const command = { operation: 'new', request: { quote: '继续', summary: '继续处理' } };
   let submissions = 0;
@@ -475,6 +596,7 @@ test('autonomous recovery retains new receipt metadata after a lost acknowledgem
     const result = await gateway.submitAutonomous(service, command, origin, active, runtime.captureLease(), metadata);
     assert.equal(result.status, 'unavailable');
   } finally { runtime.active = null; }
+  assert.equal(JSON.parse(store.db.prepare('SELECT value FROM autonomy_pending').get().value).origin.human, false);
   assert.equal(await gateway.recoverAutonomy(), true);
   assert.equal(await gateway.recoverAutonomy(), false);
   assert.equal(submissions, 1);
@@ -483,6 +605,7 @@ test('autonomous recovery retains new receipt metadata after a lost acknowledgem
   for (const [key, value] of Object.entries(metadata)) assert.equal(autonomyReceipts[0][key], value);
   assert.equal(getMatterById(store, matter.id).matter.activeWorkRef, 'JW-next');
   assert.equal(getMatterById(store, matter.id).matter.autoContinueCount, 1);
+  assert.equal(store.autonomyGrant(matter.id).remaining, 3);
 });
 
 test('a daily user can look up organizational ownership with a saved custom role and disconnected Gateway', async t => {
@@ -1335,7 +1458,7 @@ test('viewTurns attaches more than 20 verified artifacts only to the latest turn
   const viewed = h.runtime.gateway.viewTurns([
     { id: 't1', role: 'user', user: '开始任务', assistant: '已入队', status: 'complete', gatewayReceipts: [{ workRef: 'JW-root-task', commandId: 'cmd-1', status: 'queued' }] },
     { id: 't2', role: 'user', user: '继续', assistant: '已追问', status: 'complete', workRefs: [{ workRef: 'JW-root-task' }] },
-    { id: 'notification:t3', role: 'assistant', source: 'gateway', assistant: '已完成并等待拍板', status: 'complete', workRefs: [{ workRef: 'JW-root-task', questionId: 'q1' }] },
+    { id: 'notification:t3', role: 'assistant', source: 'gateway', assistant: '已完成，等待你确认', status: 'complete', workRefs: [{ workRef: 'JW-root-task', questionId: 'q1' }] },
   ], new Map([['JW-root-task', 'q1']]));
 
   assert.equal(viewed[0].artifacts, undefined);
@@ -1774,7 +1897,8 @@ test('an unanswered question supersedes the old failure and reaches the user onc
   assert.ok(!sent[0].includes(h.assignment.report.summary));
   const notices = h.runtime.notifications().items;
   assert.equal(notices.length, 1);
-  assert.deepEqual(notices[0].turn.workRefs, [{ workRef: h.workRef, questionId: 'choose', inactive: false }]);
+  assert.deepEqual(notices[0].turn.matterIds, ['verification']);
+  assert.deepEqual(notices[0].turn.workRefs, [{ workRef: h.workRef, questionId: 'choose', inactive: false, matterIds: ['verification'] }]);
   assert.equal(h.reserve(), undefined);
 });
 
@@ -1802,8 +1926,15 @@ test('an obsolete report cannot spend an autonomous continuation or reserve a ma
   h.assignment.report = { state: 'progress', summary: '正在处理', at: h.ticket.updatedAt };
   let submits = 0;
   h.service.submitAutonomous = () => { submits++; };
-  const response = await h.gateway.submitAutonomous(h.service, { request: { summary: '继续检查' } },
-    { autonomy: { matterId: 'verification', batchId: delivery.batchId } }, { delivery }, h.runtime.captureLease());
+  const review = t.mock.method(h.service, 'reviewFailures');
+  const { conversationId, generation, dshSessionId: sessionId } = h.binding;
+  const origin = { conversationId, generation, sessionId, source: 'background', selectedWorkRef: h.workRef,
+    userMessageId: 'matter-autonomy:verification:' + delivery.batchId,
+    autonomy: { matterId: 'verification', batchId: delivery.batchId, grantId: 'grant-123', operation: 'new',
+      workRef: h.workRef, scopeHash: '1'.repeat(64), ordinal: 1, revision: 1 } };
+  const response = await h.gateway.submitAutonomous(h.service, { operation: 'new', request: { summary: '继续检查' } },
+    origin, { kind: 'background', delivery }, h.runtime.captureLease());
+  assert.equal(review.mock.callCount(), 1);
   assert.equal(response.status, 'denied');
   assert.equal(submits, 0);
   assert.equal(h.store.db.prepare('SELECT COUNT(*) AS count FROM autonomy_pending').get().count, 0);

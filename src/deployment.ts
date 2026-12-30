@@ -39,7 +39,7 @@ const MOVED: Record<string, string> = {
 /** Read machine settings and reject unknown configuration keys (naming where deprecated keys moved). */
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
-  if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
+  if (unknown.length) throw new Error(`以下设置在这里不生效，请按 docs/006-deployment.md 调整。\nConfiguration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')};`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
   return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
@@ -47,7 +47,9 @@ export function machineOf(config: DeploymentConfig): Machine {
 export const GithubAccountsSchema = z.object({
   repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
   cli: z.string().trim().default(''),
+  accessMode: z.enum(['write', 'read-only']).optional(),
 })
+export type GithubAccessMode = NonNullable<z.infer<typeof GithubAccountsSchema>['accessMode']>
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
 export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
@@ -95,17 +97,20 @@ export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd
 }
 
 const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/), id: z.number().int().positive() })
-const RepositoryAccess = z.object({ name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/), push: z.boolean().nullable() })
+const RepositoryAccess = z.object({ name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+  push: z.boolean().nullish(), pull: z.boolean().nullish() })
 function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   let value: unknown
   try { value = JSON.parse(text) } catch { return undefined /* Non-JSON output; the caller surfaces the setup failure. */ }
   const result = schema.safeParse(value)
   return result.success ? result.data : undefined
 }
-/** Verify the agent's GitHub CLI identity and push access to the configured repository. */
-export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? '', allowLocal = false): Promise<Deployment> {
+/** Only a local organization or an explicit host call can request a read-only probe. */
+export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? '',
+  allowLocal = false, accessMode?: GithubAccessMode): Promise<Deployment> {
   const { stateDir } = machine
   const accounts = GithubAccountsSchema.parse(github ?? {})
+  const readOnly = (accessMode ?? (allowLocal ? accounts.accessMode : 'write')) === 'read-only'
   const remote = accounts.repository
   // Local organizations do not need a repository or an account. A partially configured
   // GitHub connection still reports its original setup error instead of being ignored.
@@ -119,7 +124,8 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   // interpret them in the original order to preserve setup's error priority.
   const [identity, repositoryAccess] = await Promise.allSettled([
     probe([cli, 'api', 'user']),
-    probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}']),
+    probe([cli, 'api', `repos/${remote}`, '--jq', readOnly
+      ? '{name: .full_name, pull: .permissions.pull}' : '{name: .full_name, push: .permissions.push}']),
   ])
   if (identity.status === 'rejected') throw new SetupError('agentCliSignedOut', { output: reason(identity.reason) })
   const agent = parsed(GithubUser, identity.value)
@@ -127,9 +133,11 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   // Use the canonical repository name returned by GitHub so renamed repositories match incoming notifications.
   if (repositoryAccess.status === 'rejected') throw new SetupError('repositoryUnreadable', { account: agent.login, repository: remote, output: reason(repositoryAccess.reason) })
   const access = parsed(RepositoryAccess, repositoryAccess.value)
-  if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
+  if (!access || (readOnly ? access.pull : access.push) === undefined) throw new SetupError('repositoryUnreported', { repository: remote })
   const repository = access.name
-  if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
+  if (readOnly) {
+    if (access.pull !== true) throw new SetupError('repositoryUnreadable', { account: agent.login, repository })
+  } else if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
   return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
 }
 

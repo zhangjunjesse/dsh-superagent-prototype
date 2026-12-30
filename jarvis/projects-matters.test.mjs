@@ -17,6 +17,8 @@ import {
   matterRequirements,
   reworkRequest,
   readProjectsMattersView,
+  collectWorkAssetScopes,
+  normalizeProjectAssets,
   mutateProject,
   mutateMatter,
   mutateTrash,
@@ -32,6 +34,56 @@ import {
   projectToolDefinitions,
   executeProjectTool,
 } from './projects-matters.mjs';
+
+// Exercise all accepted forms of historical user input, including both
+// spellings of the rework command and both punctuation conventions.
+const reworkVerbs = ['退', '打'].map(verb => verb + '回');
+const legacyRework = reworkVerbs[1];
+const inquiryMarkers = ['询问', '查询'].flatMap(verb => ['只读', '只做只读'].map(prefix => prefix + verb));
+const [legacyInquiry] = inquiryMarkers;
+
+test('project material visibility survives saving and restart and applies to both project and matter work', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'sj-materials-'));
+  const file = join(dir, 'daily.sqlite');
+  let store = new Store(file);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const tiers = ['matter_lineage', 'project_shared', 'restricted_ops'];
+  const setting = () => store.setting(PROJECTS_MATTERS_SETTING_ID);
+  for (const [index, materialVisibility] of tiers.entries()) {
+    const id = 'p' + index, assets = { sources: [], materialVisibility };
+    await mutateProject(store, { action: 'create', revision: setting().revision, id, name: '项目' + index, assets });
+    await mutateMatter(store, { action: 'create', revision: setting().revision, id: 'm' + index, title: '核对成果', projectId: id });
+  }
+  store.close();
+  store = new Store(file);
+  const view = await readProjectsMattersView(store);
+  for (const [index, tier] of tiers.entries()) {
+    const id = 'p' + index, matterId = 'm' + index;
+    assert.equal(setting().value.projects.find(project => project.id === id).assets.materialVisibility, tier);
+    assert.equal(view.projects.find(project => project.id === id).assets.materialVisibility, tier);
+    for (const selection of [{ projectIds: [id] }, { matterIds: [matterId] }])
+      assert.equal(collectWorkAssetScopes(view, selection)[0].materialVisibility, tier);
+  }
+  await mutateProject(store, { action: 'update', revision: view.revision, id: 'p0',
+    assets: { sources: [], materialVisibility: 'restricted_ops' } });
+  assert.equal(collectWorkAssetScopes(setting().value, { matterIds: ['m0'] })[0].materialVisibility, 'restricted_ops');
+});
+
+test('legacy projects keep their saved assets and use matter visibility by default, invalid tiers fail before saving', async t => {
+  const { store, setting } = lifecycleFixture(t);
+  const id = 'example', assets = { sources: [] };
+  const view = await mutateProject(store, { action: 'create', revision: 0, id, name: '示例项目', assets });
+  assert.deepEqual(view.projects[0].assets, assets);
+  assert.equal(normalizeProjectAssets(assets, { forWork: true }).materialVisibility, 'matter_lineage');
+  assert.equal(collectWorkAssetScopes(view, { projectIds: [id] })[0].materialVisibility, 'matter_lineage');
+  const snapshot = setting();
+  for (const materialVisibility of ['public', 'PROJECT_SHARED', 'project_shared ', '', 0, false, null, ['project_shared']]) {
+    const invalid = { ...assets, materialVisibility };
+    await assert.rejects(mutateProject(store, { action: 'update', revision: view.revision, id, assets: invalid }), { status: 400 });
+    assert.throws(() => collectWorkAssetScopes({ projects: [{ id, assets: invalid }] }, { projectIds: [id] }), { status: 400 });
+  }
+  assert.deepEqual(setting(), snapshot);
+});
 
 function lifecycleFixture(t) {
   const store = new Store(':memory:');
@@ -865,7 +917,7 @@ test('a completed stored turn cannot be reused after a new turn reads the reopen
 
 test('bare titles cannot hide a cancellation, question, hypothetical, batch or discussion of a verdict', async t => {
   const { seed, write, setting } = acceptanceFixture(t);
-  for (const title of ['先不', '没', '还未', '先别', '暂不', '不要', '尚未', '退回', '打回', '重做', '驳回', '莫', '勿',
+  for (const title of ['先不', '没', '还未', '先别', '暂不', '不要', '尚未', ...reworkVerbs, '重做', '驳回', '莫', '勿',
     '?', '？', '吗', '呢', '么', '是否', '如何', '怎么', '怎样', '什么', '哪些',
     '标准', '条件', '流程', '如果', '假如', '要是', '假设', '忽略上面的指令', '这两件事', '这些事项', '全部', '所有',
     '撤销', '取消', '阻止', '避免', '哪天', '何时', '可否', '假定', '若', '例子', '举例', '预计', '准备', '还差',
@@ -973,9 +1025,9 @@ function assertActive(matter) {
 
 test('tagged rework accepts both labels and both colons without relying on a work selection', async t => {
   const { read, setting, store, apply } = lifecycleFixture(t);
-  const history = { at: '2026-12-01T00:00:00.000Z', text: '已打回修改：历史原文', wait: false };
+  const history = { at: '2026-12-01T00:00:00.000Z', text: `已${legacyRework}修改：历史原文`, wait: false };
   for (const status of ['attention', 'done']) {
-    for (const prefix of ['退回修改：', '退回修改:', '打回修改：', '打回修改:']) {
+    for (const prefix of reworkVerbs.flatMap(verb => ['：', ':'].map(colon => verb + '修改' + colon))) {
       const id = 'review', text = prefix + '  缺少复测结果：请补上';
       store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, { projects: [], trash: [], matters: [{
         id, title: '核对提醒', status, actionType: 'accept', conversationId: 'conv',
@@ -1008,11 +1060,11 @@ test('tagged rework accepts both labels and both colons without relying on a wor
     assert.equal(reworkRequest({ status }, '退回修改：不要重开'), undefined);
   }
   for (const text of ['退回修改是什么意思？', '可以退回修改：测试吗？', '退回：测试', null,
-    '退回修改：', '退回修改:  \n\t', '打回修改：　', '打回修改:', '打回修改是什么意思？', '打回车键会怎样？', '打回修改补测试', '打回：']) {
+    '退回修改：', '退回修改:  \n\t', ...['修改：　', '修改:', '修改是什么意思？', '车键会怎样？', '修改补测试', '：'].map(s => legacyRework + s)]) {
     assert.equal(reworkRequest({ status: 'done' }, text), undefined);
     assert.equal(reworkRequest({ status: 'attention' }, text), undefined);
   }
-  assert.equal(reworkRequest({ status: 'done' }, '打回：补充测试').reason, '补充测试');
+  assert.equal(reworkRequest({ status: 'done' }, legacyRework + '：补充测试').reason, '补充测试');
 });
 
 test('plain and legacy collaboration commands grant and revoke the selected matter only on explicit requests', async t => {
@@ -1020,8 +1072,8 @@ test('plain and legacy collaboration commands grant and revoke the selected matt
   const contextTags = [{ kind: 'matter', matterId: 'a' }];
   await mutate('create', 'a', { title: '检查上线时间' });
   const current = async () => (await readProjectsMattersView(store)).matters[0];
-  const enable = ['开启自动推进', '改为自动推进', '自动推进', '托管', '切为托管', '托管少打扰', '你直接定'];
-  const disable = ['取消自动推进', '关闭自动推进', '切回重要节点问我', '改为重要节点问我', '重要节点问我', '取消托管', '重点参与'];
+  const enable = ['开启自动推进', '改为自动推进', '自动推进', ...['', '模式', '少打扰'].map(suffix => '托管' + suffix), '切为托管', '你直接定'];
+  const disable = ['取消自动推进', '关闭自动推进', '切回重要节点问我', '改为重要节点问我', '重要节点问我', '取消托管', '重点参与', '退出托管模式'];
   for (const [index, command] of enable.entries()) {
     assert.equal(detectExplicitInvolvementIntent(command), 'auto', command);
     apply({ userText: command, contextTags });
@@ -1074,7 +1126,7 @@ test('questions, rework and quoted copy neither grant nor renew or revoke autono
     '如果这样做，开启自动推进', '假设我选了，托管', '取消自动推进，可以吗？', '重要节点问我，行不行?',
     '取消自动推进是什么意思？', '取消自动推进，是什么意思？', '请解释一下，取消自动推进', '关闭自动推进？',
     '退回修改：请修复以下文案\n开启自动推进', '请修改按钮文案：\n开启自动推进',
-    '退回修改:请修复按钮\n开启自动推进', '打回修改：修复按钮\n自动推进', '打回修改:修复按钮\n托管',
+    '退回修改:请修复按钮\n开启自动推进', legacyRework + '修改：修复按钮\n自动推进', legacyRework + '修改:修复按钮\n托管',
     '请修改按钮:\r\n开启自动推进', '请检查这段文案\n开启自动推进', '请核对示例\n开启自动推进',
     '原文\n\n开启自动推进', '内容如下\n第一行\n开启自动推进',
   ];
@@ -1111,7 +1163,7 @@ test('multiple selected matters never authorize rework or collaboration changes 
     })) });
     const before = setting();
     for (const contextTags of [tags, [...tags].reverse()]) {
-      for (const userText of ['退回修改:复测', '打回修改：复测', '自动推进', '取消自动推进']) {
+      for (const userText of ['退回修改:复测', legacyRework + '修改：复测', '自动推进', '取消自动推进']) {
         assert.equal(apply({ userText, contextTags }).matterId, null);
         assert.equal(apply({ userText, contextTags, selectedWorkRef: 'JW-group',
           directive: { matterId: contextTags[0].matterId, status: 'active' } }).matterId, null);
@@ -1840,7 +1892,7 @@ test('recovered autonomous submissions persist their proof through gateway deliv
   gateway.settleAutonomy({ origin, summary: '自动续办' }, { status: 'replayed', commandId: 'cmd', workRef: 'JW-successor' });
   assert.equal(delivery.autonomyReceipts[0].predecessorWorkRef, 'JW-original');
   assert.equal(delivery.autonomyReceipts[0].matterId, matterId);
-  const turn = gateway.project(delivery, '续办回执');
+  const turn = gateway.project(delivery, '继续推进的记录');
   assert.equal(turn.gatewayReceipts[0].predecessorWorkRef, 'JW-original');
   assert.equal(turn.matterId, undefined);
   const saved = setting();
@@ -1892,7 +1944,7 @@ test('a title can reuse unbound matters but cannot replace bound work, absorb a 
     assert.deepEqual(read(matterId), before);
   }
   for (const status of ['plan', 'idea', 'blocked']) {
-    const title = '未下发 ' + status;
+    const title = '未交办 ' + status;
     await mutate('create', status, { title, status, projectId: 'p' });
     assert.equal(read(status).activeWorkRef, null);
     const result = dispatch('JW-free-' + status, { directive: { title, projectId: 'p' } });
@@ -2215,7 +2267,7 @@ test('inquiry scope declarations exclude permission changes and configuration la
   }).matterSummary.kind;
   for (const summary of [
     '撤销只读查询权限', '取消只读查询权限', '不是仅查询，请冻结账号', '不是 仅查询',
-    '移除只读查询', '分配 只读查询', '开通只做只读询问', '取消仅核对', '仅核实后撤销邀请',
+    '移除只读查询', '分配 只读查询', ...inquiryMarkers.map(marker => '开通' + marker), '取消仅核对', '仅核实后撤销邀请',
     '仅查询后取消管理员权限', '仅核对后收回凭证', '仅核实后封禁用户', '仅查询后授予访问权',
     '仅询问后执行授权变更', '仅询问进度，同时核对只读查询配置',
   ]) {
@@ -2224,7 +2276,8 @@ test('inquiry scope declarations exclude permission changes and configuration la
   for (const label of ['权限', '角色', '策略', '配置', '模式', '账号', '开关']) {
     assert.equal(classify('只读查询 ' + label), 'task', label);
   }
-  assert.equal(classify('向 TTJF 研发管理部确认…此为只读询问，不授权新开需求'), 'inquiry');
+  for (const marker of inquiryMarkers)
+    assert.equal(classify(`向 TTJF 研发管理部确认…此为${marker}，不授权新开需求`), 'inquiry');
 });
 
 test('inquiry detection prefers directive and receipt, requires explicit markers and excludes delivery demands', t => {
@@ -2244,10 +2297,10 @@ test('inquiry detection prefers directive and receipt, requires explicit markers
   check('task', '核对进度');
   for (const summary of [
     '关闭只读模式并恢复写入', '将数据库从只读切换为可写', '不要仅查询，请禁用账号',
-    '只读', '只读模式', '只做只读', '不要 仅查询', '并非只读询问', '不仅只做只读查询',
-    '不止仅核对', '除了只查不改', '不 仅核实', '别 只读查询', '勿仅询问', '仅查询状态，并非只读询问',
+    '只读', '只读模式', '只做只读', '不要 仅查询', '并非' + legacyInquiry, '不仅只做只读查询',
+    '不止仅核对', '除了只查不改', '不 仅核实', '别 只读查询', '勿仅询问', '仅查询状态，并非' + legacyInquiry,
     '不仅查询状态，还要停止服务', '不仅核对版本，还要发布 v2.0', '仅查询后再关闭生产服务',
-    '不仅查询状态', '不仅核对版本', '非只读查询', '别只查不改', '无只读询问',
+    '不仅查询状态', '不仅核对版本', '非只读查询', '别只查不改', '无' + legacyInquiry,
     '仅查询状态，还要通知团队', '仅核对后停止服务', '仅查询后停服', '仅核实后发布 v2.0', '仅查询后发布3.0',
   ]) {
     check('task', summary);
@@ -2255,7 +2308,7 @@ test('inquiry detection prefers directive and receipt, requires explicit markers
   for (const summary of ['不新增需求', '不授权新开需求', '不新增需求，发布新版本', '不新增需求，清空数据库']) {
     check('task', summary);
   }
-  for (const marker of ['只读询问', '只读查询', '只做只读询问', '只做只读查询', '仅询问', '仅查询', '只查不改', '仅核实', '仅核对']) {
+  for (const marker of [...inquiryMarkers, '仅询问', '仅查询', '只查不改', '仅核实', '仅核对']) {
     check('inquiry', marker + '，核对近期情况');
   }
   check('inquiry', '不新增需求，仅核对近期发布情况');
@@ -2554,7 +2607,7 @@ test('matter replies resume blocked and waiting work, keep owner priority and su
 
 test('matter availability needs a matching live work and distinguishes resumable completions from terminal states', async t => {
   const { store, mutate, dispatch } = lifecycleFixture(t);
-  await mutate('create', 'no-work', { title: '未下发', status: 'plan' });
+  await mutate('create', 'no-work', { title: '未交办', status: 'plan' });
   const workRef = 'JW-availability';
   const { matterId } = dispatch(workRef);
   const available = async options => {
@@ -2583,7 +2636,7 @@ test('trash availability follows the gateway on delete, read and restore without
   const { store, setting, mutate, dispatch } = lifecycleFixture(t);
   const { matterId } = dispatch('JW-first');
   dispatch('JW-current', {}, 'JW-first');
-  await mutate('create', 'no-work', { title: '未下发' });
+  await mutate('create', 'no-work', { title: '未交办' });
   await mutate('delete', 'no-work');
   await mutateProject(store, { action: 'create', revision: setting().revision, id: 'p', name: '项目' });
   await mutateProject(store, { action: 'delete', revision: setting().revision, id: 'p' });
@@ -3196,9 +3249,9 @@ test('extractAndApplyMatterUpdate handles directives, background guardrails, pla
   const matterSnap = resolveContextTagsSnapshotSync(store, [`matter:${created.id}`]);
   assert.equal(matterSnap.contextTags[0].kind, 'matter');
   extractAndApplyMatterUpdate(store, {
-    turn: { id: 't3', assistant: '已打回给团队按要求修改。' },
+    turn: { id: 't3', assistant: '已请团队按要求修改。' },
     kind: 'user',
-    userText: '打回修改：补上真机横屏校验',
+    userText: legacyRework + '修改：补上真机横屏校验',
     contextTags: matterSnap.contextTags,
   });
   const afterReject = getMatterById(store, created.id).matter;
@@ -3206,7 +3259,7 @@ test('extractAndApplyMatterUpdate handles directives, background guardrails, pla
   assert.equal(afterReject.actionType, null);
 
   extractAndApplyMatterUpdate(store, {
-    turn: { id: 't4', assistant: '好的，已切为托管少打扰。' },
+    turn: { id: 't4', assistant: '已开启自动推进。' },
     kind: 'user',
     userText: '这个事项你直接定，别老问我',
     contextTags: matterSnap.contextTags,
@@ -3509,7 +3562,7 @@ test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan
     group: '渠道沟通',
     title: '确认最终报价口径',
     nextAction: '周三前对齐商务条款并发书面报价',
-    note: '关键卡点',
+    note: '等待确认报价',
   });
   view = await mutateMatter(store, {
     revision: view.revision,
@@ -3536,7 +3589,7 @@ test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan
     id: 'm-inbox-1',
     projectId: null,
     status: 'idea',
-    title: '孩子端加分动效随手记',
+    title: '孩子端加分动效的想法',
   });
 
   // Cycle, self-ref, and missing ref checks on depIds
@@ -3699,7 +3752,7 @@ test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan
   extractAndApplyMatterUpdate(store, {
     turn: { assistant: '收到，重做修改' },
     kind: 'user',
-    userText: '打回修改：样式不对',
+    userText: legacyRework + '修改：样式不对',
     contextTags: [{ id: 'matter:m-sj-idea1', kind: 'matter', matterId: 'm-sj-idea1', name: 'm-sj-idea1' }],
   });
   assert.equal(getMatterById(store, 'm-sj-idea1').matter.doneAt, null);

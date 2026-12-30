@@ -5,7 +5,8 @@ import { dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { UserError } from '../config.mjs';
 import { redact, redactText } from './redact.mjs';
-import { reviewFailure } from './correlation.mjs';
+import { attributedRefs, eventAttribution, operationAttribution, reviewFailure, verifiedDelivery } from './correlation.mjs';
+import { notificationText } from '../dsh/gateway.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 // Native live events and their persisted JSON may have different object key order.
@@ -174,7 +175,8 @@ export function parseQuery(parameters) {
 
 const usageGroups = ['request','session','work','ticket','stage','step'];
 const stageNames = { jarvis:'日常对话', router:'任务分派', worker:'任务执行', compaction:'上下文压缩' };
-const usageFilters = ['organization','role','level','q','trace','sessionId','historyId','workRef','ticketId'];
+const allocationKinds=['exclusive','shared','unattributed','unverified'];
+const usageFilters = ['organization','role','level','q','trace','sessionId','historyId','workRef','ticketId','allocation'];
 const usageParameters = new Set([...usageFilters,'groupBy','sort','stage','minTokens','turn','step','limit','cursor']);
 
 function validCursorKey(value,kind) {
@@ -215,6 +217,7 @@ export function parseUsageQuery(parameters) {
     limit: integer('limit',50) };
   for (const name of usageFilters) query[name] = input.get(name);
   if (!usageGroups.includes(query.groupBy) || !['tokens_desc','recent'].includes(query.sort) ||
+      query.allocation && !allocationKinds.includes(query.allocation) ||
       query.stage && !Object.hasOwn(stageNames,query.stage) ||
       query.level && !['debug','info','warn','error'].includes(query.level))
     throw new UserError('用量筛选条件有误，请检查后重试');
@@ -303,7 +306,7 @@ function routerReviewReader(db, indexed=false) {
       }
       const {match,ids}=cache.get(id);
       for (const proof of ids) dependencies.add(proof);
-      if(match){links.push(match.link);verified.push(match);}else gaps.add('unverified-review');
+      if(match){links.push(match.link);verified.push({...match,relayId:id});}else gaps.add('unverified-review');
     }
     return {links,verified,gaps:[...gaps],dependencies};
   };
@@ -890,6 +893,96 @@ function displayedEntry(row, closures) {
   return row?.ignored ? { ...row, title: alreadyEnded } : row;
 }
 
+// Classify only the failing operation. An unrelated successful call (even
+// on the same trace) cannot erase a failure or make it an execution span.
+export function classifyOperationError(error, subsequent=[]) {
+  const refs=error.refs??{},at=Date.parse(error.at);
+  const org=error.organizationId??error.org;
+  const ticket=refs.ticketId,session=refs.sessionId;
+  const attention=row=>row.refs?.waitingHuman===true || row.refs?.status==='waiting_human' ||
+    row.record?.attention && !row.record.attention.answeredBy && !row.record.ended;
+  let waiting=attention(error),superseded=false;
+  if (error.unverified || error.detailCorrupt || refs.detailOmitted || refs.timeBasis==='observed-fallback')
+    return 'unresolved';
+  for (const row of subsequent) {
+    const r=row.refs??{},record=row.record,data=row.data??{};
+    if (!org || (row.organizationId??row.org)!==org || row.detailCorrupt || r.detailOmitted ||
+        r.timeBasis?.startsWith?.('observed') || row.level==='error' || row.unverified)continue;
+    const sameTicket=nonempty(ticket) && r.ticketId===ticket;
+    const sameSession=nonempty(session) && session===r.sessionId && refs.historyId===r.historyId &&
+      error.role===row.role && (refs.ticketId??null)===(r.ticketId??null) &&
+      (refs.assignmentId??null)===(r.assignmentId??null) && (refs.delegationId??null)===(r.delegationId??null);
+    const sameTurn=sameSession && count(refs.nativeTurn)!==null && refs.nativeTurn===r.nativeTurn;
+    const later=sameSession && count(refs.sessionSeq)!==null && count(r.sessionSeq)!==null
+      ? r.sessionSeq>refs.sessionSeq : Date.parse(record?.ended?.at??row.at)>at;
+    if(!later || !sameTurn && !sameTicket)continue;
+    if(row.event==='core/ticket/snapshot' && sameTicket && (!record?.id || record.id===ticket)){
+      waiting=attention(row);
+      if(record?.cancellation || record?.error || waiting)continue;
+      const completed=timelineOutcome(record?.ended?.outcome??record?.status??r.status)==='completed';
+      const last=Array.isArray(record?.assignments) && record.assignments.at(-1);
+      if(completed && !last?.report?.error && !['failed','blocked'].includes(last?.report?.state)) {
+        if(refs.assignmentId && (last?.id??r.assignmentId)===refs.assignmentId && !refs.fatal &&
+            ['tool/result','step/end','step/start'].includes(error.event))return 'recovered';
+        superseded=true;
+      }
+      if(refs.assignmentId && last?.id && last.id!==refs.assignmentId &&
+          ['running','completed'].includes(last.state))superseded=true;
+      continue;
+    }
+    if (!sameTurn || row.level!=='info' || nativeFailure(data) || failedStatus(data) ||
+        data.interrupted || timelineFatal(data) || refs.fatal)continue;
+    if(row.event==='tool/result' && error.event==='tool/result' && row.pairedCall &&
+        Date.parse(row.pairedCall.at)>at && row.pairedCall.organization_id===org && row.pairedCall.role===error.role &&
+        (nonempty(refs.toolName) && row.pairedCall.toolName===refs.toolName || refs.callId && r.retryOf===refs.callId))
+      return 'recovered';
+    if(row.event==='assistant/message' && error.event==='assistant/attempt' &&
+        row.data?.message?.source?.kind==='model' && !['error','interrupted','aborted'].includes(r.modelUsage?.outcome) &&
+        (refs.modelUsage?.step==null || refs.modelUsage.step===r.modelUsage?.step))return 'recovered';
+    if(row.event==='turn/end' && data.reason?.kind==='stop' && !['tool/result','step/end','step/start'].includes(error.event))
+      superseded=true;
+  }
+  return waiting?'awaiting_human':superseded?'superseded':'unresolved';
+}
+
+function errorReader(store) {
+  const db=store.db;
+  const fields='SELECT id,organization_id,role,at,event,level,refs,detail FROM entries';
+  const byId=db.prepare(fields+' WHERE id=?');
+  const ticket=db.prepare(fields+` WHERE organization_id=? AND json_extract(refs,'$.ticketId')=?
+    AND event='core/ticket/snapshot' ORDER BY at,id`);
+  const turn=db.prepare(fields+` WHERE event IN (${outcomeEvents}) AND organization_id=?
+    AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
+    AND json_extract(refs,'$.historyId') IS ? AND event IN ('turn/end','assistant/message','tool/result')`);
+  const read=row=>{
+    const detail=parseDetail(row.detail),data=detail.sessionEvent?.data;
+    const refs=JSON.parse(row.refs);
+    const proof=store.attribution(row.organization_id,row.role,refs);
+    return {id:row.id,event:row.event,at:row.at,organizationId:row.organization_id,role:row.role,level:row.level,
+      refs:attributedRefs(refs,proof?.attribution),data,record:detail.record,detailCorrupt:!!(detail.corrupt||detail.omitted),
+      native:detail.sessionEvent};
+  };
+  return id=>{
+    const error=read(byId.get(id)),refs=error.refs;
+    const rows=[];
+    if(nonempty(refs.ticketId))
+      for(const row of ticket.iterate(error.organizationId,refs.ticketId))rows.push(read(row));
+    if(nonempty(refs.sessionId) && count(refs.nativeTurn)!==null)
+      for(const row of turn.iterate(error.organizationId,refs.sessionId,refs.nativeTurn,refs.historyId??null)){
+        if(row.level!=='info' || row.event==='tool/result' && error.event!=='tool/result')continue;
+        const next=read(row);
+        if(row.event==='tool/result'){
+          const evidence={event:row.event,refs:next.refs,tool:next.refs.toolName,level:row.level};
+          timelineEvidence(evidence,null,{sessionEvent:next.native});
+          if(evidence.unverified || evidence.error || evidence.blocked || evidence.badResult)continue;
+          next.pairedCall=store.pairedCall(next.refs,next.native,next.id);
+        }
+        rows.push(next);
+      }
+    return classifyOperationError(error,rows);
+  };
+}
+
 const tokenFields=['inputTokens','cacheReadTokens','cacheWriteTokens','outputTokens','totalTokens','reasoningTokens'];
 const optionalCounters = ['cacheReadTokens','cacheWriteTokens','reasoningTokens'];
 const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
@@ -1078,10 +1171,281 @@ function historyReader(db) {
   return {roots,owner:(history,seq)=>active?.get(history,history,seq)?.history??history};
 }
 
-// Both the offline audit and the materialized index must evaluate the very
-// same snapshot, including forward replacement links and late review proofs.
-// Keep the memoized decisions local to one page / indexing transaction.
+// The archive remains immutable. Recompute only the derived input ranges,
+// then invalidate their affected request identities in the same transaction.
+const replaySources="'user/message','turn/start','instance/router/request/snapshot','instance/native-delivery/snapshot','gateway/command/snapshot',"+
+  "'gateway/deliveries/snapshot','core/ticket/snapshot','core/trigger/snapshot','instance/process-delegation/out/snapshot','instance/process-delegation/in/snapshot'";
+function initializeAttribution(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS attribution_ranges(
+    org TEXT,role TEXT,session TEXT,history TEXT,turn INTEGER,first_seq INTEGER,last_seq INTEGER,
+    trace TEXT,envelope TEXT NOT NULL,PRIMARY KEY(org,role,session,history,turn,first_seq)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS attribution_trace ON attribution_ranges(trace);
+    CREATE INDEX IF NOT EXISTS attribution_ticket ON attribution_ranges(org,json_extract(envelope,'$.attribution.ticketId'));
+    CREATE INDEX IF NOT EXISTS entries_attribution_evidence ON entries(event,id) WHERE event IN (${replaySources});
+    CREATE INDEX IF NOT EXISTS entries_attributed_starts ON entries(json_extract(refs,'$.sessionId'),
+      json_extract(refs,'$.historyId'),json_extract(refs,'$.nativeTurn'),json_extract(refs,'$.sessionSeq'))
+      WHERE event='turn/start' AND json_type(refs,'$.attribution')='object';
+    INSERT OR IGNORE INTO metadata VALUES ('attribution-dirty','1');
+    ${['history_roots','history_segments'].flatMap(table=>['INSERT','DELETE','UPDATE'].map(action=>
+      `CREATE TRIGGER IF NOT EXISTS attribution_${table}_${action} AFTER ${action} ON ${table}
+        BEGIN UPDATE metadata SET value='1' WHERE key='attribution-dirty' AND value='0'; END;`)).join('\n')}
+    ${['INSERT','DELETE','UPDATE'].map(action=>{
+      const refs=action==='UPDATE'?['OLD','NEW']:[action==='DELETE'?'OLD':'NEW'];
+      return `CREATE TRIGGER IF NOT EXISTS attribution_${action} AFTER ${action} ON entries
+        WHEN ${refs.map(r=>`(${r}.event IN (${replaySources}) AND
+          (${r}.role IN ('router','jarvis') OR ${r}.event LIKE '%/snapshot'))`).join(' OR ')}
+        BEGIN UPDATE metadata SET value='1' WHERE key='attribution-dirty' AND value='0'; END;`;
+    }).join('\n')}`);
+}
+
+function attributionReader(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='attribution_ranges'").get()) return ()=>null;
+  const read=db.prepare(`SELECT trace,envelope FROM attribution_ranges WHERE org=? AND role=? AND session=? AND history=?
+    AND turn=? AND first_seq<=? AND last_seq>=? ORDER BY first_seq DESC LIMIT 1`);
+  return (org,role,refs)=>{
+    if (!['router','jarvis'].includes(role) || !nonempty(refs.sessionId) || !nonempty(refs.historyId) ||
+        count(refs.nativeTurn)===null || count(refs.sessionSeq)===null) return;
+    const row=read.get(org,role,refs.sessionId,refs.historyId,refs.nativeTurn,refs.sessionSeq,refs.sessionSeq);
+    return row && {...JSON.parse(row.envelope),trace:row.trace};
+  };
+}
+
+function replayRows(db,trace,ticket) {
+  const scope=ticket ? "a.org=? AND json_extract(a.envelope,'$.attribution.ticketId')=?" : 'a.trace=?';
+  return db.prepare(`SELECT e.id,a.envelope FROM attribution_ranges a
+    CROSS JOIN entries e INDEXED BY entries_history_coverage
+    WHERE ${scope} AND e.organization_id=a.org AND json_extract(e.refs,'$.sessionId')=a.session
+      AND json_extract(e.refs,'$.historyId')=a.history AND json_extract(e.refs,'$.sessionSeq') BETWEEN a.first_seq AND a.last_seq
+      AND json_extract(e.refs,'$.nativeTurn')=a.turn AND e.role=a.role AND e.trace_id<>?
+      ${ticket?"AND json_extract(e.refs,'$.ticketId') IS NOT ?":''}`)
+    .iterate(...(ticket?[ticket[1],ticket[2],trace,ticket[2]]:[trace,trace]));
+}
+
+// A raw trace is still part of the historical record. Exclude stale
+// memberships from scoped queries without deleting or rewriting it.
+function eligibleAttribution(alias, ticket, includeShared=false) {
+  const field=name=>`json_extract(${alias}.refs,'$.${name}')`;
+  const target=ticket ? "json_extract(a.envelope,'$.attribution.ticketId')" : 'a.trace';
+  return `(${alias}.role NOT IN ('router','jarvis') OR NOT EXISTS (
+    SELECT 1 FROM attribution_ranges a WHERE a.org=${alias}.organization_id AND a.role=${alias}.role
+      AND a.session=${field('sessionId')} AND a.history=${field('historyId')} AND a.turn=${field('nativeTurn')}
+      AND ${field('sessionSeq')} BETWEEN a.first_seq AND a.last_seq
+      AND ${target} IS NOT ? ${includeShared?"AND NOT EXISTS(SELECT 1 FROM json_each(a.envelope,'$.traces') WHERE value=?)":''}))`;
+}
+
+// Validate immutable producer identities before extracting structured cards.
+// Timestamps alone, prose, tool arguments and "most recent ticket" are never
+// sufficient evidence. A second consumption in another history is ambiguous.
+function historicalInputs(db) {
+  const tickets=new Map(),triggers=new Map(),deliveries=new Map(),native=new Map(),daily=new Map(),scoped=new Map();
+  const put=(map,k,v)=>{
+    if (!map.has(k)) map.set(k,v);
+    else if (JSON.stringify(map.get(k))!==JSON.stringify(v)) map.set(k,null);
+  };
+  const traceKey=(org,id)=>keyOf(org,id);
+  const lookup=(map,org,id)=>nonempty(id) && map.get(traceKey(org,id));
+  const snapshots=db.prepare(`SELECT organization_id AS org,trace_id AS trace,event,refs,detail FROM entries
+    WHERE event IN (${replaySources}) AND event IN ('core/ticket/snapshot','gateway/command/snapshot','gateway/deliveries/snapshot',
+      'instance/native-delivery/snapshot','instance/router/request/snapshot')
+    ORDER BY id`);
+  for (const {org,trace,event,refs,detail} of snapshots.iterate()) {
+    const r=JSON.parse(refs), record=parseDetail(detail).record;
+    if (!record) continue;
+    if (event==='instance/router/request/snapshot') {
+      const a=operationAttribution(record.attribution,org,'router',r);
+      if(a && record.sessionId===r.sessionId && record.nativeRequestId===r.nativeRequestId)
+        put(scoped,keyOf(org,record.sessionId,record.nativeRequestId),a);
+    } else if (event==='instance/native-delivery/snapshot') {
+      if (!verifiedDelivery(record) || record.id!==r.deliveryId || record.input.sessionId!==r.sessionId) continue;
+      const {sessionId,requestId,text,mode,attribution}=record.input;
+      if (typeof text==='string') put(native,keyOf(org,sessionId,requestId),{body:digest(text),mode,attribution});
+    } else if (event==='gateway/deliveries/snapshot') {
+      if (!['admitted','projected'].includes(record.state) || !Array.isArray(record.events) || !record.events.length ||
+          !record.deliveryId || record.deliveryId!==r.deliveryId || !record.sessionId ||
+          record.events.some(e=>!e?.workRef || e.conversationId!==record.conversationId)) continue;
+      let text;
+      try { text=notificationText(record); } catch { continue; }
+      put(deliveries,keyOf(org,record.sessionId,record.deliveryId),{
+        body:digest(text),conversationId:record.conversationId,generation:record.generation,
+        works:[...new Set(record.events.map(e=>e.workRef))]});
+    } else if (event==='core/ticket/snapshot' && nonempty(record.id) && record.id===r.ticketId && /^work:[^:]+:.+/.test(trace)) {
+      const k=traceKey(org,record.id),old=tickets.get(k);
+      if (old===null || old && old.trace!==trace) {tickets.set(k,null);continue;}
+      const assignments=old?.assignments??new Set();
+      if (Array.isArray(record.assignments)) for (const a of record.assignments) if (a?.id) assignments.add(a.id);
+      tickets.set(k,{trace,ticketId:record.id,assignments});
+      if (record.origin?.triggerId) put(triggers,traceKey(org,record.origin.triggerId),{trace,ticketId:record.id});
+    } else if (event==='gateway/command/snapshot' && record.id===r.commandId && record.workRef &&
+        trace==='work:'+org+':'+record.workRef && record.consumption?.outcome==='applied' &&
+        (!record.consumption.commandId || record.consumption.commandId===record.id) &&
+        (!record.consumption.triggerId || record.consumption.triggerId===record.triggerId)) {
+      const value={trace,ticketId:record.consumption.ticketId};
+      if(record.triggerId)put(triggers,traceKey(org,record.triggerId),value);
+      const {conversationId,userMessageId}=record.origin??{};
+      if (conversationId && userMessageId) {
+        const k=keyOf(org,conversationId,userMessageId);
+        if(!daily.has(k))daily.set(k,[]);
+        daily.get(k).push({...value,at:Date.parse(record.receivedAt)});
+      }
+    }
+  }
+  const delegated=delegatedCandidateReader(db),review=routerReviewReader(db,true);
+  const receipts=new Map(),turns=new Map(),owner=historyReader(db).owner;
+  const inputs=db.prepare(`SELECT id,organization_id AS org,role,event,at,refs,detail FROM entries
+    WHERE event IN (${replaySources}) AND role IN ('router','jarvis') AND event IN ('turn/start','user/message') ORDER BY id`);
+  for(const row of inputs.iterate()){
+    const {org,role,at}=row,r=JSON.parse(row.refs);
+    const {sessionId:session,historyId:history,nativeTurn:turn,sessionSeq:seq}=r;
+    if(!nonempty(session)||!nonempty(history)||count(turn)===null||count(seq)===null||owner(history,seq)!==history)continue;
+    const key=keyOf(org,role,session,history,turn);
+    if(!turns.has(key))turns.set(key,[]);
+    const event=parseDetail(row.detail).sessionEvent, data=event?.data;
+    if (!data || event.type!==row.event || event.seq!==seq || event.time!==Date.parse(at) ||
+        data.turn!=null && data.turn!==turn || r.timeBasis==='observed-fallback') continue;
+    const source=data.source??{},entry={seq,at:event.time,links:[],start:row.event==='turn/start'};
+    // Daily requests can arrive before their persisted user-turn row. Only
+    // the matched request record can supply identity for a human message.
+    const dailyRequest=source.kind==='user' && role==='jarvis' && r.userMessageId && source.rpcId && source.rpcId===r.requestId;
+    const explicit=eventAttribution(event,org,role,r) ??
+      (dailyRequest || entry.start ? operationAttribution(r.attribution,org,role,r) : undefined);
+    if(entry.start && !explicit){turns.get(key).push(entry);continue;}
+    const add=(value,assignmentId)=>{
+      if (!value?.trace || !/^work:[^:]+:.+/.test(value.trace)) {entry.unknown=true;return;}
+      entry.links.push({trace:value.trace,ticketId:value.ticketId,assignmentId});
+    };
+    const fromEnvelope=a=>{
+      const ticket=lookup(tickets,org,a.ticketId);
+      if(ticket===null || ticket && (a.workRef && ticket.trace.split(':').slice(2).join(':')!==a.workRef ||
+          a.assignmentId && !ticket.assignments.has(a.assignmentId)))entry.unknown=true;
+      else add(ticket || (a.workRef && {trace:'work:'+org+':'+a.workRef,ticketId:a.ticketId}),a.assignmentId);
+    };
+    if(explicit)fromEnvelope(explicit);
+    else if (dailyRequest) {
+      const matches=daily.get(keyOf(org,r.conversationId,r.userMessageId))??[];
+      for (const match of matches) if (match.at>=event.time) add(match);
+      if (!entry.links.length) entry.unknown=true;
+    } else if (['dsh-superagent','jarvis-gateway'].includes(source.kind)) {
+      const content=data.content;
+      if (data.role!=='user' || !Array.isArray(content) || !content.length ||
+          content.some(b=>b?.type!=='text'||typeof b.text!=='string')) {entry.unknown=true;}
+      else {
+        const text=content.map(b=>b.text).join('');
+        entry.receipt=keyOf(org,session,data.id);
+        receipts.set(entry.receipt,(receipts.get(entry.receipt)??0)+1);
+        if (source.kind==='jarvis-gateway' && role==='jarvis') {
+          const proof=deliveries.get(keyOf(org,session,source.deliveryId));
+          if(source.form!=='relay' || data.id!=='jarvis-gateway:'+source.deliveryId || proof?.body!==digest(text) ||
+              proof.conversationId!==r.conversationId || proof.generation!==r.generation)entry.unknown=true;
+          else for(const work of proof.works)add({trace:'work:'+org+':'+work});
+        } else if (role==='router' && source.kind==='dsh-superagent') {
+          const match=/^dsh-superagent:(.+)$/.exec(data.id??'');
+          const request=match && keyOf(org,session,match[1]);
+          const ack=match && native.get(request);
+          const envelope=operationAttribution(ack?.attribution,org,role)??scoped.get(request);
+          let card;
+          try{card=JSON.parse(text);}catch{/* Plain notices do not identify work. */}
+          if (!ack || ack.body!==digest(text) || source.form==='relay' && ack.mode!=='steer' ||
+              source.form==='notice' && (!ack.mode || typeof ack.mode!=='object') || !['notice','relay'].includes(source.form) ||
+              scoped.get(request)===null || ack.attribution && scoped.has(request) &&
+              !operationAttribution(ack.attribution,org,role,scoped.get(request))) entry.unknown=true;
+          else if(envelope)fromEnvelope(envelope);
+          else if(source.form==='relay' && ['candidate','resume_candidate'].includes(card?.kind)) {
+            for(const c of [card,...(Array.isArray(card.batch)?card.batch:[])]) {
+              const id=c?.trigger_id;
+              const hit=lookup(triggers,org,id);
+              add(hit || (nonempty(id) && delegated(org,id)));
+            }
+          } else if(source.form==='relay' && card?.kind==='result_review') {
+            const proof=review(org,{...r,sessionSeq:seq+1},turn);
+            if (!proof.verified.some(v=>v.ticket===card.ticket_id && v.relayId===row.id))entry.unknown=true;
+            else add(lookup(tickets,org,card.ticket_id),card.assignment_id);
+          } else {
+            const id=source.form==='notice'?card?.ticket_ended?.ticket_id:
+              card?.kind==='worker_report'?card.ticket?.ticket_id:
+              ['worker_help','department_ready','worker_attention'].includes(card?.kind)?card.ticket_id:null;
+            if(!id && source.form==='notice')continue;
+            const ticket=lookup(tickets,org,id);
+            if(card?.assignment_id && !ticket?.assignments.has(card.assignment_id))entry.unknown=true;
+            else add(ticket,card?.assignment_id);
+          }
+        } else entry.unknown=true;
+      }
+    } else if (source.kind==='user') entry.unknown=true;
+    else continue;
+    turns.get(key).push(entry);
+  }
+  const ranges=new Map();
+  for (const [key,entries] of turns) {
+    const [org,role,session,history,turn]=JSON.parse(key);
+    const ordered=entries.sort((a,b)=>a.seq-b.seq),works=new Map();
+    // A turn start belongs to the first input only when no earlier request
+    // had begun. Never relabel work already done when a steer arrives late.
+    let unknown=false,previous;
+    for (const input of ordered) {
+      if(input.start && !input.links.length)continue;
+      unknown ||= !!input.unknown || !!input.receipt && receipts.get(input.receipt)!==1;
+      for (const link of input.links) {
+        const old=works.get(link.trace);
+        if (old?.ticketId && link.ticketId && old.ticketId!==link.ticketId)unknown=true;
+        works.set(link.trace,link);
+      }
+      const first=!previous && ordered[0].start && ordered[0].at<=input.at && input.seq===ordered[0].seq+1
+        ? ordered[0].seq:input.seq;
+      if(previous)previous[6]=first-1;
+      const value=works.size===1 && !unknown ? [...works.values()][0] : undefined;
+      const workRef=value?.trace.split(':').slice(2).join(':');
+      const attribution=value && operationAttribution({instanceId:org,role,workRef,ticketId:value.ticketId,
+        assignmentId:value.assignmentId},org,role);
+      const envelope=attribution ? {attribution} : unknown ? {bucket:'unattributed'} : {bucket:'shared',traces:[...works.keys()]};
+      previous=[org,role,session,history,turn,first,Number.MAX_SAFE_INTEGER,attribution?value.trace:null,JSON.stringify(envelope)];
+      ranges.set(keyOf(...previous.slice(0,6)),previous);
+    }
+  }
+  return ranges;
+}
+
+export function rebuildOperationLogsAttribution(target,{ifDirty=false,drain=true}={}) {
+  const store=target.store??target,db=store.db;
+  if(ifDirty && db.prepare("SELECT value FROM metadata WHERE key='attribution-dirty'").get().value==='0')return;
+  db.exec('SAVEPOINT attribution_replay');
+  try {
+    const ranges=historicalInputs(db),changed=new Set(),prior=new Map();
+    for(const row of db.prepare('SELECT * FROM attribution_ranges').iterate()){
+      const values=Object.values(row);
+      prior.set(keyOf(...values.slice(0,6)),values);
+    }
+    const drop=db.prepare('DELETE FROM attribution_ranges WHERE org=? AND role=? AND session=? AND history=? AND turn=? AND first_seq=?');
+    const add=db.prepare('INSERT INTO attribution_ranges VALUES(?,?,?,?,?,?,?,?,?)');
+    for(const key of new Set([...ranges.keys(),...prior.keys()])){
+      const before=prior.get(key),after=ranges.get(key);
+      if(JSON.stringify(before)===JSON.stringify(after))continue;
+      if(before)drop.run(...before.slice(0,6));
+      if(after)add.run(...after);
+      changed.add(keyOf(...(after??before).slice(0,5)));
+    }
+    const enqueue=db.prepare(`INSERT OR IGNORE INTO usage_dirty SELECT entry_id FROM usage_facts
+      WHERE organization_id=? AND role=? AND session_id=? AND history_id=? AND turn=?`);
+    for(const key of changed)enqueue.run(...JSON.parse(key));
+    db.exec("UPDATE metadata SET value='0' WHERE key='attribution-dirty' AND value<>'0'");
+    if(changed.size) {
+      db.exec(usageRevision);
+      store.traceCache=store.timelineCache=null;
+    }
+    if(drain)while(store.usageIndex.batch()) { /* finish a requested offline rebuild */ }
+    const result={changedTurns:changed.size,ranges:ranges.size};
+    if(drain)result.allocations=store.usageIndex.allocationSummary(parseUsageQuery({}),false,[]).allocations;
+    db.exec('RELEASE attribution_replay');
+    return result;
+  } catch(error) {
+    db.exec('ROLLBACK TO attribution_replay; RELEASE attribution_replay');
+    throw error;
+  }
+}
+
+// Evaluate the same snapshot in offline audits and in the materialized
+// index, including forward replacements and late review proofs.
 function modelUsageReader(db) {
+  const replay=attributionReader(db);
   const reviewReader=routerReviewReader(db);
   const usageRows=`SELECT id,source_key,at,organization_id,role,level,event,refs,trace_id,historical,detail FROM entries
     WHERE event IN (${modelEvents})`;
@@ -1208,22 +1572,36 @@ function modelUsageReader(db) {
     const attributed=receipt?.turn!=null;
     // A verified delegation chain can be established after the event. Relinking
     // updates trace_id without rewriting the original department's refs.
-    const linked=attributed&&/^work:([^:]+):(.+)$/.exec(row.trace_id);
+    const resolved=attributed && replay(row.organization_id,row.role,refs);
+    const binding=resolved?.attribution;
+    const unresolved=resolved?.bucket==='unattributed';
+    const trace=resolved?.bucket ? `turn:${refs.historyId}:${refs.nativeTurn}` : resolved?.trace??row.trace_id;
+    const linked=attributed&&/^work:([^:]+):(.+)$/.exec(trace);
     const reviews=attributed&&row.role==='router'?reviewReader(row.organization_id,refs,receipt.turn):{links:[],gaps:[]};
-    const workRefs=attributed?[...new Set([refs.workRef,...(refs.relatedWorkRefs??[]),linked?.[2],...reviews.links.map(match=>match[2])].filter(Boolean))]:[];
+    if (resolved?.bucket==='shared') for (const trace of resolved.traces) {
+      const match=/^work:([^:]+):(.+)$/.exec(trace);
+      if (match) reviews.links.push(match);
+    }
+    if (binding?.ticketId) {
+      if (refs.ticketId && refs.ticketId!==binding.ticketId)reviews.gaps.push('conflicting-ticket');
+      else refs.ticketId=binding.ticketId;
+    }
+    if (binding && refs.workRef && refs.workRef!==binding.workRef) reviews.gaps.push('conflicting-work');
+    const related=Array.isArray(refs.relatedWorkRefs) && !resolved ? refs.relatedWorkRefs : [];
+    const workRefs=attributed&&!unresolved?[...new Set([refs.workRef,...related,linked?.[2],...reviews.links.map(match=>match[2])].filter(validKey))]:[];
     const owners=new Set([linked?.[1],...reviews.links.map(match=>match[1])].filter(Boolean));
-    const triggerIds=attributed?[...new Set([refs.triggerId,...(refs.relatedTriggerIds??[])].filter(Boolean))]:[];
-    const shared=workRefs.length>1||owners.size>1||triggerIds.length>1;
+    const triggerIds=attributed?[...new Set([refs.triggerId,...(Array.isArray(refs.relatedTriggerIds)?refs.relatedTriggerIds:[])].filter(validKey))]:[];
+    const shared=!unresolved && (workRefs.length>1||owners.size>1||!resolved&&triggerIds.length>1);
     // One billable request may serve several tickets. Never allocate its full usage
     // to a single work item without a unique, complete ownership chain.
-    const countableForWork=countable&&!shared&&owners.size===1&&workRefs.length===1&&reviews.gaps.length===0;
+    const countableForWork=countable&&resolved?.bucket!=='unattributed'&&!shared&&owners.size===1&&workRefs.length===1&&reviews.gaps.length===0;
     const item={id:row.id,sourceKey:row.source_key,at:row.at,organizationId:row.organization_id,role:row.role,event:row.event,
       historyId:refs.historyId??null,sessionSeq:refs.sessionSeq,workRefs,triggerIds,shared,
       workOrganizationId:owners.size===1?[...owners][0]:null,attributionGaps:reviews.gaps,
-      workAttribution:reviews.gaps.length?'incomplete':!workRefs.length?'unassigned':shared?'shared':'linked',
+      workAttribution:unresolved?'unattributed':reviews.gaps.length?'incomplete':!workRefs.length?'unassigned':shared?'shared':'linked',
       ...receipt,...(row.corrupt?{detailCorrupt:true}:{}),gaps,duplicateOf:replacement?.id??duplicate?.id??null,
       countable,countableForWork};
-    return {item,refs,reviews,linked,level:row.level,trace:row.trace_id};
+    return {item,refs,reviews,linked,level:row.level,trace,unattributed:unresolved};
   }
   return {
     get(id) {
@@ -1408,6 +1786,10 @@ function initializeUsage(db) {
     db.exec(`
       INSERT OR IGNORE INTO metadata VALUES ('usage-revision','0');
       CREATE TABLE IF NOT EXISTS usage_dirty(entry_id INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS usage_allocations(
+        entry_id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('exclusive','shared','unattributed','unverified')),
+        work_refs TEXT NOT NULL, ticket_id TEXT, total_tokens INTEGER, status TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS allocation_kind ON usage_allocations(kind,entry_id,total_tokens);
       CREATE TABLE IF NOT EXISTS usage_facts(
         entry_id INTEGER PRIMARY KEY, source_key TEXT NOT NULL, organization_id TEXT NOT NULL, role TEXT NOT NULL, level TEXT NOT NULL,
         trace_id TEXT, session_id TEXT, history_id TEXT, session_seq INTEGER, turn INTEGER, step INTEGER,
@@ -1481,6 +1863,9 @@ function initializeUsage(db) {
         ${usageRevision}
       END;
     `);
+    if (rebuild || !existing.has('usage_allocations')) db.exec(`DELETE FROM usage_allocations;
+      INSERT OR IGNORE INTO usage_dirty SELECT entry_id FROM usage_facts;
+      ${usageRevision}`);
     if (rebuild) db.exec(`${usageRevision}
       INSERT INTO usage_dirty SELECT id FROM entries INDEXED BY entries_usage_sources WHERE event IN (${usageSources});`);
     else if (previous==='4') {
@@ -1520,7 +1905,7 @@ function requestStatus(item) {
 
 const usageStage=(event,role)=>event==='compaction/summary'?'compaction':Object.hasOwn(stageNames,role)?role:null;
 
-function usageProjection({item,refs,reviews,linked,level,trace}, duplicates) {
+function usageProjection({item,refs,reviews,linked,level,trace,unattributed}, duplicates) {
   const {id,organizationId:org,role,historyId,sessionSeq,shared} = item;
   const turn = count(item.turn), step = count(item.step), session = validKey(refs.sessionId);
   const stage = usageStage(item.event,role);
@@ -1532,11 +1917,12 @@ function usageProjection({item,refs,reviews,linked,level,trace}, duplicates) {
     works.set(keyOf(match[1],match[2]),match[2]);
   if (shared) for (const ref of item.workRefs) if (validKey(ref) && ![...works.values()].includes(ref))
     works.set(keyOf(item.workOrganizationId ?? org,ref),ref);
+  if (unattributed) works.clear();
   const exclusive = !shared && works.size===1 && !item.attributionGaps.length;
   const ticketTrace = /^ticket:([^:]+):(.+)$/.exec(trace);
   const tickets = new Set([refs.ticketId,ticketTrace?.[1]===org && ticketTrace[2],
     ...(reviews.verified??[]).map(review=>review.ticket)].filter(validKey));
-  const ticket = turn!==null && !shared && !item.attributionGaps.length && tickets.size===1 ? [...tickets][0] : null;
+  const ticket = !unattributed && turn!==null && !shared && !item.attributionGaps.length && tickets.size===1 ? [...tickets][0] : null;
   const fact = {
     entry_id:id,source_key:item.sourceKey,organization_id:org,role,level,trace_id:turn===null && /^(?:ticket|work):/.test(trace)?null:trace,
     session_id:session,history_id:historyId,session_seq:count(sessionSeq),turn,step,stage,
@@ -1558,7 +1944,13 @@ function usageProjection({item,refs,reviews,linked,level,trace}, duplicates) {
     for (const key of works.keys()) add('work',key,shared?'shared':
       item.countableForWork?'counted':status==='missing'?'missing':'unverified');
   }
-  return {fact,groups,dependencies:reviews.dependencies};
+  // A shared receipt represents one measured call. Its work memberships
+  // are references, never N copies of the charge or guessed equal shares.
+  const kind=status!=='counted' ? 'unverified' : unattributed || item.attributionGaps.length ? 'unattributed' :
+    shared ? 'shared' : exclusive || ticket ? 'exclusive' : 'unattributed';
+  const allocation=status==='duplicate' ? null : [id,kind,JSON.stringify([...works.keys()].map(k=>JSON.parse(k))),
+    ticket,kind==='unverified'?null:fact.totalTokens,status];
+  return {fact,groups,allocation,dependencies:reviews.dependencies};
 }
 
 // The end of an interrupted or forked turn may be a synthetic closer with
@@ -1586,10 +1978,9 @@ function usageFields(row) {
 // never a share of a request. Applying minTokens before SUM would lose retries.
 function usageSelection(query, values, pending) {
   const where = [];
-  // An earlier legacy receipt can supply a previously hidden response ID.
-  // Only the settled prefix can be billed until these identities are known.
-  if (pending) where.push('f.entry_id < (SELECT MIN(entry_id) FROM usage_dirty)');
+  if (pending) where.push('NOT EXISTS (SELECT 1 FROM usage_dirty d WHERE d.entry_id=f.entry_id)');
   const add = (condition,...args)=>{where.push(condition);values.push(...args);};
+  if (query.allocation) add('f.entry_id IN (SELECT entry_id FROM usage_allocations WHERE kind=?)',query.allocation);
   for (const [name,column] of Object.entries({ organization:'organization_id', role:'role', level:'level',
     sessionId:'session_id', historyId:'history_id', ticketId:'ticket_id', turn:'turn', step:'step', stage:'stage' })) {
     if (query[name]!==null) add(`f.${column}=?`,query[name]);
@@ -1751,6 +2142,10 @@ class UsageIndex {
     this.dropProofs = db.prepare('DELETE FROM usage_proofs WHERE entry_id=?');
     this.linkProof = db.prepare('INSERT INTO usage_proofs SELECT ?,id,source_key FROM entries WHERE id=?');
     this.dropFact = db.prepare('DELETE FROM usage_facts WHERE entry_id=?');
+    this.dropAllocation = db.prepare('DELETE FROM usage_allocations WHERE entry_id=?');
+    this.writeAllocation = db.prepare(`INSERT INTO usage_allocations
+      (entry_id,kind,work_refs,ticket_id,total_tokens,status) VALUES (?,?,?,?,?,?)`);
+    this.dirtyEntry = db.prepare('SELECT 1 FROM usage_dirty WHERE entry_id=?');
     this.writeFact = db.prepare(`INSERT INTO usage_facts(${factFields}) VALUES (${factFields.map(()=>'?')})`);
     this.addGroup = db.prepare('INSERT OR IGNORE INTO usage_groups(kind,key) VALUES (?,?)');
     this.addMember = db.prepare('INSERT INTO usage_members SELECT id,?,? FROM usage_groups WHERE kind=? AND key=?');
@@ -1798,6 +2193,7 @@ class UsageIndex {
     if (timings.has(event)) this.indexTime(id,event);
     if (!prior && !requests.has(event)) return;
     const current = requests.has(event) ? usageProjection(reader.get(id),this.duplicates.get(id).n) : null;
+    this.dropAllocation.run(id);
     if (prior) {
       this.dropProofs.run(id);
       this.dropMembers.run(id);
@@ -1806,6 +2202,7 @@ class UsageIndex {
     const next = current?.fact;
     if (next) {
       this.writeFact.run(...factFields.map(field=>next[field]));
+      if (current.allocation) this.writeAllocation.run(...current.allocation);
       for (const proof of current.dependencies??[]) this.linkProof.run(id,proof);
       for (const [kind,key,status] of current.groups) {
         this.addGroup.run(kind,key);
@@ -1872,7 +2269,7 @@ class UsageIndex {
   summary(entry) {
     let row;
     if (requests.has(entry.event)) {
-      if (this.pending.get()?.entry_id<=entry.id) {
+      if (this.dirtyEntry.get(entry.id)) {
         entry.modelUsage={usage:Object.fromEntries(tokenFields.map(field=>[field,null])),
           usageStatus:'unverified',provider:null,model:null,stage:usageStage(entry.event,entry.role),durationMs:null};
         return entry;
@@ -1882,10 +2279,11 @@ class UsageIndex {
         WHERE f.entry_id=? AND g.kind='request'`);
       row = this.requestSummary.get(entry.id);
     } else if (entry.event==='step/start' || entry.event==='step/end') {
-      if (this.pending.get()) return entry;
+      if (this.dirtyEntry.get(entry.id)) return entry;
       this.stepSummary ??= this.db.prepare(`SELECT g.*,f.provider,f.model,f.stage,f.history_id,f.turn,f.step
         FROM usage_steps s JOIN usage_groups g ON g.kind='step' AND g.key=json_array(s.history_id,s.turn,s.step)
-        JOIN usage_facts f ON f.entry_id=g.latest_id WHERE s.entry_id=?`);
+        JOIN usage_facts f ON f.entry_id=g.latest_id WHERE s.entry_id=?
+        AND NOT EXISTS (SELECT 1 FROM usage_members m JOIN usage_dirty d USING(entry_id) WHERE m.group_id=g.id)`);
       row = this.stepSummary.get(entry.id);
     }
     if (row) entry.modelUsage = {
@@ -1893,6 +2291,29 @@ class UsageIndex {
       durationMs:this.duration(row.history_id,row.turn,row.step),
     };
     return entry;
+  }
+  allocationSummary(query,pending,items) {
+    // Count physical requests once across all work memberships, including
+    // public calls that have no work group to appear in. Match request filters
+    // before grouping, applying a per-request threshold only in that view.
+    const values=[];
+    const matches=usageSelection({...query,groupBy:'request'},values,pending);
+    const conditions=[];
+    if (matches) conditions.push('entry_id IN (SELECT entry_id FROM matches)');
+    if (query.groupBy==='request' && query.minTokens!==null) {
+      conditions.push('total_tokens>=?');
+      values.push(query.minTokens);
+    }
+    const sql=(matches ? 'WITH '+matches.slice(0,-1) : '')+`
+      SELECT kind,COUNT(*) AS requests,${safeSum('total_tokens')} AS totalTokens
+      FROM usage_allocations ${conditions.length?'WHERE '+conditions.join(' AND '):''} GROUP BY kind`;
+    const allocations=Object.fromEntries(allocationKinds.map(kind=>[kind,{requests:0,totalTokens:kind==='unverified'?null:0}]));
+    for (const {kind,requests,totalTokens} of this.db.prepare(sql).all(...values)) allocations[kind]={requests,totalTokens};
+    const singles=items.filter(i=>i.countedRequests+i.unverifiedRequests+i.missingRequests+
+      (query.groupBy==='work'?i.sharedRequests:0)===1).map(i=>i.latestId);
+    const allocationByEntry=Object.fromEntries(this.db.prepare(`SELECT entry_id,kind FROM usage_allocations
+      WHERE entry_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(singles)).map(r=>[r.entry_id,r.kind]));
+    return {allocations,allocationByEntry};
   }
   page(query) {
     this.db.exec('SAVEPOINT usage_read');
@@ -1919,7 +2340,8 @@ class UsageIndex {
         statsVersion,query.fingerprint,last.usage.totalTokens,last.latestId,last.key,
       ])).toString('base64url') : null;
       const sourceGaps = this.db.prepare('SELECT COUNT(*) AS n FROM gaps').get().n;
-      return {groupBy:query.groupBy,sort:query.sort,items,summary,total:totalGroups,nextCursor,statsVersion,sourceGaps};
+      return {groupBy:query.groupBy,sort:query.sort,items,summary,total:totalGroups,nextCursor,statsVersion,sourceGaps,
+        ...this.allocationSummary(query,pending,items)};
     } finally { this.db.exec('RELEASE usage_read'); }
   }
 }
@@ -1989,9 +2411,15 @@ function validToolResult(callId,nativeTurn,seq,sources,data,omitted) {
   return true;
 }
 
-const timelineLabels = { intake:'接单理解', route:'分派决策', work:'动手执行', wait_children:'等待下级', review:'结果审核' };
+// Preserve the original segment kinds for artifact matching and older readers.
+const timelineState = {route:'routing', work:'executing', wait_children:'waiting_children'};
+const timelineLabels = { intake:'接单理解', routing:'分派决策', executing:'动手执行', waiting_children:'等待下级',
+  review:'结果审核', waiting_human:'等你回复或确认', waiting_slot_or_material:'等工作目录或资料', idle:'空闲' };
+const productiveStates = new Set(['intake','routing','review','executing']);
+const processStopEvents = new Set(['instance/stop','instance/exit','instance/crash','instance/initialization-failed']);
+const processStops = [...processStopEvents].map(event=>"'"+event+"'").join(',');
 const healthLabels = { active:'正常推进中', long_command:'慢命令执行中', attention:'等待响应中',
-  stalled:'疑似停滞', completed:'已完成', failed:'执行失败', stopped:'已停止' };
+  waiting_human:'等你回复或确认', stalled:'疑似停滞', completed:'已完成', failed:'执行失败', stopped:'已停止' };
 const timelineLimit = 100_000;
 const outgoingEvent = 'instance/process-delegation/out/snapshot';
 const incomingEvent = 'instance/process-delegation/in/snapshot';
@@ -2066,11 +2494,12 @@ function timelineEntries(store, traceId, work) {
   const select = index => `SELECT e.id,e.at,e.organization_id,
       NULLIF(e.role,'worker'),NULLIF(e.level,'info'),e.event,NULLIF(e.summary,e.event),e.refs,e.historical
       ${steps ? ',s.time_ms,s.step' : ''}
-    FROM entries e INDEXED BY ${index}
+    FROM entries e ${index?'INDEXED BY '+index:''}
     ${steps ? `LEFT JOIN usage_steps s ON s.entry_id=e.id AND s.source_key=e.source_key AND s.event=e.event
       AND NOT EXISTS (SELECT 1 FROM usage_dirty d WHERE d.entry_id=s.entry_id)` : ''}
     WHERE `;
-  const query = db.prepare(select('entries_trace')+'e.trace_id=? ORDER BY e.id LIMIT ?');
+  const eligible=work||ticket ? ' AND '+eligibleAttribution('e',ticket) : '';
+  const query = db.prepare(select('entries_trace')+'e.trace_id=?'+eligible+' ORDER BY e.id LIMIT ?');
   query.setReturnArrays(true);
   const readName=db.prepare('SELECT organization_name AS name FROM entries WHERE id=?');
   const emptyRefs={}, rows=[], sources=[], requestsById=new Map(), byOrg=new Map(), nativeRows=new Map();
@@ -2088,6 +2517,7 @@ function timelineEntries(store, traceId, work) {
       event==='turn/end' || json.includes('OrganizationId');
     const fallback=json.includes('observed-fallback');
     const needsRefs = fallback || metadata || tool || stepEvent || level==='error' || stepTime!=null || event==='session/end-seed' ||
+      event==='turn/start' || event==='user/message' || /"(?:attribution|waiting\w*|\w*WaitMs|nativeTurn|state|status|stage|interrupted|missingEnd)"/.test(json) ||
       requests.has(event) && json.includes('modelUsage');
     const refs = !needsRefs || json==='{}' ? emptyRefs : JSON.parse(json);
     const row = {id,at,ms,org,role:role ?? 'worker',level:level ?? 'info',event,summary:summary ?? event,
@@ -2106,6 +2536,7 @@ function timelineEntries(store, traceId, work) {
       timelineEvidence(row,read);
       if (row.trigger || event===ticketEvent && refs.reviewKeys) sources.push(row);
     }
+    if (needsRefs && !row.observation && !metadata) readWaitEvidence(row);
     let lane=byOrg.get(org);
     if (!lane) {
       lane={id:org,name:timelineText(readName.get(id).name,'未命名部门'),actions:[],rows:[],markers:[],children:[]};
@@ -2122,12 +2553,20 @@ function timelineEntries(store, traceId, work) {
     return row;
   }
   // Bounded array reads avoid one SQLite iterator transition per entry.
-  for (const record of query.all(traceId,timelineLimit+1)) add(record);
+  for (const record of query.all(traceId,...(eligible?[ticket?.[2]??traceId]:[]),timelineLimit+1)) add(record);
+  if(work || ticket) {
+    const byId=db.prepare(select(null)+'e.id=?');
+    byId.setReturnArrays(true);
+    for (const {id,envelope} of replayRows(db,traceId,ticket)) {
+      const row=add(byId.get(id));
+      row.refs=attributedRefs(row.refs,JSON.parse(envelope).attribution);
+    }
+  }
   if (ticket) {
     const related=db.prepare(select('entries_org_ticket')+`e.organization_id=? AND json_extract(e.refs,'$.ticketId')=?
-      AND e.trace_id<>? ORDER BY e.id LIMIT ?`);
+      AND e.trace_id<>? AND ${eligibleAttribution('e',ticket)} ORDER BY e.id LIMIT ?`);
     related.setReturnArrays(true);
-    for (const record of related.all(ticket[1],ticket[2],traceId,timelineLimit+1)) add(record);
+    for (const record of related.all(ticket[1],ticket[2],traceId,ticket[2],timelineLimit+1)) add(record);
   }
   // Older captures did not flag fatal steps. Check step and tool envelopes
   // one at a time, with the same validation for plain and compressed rows.
@@ -2144,8 +2583,9 @@ function timelineEntries(store, traceId, work) {
   // never every candidate mentioned in the same turn. Keep older errors
   // visible, but decide admission in native order before sorting by time.
   const lastAdmission=new Map();
+  const knownErrors=new Map(rows.filter(row=>row.error).map(row=>[row.id,row]));
   if (work) for (const [id,proof] of timelineRouting(db,work,sources)) {
-    const row=add(linked.get(id));
+    const row=knownErrors.get(id)??add(linked.get(id));
     row.routing=proof;
     row.delegationId=proof.edge?.request?.delegationId;
     if (proof.attempt || proof.ticket || !proof.terminal && !proof.recovered) continue;
@@ -2189,7 +2629,7 @@ function timelineEntries(store, traceId, work) {
         AND ${counters.join(' AND ')}
         AND (f.totalTokens>9007199254740991 OR
           f.totalTokens=f.inputTokens+f.outputTokens+coalesce(f.cacheReadTokens,0)+coalesce(f.cacheWriteTokens,0))))
-      AND f.entry_id < COALESCE((SELECT MIN(entry_id) FROM usage_dirty),9223372036854775807)
+      AND NOT EXISTS (SELECT 1 FROM usage_dirty d WHERE d.entry_id=f.entry_id)
     LIMIT ?`);
   facts.setReturnArrays(true);
   const values=work ? [keyOf(work[1],work[2])] : ticket ? [traceId,ticket[1],ticket[2]] : [traceId];
@@ -2199,6 +2639,7 @@ function timelineEntries(store, traceId, work) {
     row.tokens=tokens;
   }
   if (!rows.length) throw new UserError('未找到这条流程的日志',404);
+  for(const row of rows)if(row.error)row.recoveryState=store.recoveryState(row.id);
   if (!unordered) return {rows,byOrg};
   rows.sort(chronological);
   for (const lane of byOrg.values()) {
@@ -2409,7 +2850,9 @@ function timelineEvidence(row,read,envelope) {
   } else if (end) {
     const reason = data?.reason?.kind ?? refs.reason?.kind ?? refs.reason;
     row.turnOutcome = row.level==='error' ? 'failed' : reason==='stop' ? 'completed' : timelineOutcome(reason);
-  } else if (event==='instance/stop' || event==='instance/exit') row.outcome='stopped';
+    row.interrupted=['interrupted','aborted','crashed'].includes(reason) || refs.interrupted===true || data?.interrupted===true;
+    if (row.interrupted && !row.turnOutcome) row.turnOutcome='stopped';
+  } else if (event==='instance/stop' || event==='instance/exit' || event==='instance/crash') row.outcome='stopped';
   else if (event==='instance/initialization-failed') row.outcome='failed';
   if (event==='step/start' || event==='step/end') {
     row.nativeStep=data?.step;
@@ -2449,8 +2892,46 @@ function timelineEvidence(row,read,envelope) {
   row.error ||= row.fatal || row.badResult || row.outcome==='failed' || row.turnOutcome==='failed' ||
     row.replyOutcome==='failed' || (incoming || out) && !!record?.error;
   if (row.passive || row.observed) row.observation=true;
+  if (!row.observation) {
+    readWaitEvidence(row,assignment?.execution ?? data,record);
+    if (ticket && record && !row.hasCancellation && !record.ended) {
+      // Mirror ticketStage's person, queued and idle branches, including the
+      // human follow-up that makes a blocked report obsolete.
+      const report=assignment?.report, disposition=assignment?.execution?.disposition;
+      const replied=Array.isArray(record.inputs) && record.inputs.some(input=>input?.kind==='trigger' &&
+        (input.human || input.delegated) && !input.context && input.at>report?.at);
+      if (record.delivery || record.attention && !record.attention.answeredBy ||
+          report?.state==='ready' && !['active','queued'].includes(disposition) ||
+          ['blocked','failed'].includes(report?.state) && !replied) row.waitKind='waiting_human';
+      else if (record.workerHelp?.waiting && ticketState(record)?.statusLabel==='等待上级补充资料') row.waitKind='waitingMaterialsMs';
+      else if (disposition==='queued' || assignment?.state==='pending') row.waitKind='slotWaitMs';
+      else if (disposition==='handoff') row.waitKind='handoffWaitMs';
+      else if (disposition==='waiting' || report?.state==='waiting' && !row.review) row.waitKind='idle';
+    }
+  }
   row.measured=!row.observation && (delegation?.at!=null || refs.timeBasis==='source' || refs.sourceAt!=null || detail?.sourceAt!=null ||
     record?.at!=null || record?.ended?.at!=null || !event.endsWith('/snapshot'));
+}
+
+const measuredWaits=['slotWaitMs','waitingMaterialsMs','handoffWaitMs'];
+function readWaitEvidence(row,execution,record) {
+  const {refs,event}=row;
+  const read=key=>refs[key] ?? execution?.[key] ?? record?.[key];
+  const state=read('state') ?? read('status') ?? read('stage');
+  if (read('waitingHuman')===true || read('waitsForPerson')===true ||
+      ['waiting_human','awaiting_human','waiting_user','person'].includes(state)) row.waitKind='waiting_human';
+  else if (read('waitingSlot')===true || read('waitForSlot')===true || state==='waiting_slot' ||
+      /(?:^|\/)slot[-/]wait(?:ing)?(?:\/start)?$/.test(event)) row.waitKind='slotWaitMs';
+  else if (read('waitingMaterials')===true || ['waiting_material','waiting_materials','waiting_slot_or_material'].includes(state))
+    row.waitKind='waitingMaterialsMs';
+  else if (read('waitingChildren')===true || state==='waiting_children') row.waitKind='wait_children';
+  else if (state==='idle' || read('waitingHuman')===false || read('waitingMaterials')===false ||
+      read('waitingSlot')===false || read('waitingChildren')===false || event==='slot/wait/end') row.waitKind='idle';
+  for (const kind of measuredWaits) {
+    const duration=read(kind);
+    if (Number.isSafeInteger(duration) && duration>0 && row.ms>=duration && !row.waitSpans?.some(span=>span.kind===kind))
+      (row.waitSpans ??= []).push({from:row.ms-duration,to:row.ms,kind});
+  }
 }
 
 // Native sequence, not the time the collector saw the call, determines the
@@ -2517,6 +2998,79 @@ function timelinePair(open,row) {
   return call;
 }
 
+// Lifecycle events are normally on their own trace. They can close a native
+// turn in this department, but may not give the work a new unrelated event
+// or expose any details of the other trace.
+function timelineClocks(db,lane) {
+  lane.waitSpans=[];
+  // A completed first snapshot may be all that remains of a material pull.
+  // Its verified duration gives a start even if we missed the active snapshot.
+  const first=lane.rows.find(row=>!row.observation);
+  const initialWait=first?.waitSpans?.reduce((earliest,span)=>earliest.from<span.from ? earliest : span);
+  if (initialWait) lane.firstWait={id:'wait-'+first.id,ms:initialWait.from,at:isoTime(initialWait.from),
+    event:'timeline/wait',role:'runtime',refs:{},waitKind:initialWait.kind};
+  const started=lane.rows.find(r=>!r.observation && ['turn/start','job/registered','tool/call'].includes(r.event));
+  const stops=started ? db.prepare(`SELECT id,at,refs FROM entries INDEXED BY entries_timeline_stops
+    WHERE organization_id=? AND at>=? AND event IN (${processStops}) AND trace_id GLOB 'lifecycle:*'
+    ORDER BY at`).all(lane.id,started.at).map(stop=>({...stop,ms:Date.parse(stop.at),refs:JSON.parse(stop.refs),external:true}))
+    .filter(stop=>Number.isFinite(stop.ms) && !stop.refs.timeBasis?.startsWith?.('observed')) : [];
+  const open=new Map(), reviews=new Set(), boundaries=[], endedTurns=new Map();
+  const history=row=>keyOf(row.refs.sessionId,row.refs.historyId);
+  const nativeTurn=row=>row.refs.nativeTurn ?? row.nativeTurn;
+  const turnKey=row=>keyOf(history(row),nativeTurn(row));
+  for (const row of lane.rows) if (row.event==='turn/end' && !row.observation) endedTurns.set(turnKey(row),row.ms);
+  const interrupt=(key,at,processStop=false)=>{
+    const turn=open.get(key);
+    open.delete(key);
+    if (!turn) return;
+    const marker={id:turn.last.id,ms:at,at:isoTime(at),event:'timeline/interrupted',refs:turn.start.refs,
+      missingEnd:true,interrupted:true,inferredEnd:true,processStop,role:turn.start.role};
+    boundaries.push(marker);
+  };
+  const events=stops.length ? [...lane.rows,...stops].sort(chronological) : lane.rows;
+  for (const row of events) {
+    if (row.observation) continue;
+    const {event,refs}=row;
+    if (row.waitSpans) lane.waitSpans.push(...row.waitSpans);
+    if (row.external || processStopEvents.has(event)) {
+      for (const [key,{start}] of open) {
+        if (refs.pid!=null && start.refs.pid!=null && start.refs.pid!==refs.pid ||
+            refs.generation!=null && start.refs.generation!=null && start.refs.generation!==refs.generation) continue;
+        interrupt(key,row.ms,true);
+      }
+      if (row.external) boundaries.push({...row,event:'timeline/process-stop',processStop:true});
+      continue;
+    }
+    const key=history(row), turn=open.get(key);
+    if (row.role==='router' && (refs.reviewRelay || refs.stage==='result_review' ||
+        refs.attribution?.role==='review' || row.tool==='orchestrator_result_review')) reviews.add(turnKey(row));
+    if (event===ticketEvent && (terminal(row.outcome) || row.waitKind)) {
+      for (const [id,active] of open) {
+        if (active.start.refs.ticketId && row.ticketId && row.ticketId!==active.start.refs.ticketId) continue;
+        if (endedTurns.get(turnKey(active.start))>=row.ms) continue;
+        interrupt(id,active.last.ms);
+      }
+    } else if (event==='turn/start') {
+      // Another start in this history cannot time the missing end. The last
+      // confirmed activity is the only safe bound across a restart gap.
+      if (turn) interrupt(key,turn.last.ms);
+      open.set(key,{start:row,last:row});
+      if (refs.missingEnd || refs.interrupted) interrupt(key,row.ms);
+    } else if (turn && (nativeTurn(row)==null || nativeTurn(turn.start)==null || nativeTurn(row)===nativeTurn(turn.start))) {
+      if (event==='turn/end') open.delete(key);
+      else if (event==='session/end-seed' || refs.interrupted || refs.missingEnd) interrupt(key,row.ms);
+      else if (/^(?:assistant|user|request|job|tool|step)\//.test(event)) turn.last=row;
+    }
+  }
+  if (reviews.size) for (const row of lane.rows) {
+    if (row.role==='router' && nativeTurn(row)!=null && reviews.has(turnKey(row))) row.review=true;
+  }
+  if (boundaries.length) {
+    lane.actions=lane.actions.concat(boundaries).sort(chronological);
+    lane.interruptions=boundaries.filter(row=>row.missingEnd);
+  }
+}
+
 // Match only within the recorded history and turn. Jobs can outlive their
 // starting turn. A turn closer cancels a pending call without timing it.
 function timelineActivity(lane) {
@@ -2530,6 +3084,14 @@ function timelineActivity(lane) {
     (row.event===ticketEvent && row.outcome==='running' || row.role==='worker' && row.event==='tool/call'));
   for (const row of lane.actions) {
     const {event,refs,ms} = row;
+    if (!row.observation && (event==='timeline/process-stop' || processStopEvents.has(event))) {
+      const activeAtStop=call=>(refs.pid==null || call.refs.pid==null || call.refs.pid===refs.pid) &&
+        (refs.generation==null || call.refs.generation==null || call.refs.generation===refs.generation);
+      for (const call of calls) if (activeAtStop(call)) { calls.delete(call); row.closures=(row.closures || 0)+1; }
+      for (const [key,job] of jobs) if (activeAtStop(job)) { jobs.delete(key); row.closures=(row.closures || 0)+1; }
+      if (row.external && row.closures) lane.interruptions.push({...row,interrupted:true,missingEnd:true,inferredEnd:true});
+      if (row.external) continue;
+    }
     if (row.error) hasErrors=true;
     // An attached router turn belongs to another history. Its end must
     // never close a worker turn or override a successful later admission.
@@ -2586,7 +3148,7 @@ function timelineActivity(lane) {
         row.delegationId ??= call.delegationId;
         row.closures=1;
       }
-    } else if (event==='turn/end' || event==='session/end-seed') {
+    } else if (event==='turn/end' || event==='session/end-seed' || row.missingEnd) {
       for (const call of calls) {
         if (call.refs.sessionId!==refs.sessionId || call.refs.historyId!==refs.historyId ||
             turn!=null && (call.refs.nativeTurn ?? call.nativeTurn)!==turn) continue;
@@ -2595,10 +3157,18 @@ function timelineActivity(lane) {
       }
       for (const [key,start] of steps) if (!start || start.refs.historyId===refs.historyId &&
         start.refs.sessionId===refs.sessionId && (turn==null || start.refs.nativeTurn===turn)) steps.delete(key);
+      if (row.processStop) {
+        for (const [key,job] of jobs) if (job.refs.historyId===refs.historyId && job.refs.sessionId===refs.sessionId) {
+          jobs.delete(key);
+          row.closures++;
+        }
+      }
     } else if (event==='job/registered') jobs.set(keyOf(refs.sessionId,refs.historyId,row.call ?? row.id),row);
     else if (event==='job/settled' && row.call!=null && jobs.delete(keyOf(refs.sessionId,refs.historyId,row.call)))
       row.closures=1;
 
+    if (row.waitKind==='waiting_human' && !terminal(row.outcome)) row.outcome='waiting';
+    if (lane.state==='waiting' && !row.observation && ['turn/start','user/message','tool/call'].includes(event)) lane.state='running';
     if (row.outcome && (!terminal(lane.state) || terminal(row.outcome) || event===ticketEvent)) lane.state=row.outcome;
     if (row.turnOutcome) lane.turn=row.turnOutcome;
     else if (event==='turn/start' || event==='step/start' || event==='tool/call' || event==='user/message') lane.turn=null;
@@ -2800,8 +3370,13 @@ function timelineFlow(rows, byOrg, root, transfers) {
     const result=held ? undefined : edge.result;
     const start=sent && !sent.observation ? sent.ms : -Infinity;
     // Never time a transfer to an arbitrary later activity or collection.
+    const transfer=(from,to)=>{
+      const span={from,to,kind:'handoffWaitMs'};
+      parent.waitSpans.push(span);
+      transfers.push({from,to,kind:'handoffMs'});
+    };
     if (edge.out?.measured && edge.in?.measured && edge.in.event===incomingEvent && edge.in.ms>start)
-      transfers.push({from:start,to:edge.in.ms,kind:'handoffMs'});
+      transfer(start,edge.in.ms);
     if (!sent && !edge.reply) continue;
     const returned = held ? undefined : result ? earliest(edge.reply,result) : edge.reply;
     if (sent && !returned) {
@@ -2810,7 +3385,7 @@ function timelineFlow(rows, byOrg, root, transfers) {
       else if (!child.routingFailed) pendingChildren.add(child);
     }
     if (result?.measured && edge.reply?.measured && edge.reply.ms>result.ms)
-      transfers.push({from:result.ms,to:edge.reply.ms,kind:'handoffMs'});
+      transfer(result.ms,edge.reply.ms);
     const emit=(row,back)=>{
       const handoff={id:'ho-'+(back?'return-':'dispatch-')+(sent?.id ?? row.id),kind:back?'return':'dispatch',
         fromLaneId:back?child.id:parent.id,toLaneId:back?parent.id:child.id,at:row.observation?null:row.at,label:back?'交回结果':'派发任务'};
@@ -2846,12 +3421,13 @@ function timelineFlow(rows, byOrg, root, transfers) {
 
 function timelineStage(row,review) {
   const {event,role}=row;
-  if (row.review || event==='gateway/events/snapshot' || row.tool==='orchestrator_report' ||
-      review && role==='router') return 'review';
+  if (row.review || row.refs.reviewRelay || ['review','result_review'].includes(row.refs.stage) ||
+      event==='gateway/events/snapshot' || ['orchestrator_report','orchestrator_result_review'].includes(row.tool)) return 'review';
+  if (review && role==='router' && event!==outgoingEvent && event!=='core/decision/snapshot') return 'review';
   if (event===outgoingEvent || role==='router' || event==='core/decision/snapshot') return 'route';
   if (event===incomingEvent || role==='jarvis' || role==='gateway' || event==='gateway/command/snapshot' ||
       event==='core/trigger/snapshot' || event==='core/disposition/snapshot') return 'intake';
-  return 'work';
+  return /^(?:turn|step|job|assistant|user|request|tool|core)\//.test(event) ? 'work' : 'idle';
 }
 
 function timelineSummary(row) {
@@ -2910,9 +3486,95 @@ function timelineDurations(spans,from,to,segments) {
   return totals;
 }
 
+const clockBuckets=['toolMs','modelMs','executingMs','reviewMs','routingMs','intakeMs',
+  'slotWaitMs','waitingMaterialsMs','handoffWaitMs','waitingHumanMs','waitingChildrenMs','idleMs','unclassifiedMs'];
+const stateBuckets={intake:'intakeMs',routing:'routingMs',review:'reviewMs',executing:'executingMs',
+  waiting_human:'waitingHumanMs',waiting_children:'waitingChildrenMs',waiting_slot_or_material:'waitingMaterialsMs',idle:'idleMs'};
+
+// A sweep first within each department and then across departments. Productive
+// work wins over a simultaneous wait elsewhere. Within a lane a measured
+// transfer replaces inferred phase time. A tool and its enclosing model step
+// are charged only once. Error markers never enter this sweep.
+export function computeTimelineStates({segments,spans=[],from,to}) {
+  const points=[], result=[], active=new Map();
+  function add(start,end,state,activity,priority) {
+    start=Math.max(from,start);
+    end=Math.min(to,end);
+    if (!(start<end)) return;
+    const item={state,activity,priority};
+    points.push({ms:start,item,change:1},{ms:end,item,change:-1});
+  }
+  for (const s of segments) {
+    const state=s.state ?? timelineState[s.kind] ?? s.kind;
+    const activity=s.activity ?? stateBuckets[state];
+    const priority=clockBuckets.indexOf(activity);
+    if (priority<0 || !Object.hasOwn(stateBuckets,state)) continue;
+    add(s.from ?? Date.parse(s.startedAt),s.to ?? Date.parse(s.endedAt),state,activity,priority);
+  }
+  for (const {from:start,to:end,kind} of spans) {
+    if (kind==='toolMs' || kind==='modelMs') add(start,end,null,kind,kind==='toolMs' ? -5 : -4);
+    if (measuredWaits.includes(kind)) add(start,end,'waiting_slot_or_material',kind,measuredWaits.indexOf(kind)-3);
+  }
+  // Fixed priorities keep each boundary O(1) even for deeply overlapping spans.
+  points.push({ms:to,change:0});
+  points.sort((a,b)=>a.ms-b.ms);
+  let cursor=from;
+  for (const {ms,item,change} of points) {
+    if (ms>cursor) {
+      let state,activity;
+      for (let rank=-5;rank<clockBuckets.length;rank++) {
+        const first=active.get(rank)?.values().next().value;
+        if (!first) continue;
+        activity ??= first.activity;
+        state=first.state;
+        if (state) break;
+      }
+      if (['modelMs','toolMs'].includes(activity) && !productiveStates.has(state)) state='executing';
+      state ??= 'idle';
+      activity ??= 'unclassifiedMs';
+      const previous=result.at(-1);
+      if (previous?.state===state && previous.activity===activity) previous.to=ms;
+      else result.push({from:cursor,to:ms,state,activity,isWorking:productiveStates.has(state)});
+      cursor=ms;
+    }
+    if (change===1) {
+      if (!active.has(item.priority)) active.set(item.priority,new Set());
+      active.get(item.priority).add(item);
+    } else if (change===-1) active.get(item.priority).delete(item);
+  }
+  return result;
+}
+
+// Round at boundaries rather than rounding each share independently. The last
+// boundary is exactly the elapsed duration, including unknown and idle time.
+function clockPercentages(durations,totalDurationMs) {
+  let elapsed=0,prior=0;
+  return Object.fromEntries(Object.entries(durations).map(([key,ms])=>{
+    elapsed+=ms;
+    const current=totalDurationMs ? Math.round(elapsed / totalDurationMs * 100) : 0;
+    const percent=current-prior;
+    prior=current;
+    return [key,percent];
+  }));
+}
+
+export function computeWallClockBuckets(input) {
+  const intervals=computeTimelineStates(input);
+  const states=Object.fromEntries(Object.keys(stateBuckets).map(state=>[state,0]));
+  const buckets=Object.fromEntries(clockBuckets.map(name=>[name,0]));
+  for (const {from,to,state,activity} of intervals) {
+    states[state]+=to-from;
+    buckets[activity]+=to-from;
+  }
+  const totalDurationMs=input.to-input.from;
+  return {totalDurationMs,states,buckets,percentages:clockPercentages(buckets,totalDurationMs),
+    statePercentages:clockPercentages(states,totalDurationMs),intervals};
+}
+
 function timelineLane(lane,until,breakdown,activity) {
   const {rows,id,status}=lane;
-  const events=lane.markers.length ? [...rows,...lane.markers].sort(chronological) : rows;
+  const events=lane.markers.length || lane.interruptions?.length || lane.firstWait ?
+    [...rows,...lane.markers,...(lane.interruptions ?? []),...(lane.firstWait?[lane.firstWait]:[])].sort(chronological) : rows;
   const initial=events.find(row=>!row.observation);
   const timed=lane.firstDispatch && (!initial || lane.firstDispatch.ms<initial.ms) ? lane.firstDispatch : initial;
   // Untimed lanes still carry errors and usage, but have no execution bounds.
@@ -2922,8 +3584,9 @@ function timelineLane(lane,until,breakdown,activity) {
   const segments=[], usage=usageTotals();
   let segment, pending=0, busy=0, review=false, errorCount=0, recoveredErrorCount=0;
   let previousCommand, previousLabel;
-  function enter(kind,role,row) {
-    if (segment?.kind===kind) {
+  const errorStates={recovered:0,superseded:0,awaiting_human:0,unresolved:0};
+  function enter(kind,role,row,activity) {
+    if (segment?.kind===kind && segment.activity===activity && !segment.interrupted) {
       if (role) {
         segment._roles.add(role);
         if (segment._roles.size>1) segment.role='runtime';
@@ -2931,9 +3594,11 @@ function timelineLane(lane,until,breakdown,activity) {
       return;
     }
     if (segment) segment.end=Math.min(end,row.ms);
-    segment={id:'seg-'+id+'-'+row.id+'-'+kind,kind,label:timelineLabels[kind],role,startedAt:row.at,
+    const state=timelineState[kind] ?? kind;
+    segment={id:'seg-'+id+'-'+row.id+'-'+kind,kind,state,activity,isWorking:productiveStates.has(state),
+      label:timelineLabels[state],role,startedAt:row.at,
       end,active:false,stepCount:0,toolCallCount:0,modelMs:0,toolMs:0,...usageTotals(),errorCount:0,
-      recoveredErrorCount:0,summary:timelineLabels[kind],milestones:[],errors:[],
+      recoveredErrorCount:0,summary:timelineLabels[state],milestones:[],errors:[],
       _roles:new Set(role ? [role] : [])};
     segments.push(segment);
   }
@@ -2942,6 +3607,14 @@ function timelineLane(lane,until,breakdown,activity) {
     if (row.observation) {
       if (!row.error && !row.usageStatus && (timed || segment)) continue;
       if (!segment) enter('intake','runtime',first);
+    }
+    if (row.missingEnd) {
+      busy=Math.max(0,busy-(row.closures ?? 0));
+      if (segment && segment.isWorking) {
+        segment.interrupted=segment.missingEnd=segment.inferredEnd=true;
+        if (!busy && row.ms<end) enter(pending?'wait_children':'idle','runtime',row);
+      }
+      continue;
     }
     if (row.handoff) {
       if (row.back) {
@@ -2956,20 +3629,28 @@ function timelineLane(lane,until,breakdown,activity) {
       continue;
     }
     const {event,role}=row;
-    if (lane.markers.length && !row.observation) {
+    if (!row.observation) {
       if (event==='tool/call' || event==='job/registered') busy++;
       if (row.closures) busy=Math.max(0,busy-row.closures);
     }
-    const silent=event==='request/header' || event==='request/context' || event==='system/message' ||
-      event==='developer/message' || event==='step/end' || event==='turn/end';
-    if (segment && silent && !row.error && !pending && !row.usageStatus) continue;
+    const silent=event==='request/header' || event==='request/context' || event==='system/message' || processStopEvents.has(event) ||
+      event==='developer/message' || event==='step/end' || event==='turn/end' || event==='session/end-seed';
+    const turnEnd=event==='turn/end' || event==='session/end-seed' || processStopEvents.has(event);
+    if (segment && silent && !turnEnd && !row.error && !pending && !row.usageStatus && !row.waitKind) continue;
     const internalPromptNoise=!row.error && event==='user/message' && typeof row.summary==='string' &&
       /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing |\{"(?:inlineCardComplete|ticket_id|kind)":)/i.test(row.summary.trim());
     const stateSnapshotOnly=(event===ticketEvent && !row.review ||
       event==='core/trigger/snapshot' || event==='core/disposition/snapshot') && !row.error;
-    if (!row.observation && (!segment || row.error || !silent && !stateSnapshotOnly && !internalPromptNoise && !(busy && event===outgoingEvent) &&
-        !(pending && (event===outgoingEvent || row.outcome==='waiting'))))
-      enter(timelineStage(row,review),Object.hasOwn(stageNames,role)?role:'runtime',row);
+    if (event==='core/decision/snapshot' || event===outgoingEvent) review=false;
+    if (!row.observation && row.waitKind && !terminal(row.outcome)) {
+      if (measuredWaits.includes(row.waitKind)) enter('waiting_slot_or_material','runtime',row,row.waitKind);
+      else enter(row.waitKind,'runtime',row);
+    } else if (!row.observation && (!segment || !row.error && !silent && (!stateSnapshotOnly ||
+        !segment.isWorking && row.activeAssignment && row.outcome==='running') && !internalPromptNoise && !(busy && event===outgoingEvent) &&
+        !(pending && (event===outgoingEvent || row.outcome==='waiting')))) {
+      const kind=timelineStage(row,review);
+      enter(kind,Object.hasOwn(stageNames,role)?role:'runtime',row,kind==='idle'?'unclassifiedMs':undefined);
+    }
     if (event==='step/start') segment.stepCount++;
     if (event==='tool/call') segment.toolCallCount++;
     if (row.usageStatus) {
@@ -2999,14 +3680,24 @@ function timelineLane(lane,until,breakdown,activity) {
       const milestone={id:row.id,at:row.observed ? null : row.at,kind,label};
       segment.milestones.push(milestone);
       if (row.error) {
+        const recoveryState=row.recoveryState && row.recoveryState!=='unresolved'
+          ? row.recoveryState : row.recovered ? 'recovered' : 'unresolved';
+        errorStates[recoveryState]++;
+        milestone.recoveryState=recoveryState;
         milestone.recovered=row.recovered;
-        segment.errors.push({id:row.id,at:milestone.at,summary:label,recovered:row.recovered});
+        segment.errors.push({id:row.id,at:milestone.at,summary:label,recovered:row.recovered,recoveryState});
         segment.errorCount++;
         errorCount++;
         if (row.recovered) { segment.recoveredErrorCount++; recoveredErrorCount++; }
       }
     }
-    if (!row.observation && pending && !busy && (event==='turn/end' || event==='step/end' || event==='tool/result' || event==='job/settled'))
+    if (!row.observation && turnEnd && segment.isWorking) {
+      if (row.interrupted || processStopEvents.has(event)) segment.interrupted=true;
+      if (row.ms<end && !busy) enter(pending?'wait_children':'idle','runtime',row);
+      review=false;
+    }
+    if (!row.observation && pending && !busy && segment.isWorking &&
+        (turnEnd || event==='step/end' || event==='tool/result' || event==='job/settled'))
       enter('wait_children','runtime',row);
   }
   segment.active=!closed;
@@ -3017,13 +3708,17 @@ function timelineLane(lane,until,breakdown,activity) {
     s.end=Math.max(start,Math.min(end,s.end));
     s.endedAt=timed ? isoTime(s.end) : null;
     s.durationMs=s.end-start;
-    if (s.kind!=='wait_children' && s.durationMs>0)
-      activity.push([start,1],[s.end,-1]);
     delete s.end;
     delete s._roles;
   }
+  const wallClock=computeWallClockBuckets({from:first.ms,to:end,segments,spans:[...lane.spans,...lane.waitSpans]});
+  for (const interval of wallClock.intervals) if (interval.isWorking)
+    activity.push([interval.from,1],[interval.to,-1]);
+  const waitingHuman=!closed && segment.state==='waiting_human';
+  const isWorking=!closed && segment.isWorking && !segment.interrupted;
   return {id,organizationId:id,organizationName:lane.name,depth:lane.depth,parentLaneId:lane.parent,
-    status,startedAt:first.at,endedAt:closed?last.at:null,durationMs:end-first.ms,lastActivityAt:last.at,
+    status:waitingHuman?'waiting':status,startedAt:first.at,endedAt:closed?last.at:null,durationMs:end-first.ms,lastActivityAt:last.at,
+    waitingHuman,isWorking,wallClock,errorStates,
     currentAction:terminal(status)?healthLabels[status]:lane.open?timelineSummary(lane.open):segment.summary,
     errorCount,recoveredErrorCount,...usage,segments};
 }
@@ -3049,11 +3744,19 @@ function timelineSnapshot(store,traceId,cacheable) {
   const owner=work?.[1] ?? /^ticket:([^:]+):/.exec(traceId)?.[1];
   const root=byOrg.get(owner) ?? byOrg.get(rows.find(row=>row.link?.outbound)?.org) ?? byOrg.get(rows[0].org);
   for (const lane of byOrg.values()) {
+    timelineClocks(store.db,lane);
     timelineActivity(lane);
     if (byOrg.size>1) for (const span of lane.spans) spans.push(span);
   }
   const {ordered,handoffs}=timelineFlow(rows,byOrg,root.id,spans);
   let first=rows.find(row=>!row.observation), last=rows.findLast(row=>!row.observation);
+  for (const lane of ordered) {
+    if (lane.firstWait && (!first || lane.firstWait.ms<first.ms)) first=lane.firstWait;
+    const interrupted=lane.interruptions?.filter(row=>row.processStop).sort(chronological).at(-1);
+    if (!interrupted || interrupted.ms<(lane.rows.findLast(row=>!row.observation)?.ms ?? -Infinity)) continue;
+    if (!lane.waiting && !terminal(lane.status)) lane.status='stopped';
+    if (!last || interrupted.ms>last.ms) last=interrupted;
+  }
   // A completed snapshot can be the first record we receive. Its original
   // submit predates the row's own completion clock.
   for (const row of rows) if (row.dispatch) {
@@ -3079,12 +3782,15 @@ function buildTimeline(snapshot,now) {
   const until={ms:end,closed:closed || status==='unknown',single:ordered.length===1};
   const lanes=ordered.map(lane=>timelineLane(lane,until,breakdown,activity));
   if (!until.single) Object.assign(breakdown,timelineDurations(spans,start,end));
+  const {intervals,...wallClock}=computeWallClockBuckets({from:start,to:end,segments:lanes.flatMap(lane=>lane.wallClock.intervals)});
+  const errorStates={recovered:0,superseded:0,awaiting_human:0,unresolved:0};
   let activeLaneCount=0,parallelPeak=0,concurrent=0,errorCount=0,recoveredErrorCount=0,open;
   for (const lane of lanes) {
+    for (const state of Object.keys(errorStates)) errorStates[state]+=lane.errorStates[state];
     errorCount+=lane.errorCount;
     recoveredErrorCount+=lane.recoveredErrorCount;
     if (until.closed || terminal(lane.status) || lane.endedAt) continue;
-    if (lane.status==='running') activeLaneCount++;
+    if (lane.isWorking) activeLaneCount++;
     const command=byOrg.get(lane.id).open;
     if (command && (!open || command.ms<open.ms)) open=command;
   }
@@ -3094,12 +3800,14 @@ function buildTimeline(snapshot,now) {
   const openCommand=open ? {organizationName:byOrg.get(open.org).name,summary:timelineSummary(open),
     elapsedMs:Math.max(0,now-open.ms)} : null;
   const idleMs=last ? Math.max(0,now-last.ms) : null;
-  const code=closed ? status : !last ? 'attention' : idleMs<=90_000 ? 'active' : openCommand ? 'long_command' :
+  const waitingHuman=!closed && lanes.some(lane=>lane.waitingHuman) && !activeLaneCount;
+  const code=closed ? status : waitingHuman ? 'waiting_human' : !last ? 'attention' : idleMs<=90_000 ? 'active' : openCommand ? 'long_command' :
     idleMs<=180_000 ? 'attention' : 'stalled';
   const action=openCommand ? openCommand.organizationName+'正在执行命令' :
     code==='stalled' ? '暂时没有新进展，请查看最近的日志' :
     code==='attention' ? '还在等待新的执行记录' : lanes[0].currentAction;
-  const reason=closed ? healthLabels[code] : !last ? '还没有可核实的执行时间' : Math.floor(idleMs/1000)+' 秒前有更新 · '+action+
+  const reason=closed ? healthLabels[code] : waitingHuman ? '请查看最近的问题，回复或确认后就能继续' :
+    !last ? '还没有可核实的执行时间' : Math.floor(idleMs/1000)+' 秒前有更新 · '+action+
     (activeLaneCount>1 ? '，'+activeLaneCount+' 个部门并行推进中' : '');
   const genericTitle=new Set(['queued','sent','accepted','delivered','pending','running','applied','command','ticket','completed','failed','stopped']);
   const isInternalPrompt=text=>typeof text==='string' &&
@@ -3123,8 +3831,8 @@ function buildTimeline(snapshot,now) {
   return {traceId,title,
     status,startedAt:first?.at ?? isoTime(now),updatedAt:last?.at ?? null,nowAt:isoTime(now),totalDurationMs:end-start,
     health:{code,label:healthLabels[code],reason,lastActivityAt:last?.at ?? null,idleMs,activeLaneCount,parallelPeak,
-      openCommand,errorCount,recoveredErrorCount,unresolvedErrorCount:errorCount-recoveredErrorCount},
-    breakdown,lanes,handoffs:handoffs.map(edge=>({...edge}))};
+      waitingHuman,openCommand,errorStates,errorCount,recoveredErrorCount,unresolvedErrorCount:errorCount-recoveredErrorCount},
+    breakdown,wallClock,lanes,handoffs:handoffs.map(edge=>({...edge}))};
 }
 
 export class LogStore {
@@ -3172,6 +3880,7 @@ export class LogStore {
         WHERE event='instance/native-delivery/snapshot' AND json_extract(refs,'$.reviewAdmission') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS entries_org ON entries(organization_id,id);
       CREATE INDEX IF NOT EXISTS entries_turn_starts ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.sessionSeq')) WHERE event='turn/start';
+      CREATE INDEX IF NOT EXISTS entries_timeline_stops ON entries(organization_id,at) WHERE event IN (${processStops});
       CREATE INDEX IF NOT EXISTS entries_turn_inputs ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'),json_extract(refs,'$.sessionSeq')) WHERE event='user/message';
       CREATE INDEX IF NOT EXISTS entries_session_turn ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'))
         WHERE json_extract(refs,'$.sessionId') IS NOT NULL AND json_extract(refs,'$.nativeTurn') IS NOT NULL;
@@ -3270,6 +3979,13 @@ export class LogStore {
     this.linkLegacySnapshots();
     this.indexFailedAttempts();
     indexRoutingRefs(this.db);
+    initializeAttribution(this.db);
+    this.attribution=attributionReader(this.db);
+    this.db.function('classify_operation_error',errorReader(this));
+    this.db.exec(`CREATE VIEW IF NOT EXISTS v_classified_errors AS
+      SELECT id,at,event,organization_id,trace_id,refs,classify_operation_error(id) AS recoveryState
+      FROM entries WHERE level='error'`);
+    this.classifiedError=this.db.prepare('SELECT recoveryState FROM v_classified_errors WHERE id=?');
     this.usageIndex = new UsageIndex(this.db);
     this.usageIndex.batch();
     // Only histories already present at startup can predate tool receipts.
@@ -3531,9 +4247,29 @@ export class LogStore {
   }
   turnContext(sessionId,turn,seq, historyId=null) {
     const row=this.db.prepare("SELECT refs FROM entries WHERE event='user/message' AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.historyId') IS ? AND json_extract(refs,'$.nativeTurn')=? AND json_extract(refs,'$.sessionSeq')<=? ORDER BY json_extract(refs,'$.sessionSeq') DESC LIMIT 1").get(sessionId,historyId,turn,seq);
-    return row?JSON.parse(row.refs):undefined;
+    if (row) return JSON.parse(row.refs);
+    // Most turns have no envelope on the start event. Never scan all earlier
+    // turns in a long-running session just to prove that this one has none.
+    const start=this.db.prepare(`SELECT refs FROM entries INDEXED BY entries_attributed_starts WHERE event='turn/start'
+      AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.historyId') IS ?
+      AND json_extract(refs,'$.nativeTurn')=? AND json_extract(refs,'$.sessionSeq')<=?
+      AND json_type(refs,'$.attribution')='object' ORDER BY json_extract(refs,'$.sessionSeq') DESC LIMIT 1`)
+      .get(sessionId,historyId,turn,seq);
+    if(start)return {attribution:JSON.parse(start.refs).attribution};
   }
   append(record, sourceKey) {
+    const attribution=operationAttribution(record.attribution ?? record.refs?.attribution,record.organizationId,record.role,record.refs);
+    if (!attribution && record.refs?.attribution!==undefined) {
+      const {attribution:invalid,...refs}=record.refs;
+      record={...record,refs};
+    }
+    if (attribution) {
+      const refs=attributedRefs(record.refs,attribution);
+      const traceId=record.traceId?.startsWith('work:') ? record.traceId :
+        attribution.workRef ? `work:${record.organizationId}:${attribution.workRef}` :
+          `ticket:${record.organizationId}:${attribution.ticketId}`;
+      record={...record,refs,traceId};
+    }
     if (record.event === 'assistant/attempt') {
       const issue = modelFailure(record.refs?.modelUsage, record.detail?.sessionEvent?.data);
       if (issue) record = { ...record, ...issue };
@@ -3898,8 +4634,28 @@ export class LogStore {
       return buildTimeline(timelineSnapshot(this,trace,cacheable),Date.now());
     } finally { this.db.exec('RELEASE timeline_read'); }
   }
+  rebuildOperationLogsAttribution(options) {
+    return rebuildOperationLogsAttribution(this,options);
+  }
   usage(parameters) {
     return this.usageIndex.page(parseUsageQuery(parameters));
+  }
+  recoveryState(id) {
+    return this.classifiedError.get(id)?.recoveryState??'unresolved';
+  }
+  projectAttribution(entry) {
+    if(entry.level==='error')entry.recoveryState=this.recoveryState(entry.id);
+    const result=this.attribution(entry.organizationId,entry.role,entry.refs);
+    if (result?.attribution) {
+      entry.refs=attributedRefs(entry.refs,result.attribution);
+      entry.traceId=result.trace;
+    } else if (result?.bucket) {
+      entry.attributionBucket=result.bucket;
+      entry.traceId=`turn:${entry.refs.historyId}:${entry.refs.nativeTurn}`;
+      for(const key of ['attribution','workRef','ticketId','assignmentId']) delete entry.refs[key];
+      entry.refs.relatedWorkRefs=(result.traces??[]).map(trace=>trace.split(':').slice(2).join(':'));
+    }
+    return entry;
   }
   list(query, { resolveTraceInfo } = {}) {
     this.usageIndex.batch(16);
@@ -3933,6 +4689,7 @@ export class LogStore {
         // count, page, level change and poll. Keep the admission exclusions.
         if (cache.related?.trace !== query.trace) {
           const ids = new Set(cache.failures.get(query.trace)?.keys());
+          for(const row of replayRows(this.db,query.trace))ids.add(row.id);
           const related = this.db.prepare(`SELECT id FROM entries WHERE organization_id=?
             AND id NOT IN (SELECT value FROM json_each(?))
             AND EXISTS (SELECT 1 FROM json_each(entries.refs,'$.relatedWorkRefs') WHERE value=?)`);
@@ -3941,8 +4698,16 @@ export class LogStore {
         }
         where.push(traceWithFailures);
         values.push(query.trace, cache.related.json);
+        where.push(eligibleAttribution('entries',false,true));
+        values.push(query.trace,query.trace);
       }
-      else if(ticketMatch){where.push("(trace_id=? OR (organization_id=? AND json_extract(entries.refs,'$.ticketId')=?))");values.push(query.trace,ticketMatch[1],ticketMatch[2]);}
+      else if(ticketMatch){
+        const ids=Array.from(replayRows(this.db,query.trace,ticketMatch),row=>row.id);
+        where.push("(trace_id=? OR (organization_id=? AND json_extract(entries.refs,'$.ticketId')=?) OR id IN (SELECT value FROM json_each(?)))");
+        values.push(query.trace,ticketMatch[1],ticketMatch[2],JSON.stringify(ids));
+        where.push(eligibleAttribution('entries',true));
+        values.push(ticketMatch[2]);
+      }
       else{where.push('trace_id=?');values.push(query.trace);}
     }
     if (query.q) { where.push("(title LIKE ? ESCAPE '!' OR summary LIKE ? ESCAPE '!' OR trace_id LIKE ? ESCAPE '!' OR log_detail(detail) LIKE ? ESCAPE '!')"); const pattern='%'+query.q.replace(/[!%_]/g,'!$&')+'%'; values.push(pattern,pattern,pattern,pattern); }
@@ -3968,7 +4733,7 @@ export class LogStore {
     const resultEvent = this.db.prepare(`SELECT json_remove(json_extract(log_detail(detail),'$.sessionEvent'),
       '$.data.message.content','$.data.error','$.data.meta') AS event FROM entries WHERE id=?`);
     const items = rows.slice(0, query.limit).map(row => {
-      const entry = this.usageIndex.summary(item(displayedEntry(row, cache.closures)));
+      const entry = this.projectAttribution(this.usageIndex.summary(item(displayedEntry(row, cache.closures))));
       if (row.corrupt) return entry;
       if (row.event === 'tool/call') {
         const preview = toolCallPreview(entry.refs?.toolName || row.title?.replace(/^调用工具 · /, ''), row.call_args);
@@ -4021,7 +4786,7 @@ export class LogStore {
     const related = evidence?.byEvent.get(row.id);
     row.corrupt = detail === corruptDetail;
     row.ignored = row.event === 'core/disposition/snapshot' && receipt?.outcome === 'ignored' && receipt.reason === 'targetEnded';
-    return { ...this.usageIndex.summary(item(displayedEntry(row, evidence?.closures))), detail,
+    return { ...this.projectAttribution(this.usageIndex.summary(item(displayedEntry(row, evidence?.closures)))), detail,
       ...(related ? { relatedTraces: [...related] } : {}) };
   }
   close() { this.db.close(); }

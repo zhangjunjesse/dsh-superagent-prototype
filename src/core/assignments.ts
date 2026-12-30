@@ -3,7 +3,7 @@ import { answerWorkerHelp, recordHelpDisposition, recordWorkerHelp, workerHelpEn
   type WorkerHelpRequest, type WorkerHelpReport, type WorkerHelpAnswer, type WorkerHelpState } from './worker-help.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment, waitsForPerson } from './model.ts'
+import { latestAssignment, liveTicket, reached, runningAssignment, waitsForPerson } from './model.ts'
 import type { Assignment, ReportState, Ticket, WorkerExecution } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -22,6 +22,25 @@ export interface WorkerReport {
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
   answers?: string
+}
+
+/** Read-only checks shared by the tool before staging and by Core on commit. */
+export function validateWorkerReport(ticket: Ticket, report: WorkerReport,
+  repo: Pick<EngineOptions['repo'], 'triggers' | 'threads'>): Assignment {
+  if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+  if (report.question && (report.state === 'ready' || report.answers)) throw new UserError('questionWithResult')
+  if (report.askedBy && !report.question) throw new UserError('askerWithoutQuestion')
+  const person = (id: string, channel: boolean) => {
+    const trigger = repo.triggers.get(id)
+    return !!trigger?.human && (!channel || !!trigger.channel) && reached(ticket, trigger, key => repo.threads.get(key), false)
+  }
+  if (report.askedBy && !person(report.askedBy, true)) throw new UserError('notAsker')
+  if (report.answers && !person(report.answers, false)) throw new UserError('notAnswerable')
+  const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+  if (!assignment) throw new UserError('unknownAssignment')
+  if (assignment.state === 'ended') throw new UserError('assignmentEnded')
+  if (workerHelpPending(ticket) && report.state === 'ready') throw new Error('Resolve pending Worker help before reporting ready')
+  return assignment
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 export const MAX_CONTINUATIONS = 3
@@ -340,24 +359,12 @@ export class Assignments extends EnginePart {
    */
   report(ticketId: string, report: WorkerReport, workerState: ReportState | null = report.state): Ticket {
     const ticket = this.require(ticketId)
-    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
-    if (report.question && (report.state === 'ready' || report.answers)) throw new UserError('questionWithResult')
-    if (report.askedBy && !report.question) throw new UserError('askerWithoutQuestion')
-    const person = (id: string, channel: boolean) => {
-      const trigger = this.repo.triggers.get(id)
-      return !!trigger?.human && (!channel || !!trigger.channel) && this.reaches(ticket, trigger, false)
-    }
-    if (report.askedBy && !person(report.askedBy, true)) throw new UserError('notAsker')
-    if (report.answers && !person(report.answers, false)) throw new UserError('notAnswerable')
-    const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
-    if (!assignment) throw new UserError('unknownAssignment')
-    if (assignment.state === 'ended') throw new UserError('assignmentEnded')
+    const assignment = validateWorkerReport(ticket, report, this.repo)
     const at = this.now()
     // A new worker report supersedes any unserved probe, including one queued just before help or review.
     const probes = new Set(ticket.inputs.filter(statusInput).map(input => input.id))
     if (ticket.delivery && probes.has(ticket.undelivered[0]!)) delete ticket.delivery
     ticket.undelivered = ticket.undelivered.filter(id => !probes.has(id))
-    if (workerHelpPending(ticket) && report.state === 'ready') throw new Error('Resolve pending Worker help before reporting ready')
     if (report.workerHelp) {
       if (report.state !== 'progress' || report.question !== undefined || report.askedBy || report.answers || report.questionBinding)
         throw new Error('Worker help is a progress update, independent of human questions')
@@ -411,6 +418,9 @@ export class Assignments extends EnginePart {
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
     const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
+    // A PR can stay open after this report. Bind the revision to readiness
+    // while the reporting assignment still owns its checkout.
+    if (report.state === 'ready' && outcome !== 'completed') this.tickets.requirePublishedWorkspace(ticket, assignment)
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
   }

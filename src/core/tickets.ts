@@ -9,7 +9,11 @@ import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { matchesReviewReport, reviewContext } from './result-reviews.ts'
-import { canRetry } from './stage.ts'
+import { canRetry, evaluateStage } from './stage.ts'
+import { matchesPullClose, PullRegistry, ticketPullIdentity } from './pull-registry.ts'
+import { bindCompletionPolicy, evaluateCompletionPolicy, preservesAssignmentPolicy, reportOnly, stageContext, trackedPulls, type Completion } from './completion-policy.ts'
+import { deriveAcceptance, dispatchAcceptance, dispatchRequirements } from './dispatch.ts'
+import type { AcceptanceSpec } from './acceptance-spec.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
@@ -77,8 +81,19 @@ export function pendingStatusRequest(ticket: Ticket) {
  * Intake, Evals, Assignments, and Engine delegate ticket and subscription mutations here.
  */
 export class Tickets extends EnginePart {
+  private readonly pullRegistry: PullRegistry
   constructor(options: EngineOptions, private readonly replies: Replies) {
     super(options)
+    this.pullRegistry = PullRegistry.forOwner(this.repo.tickets, mandate => this.dispatch.revalidate(mandate))
+  }
+
+  /** The report owner binds its staged revision inside the same transaction.
+   * Reviewed continuations must already have a published revision. */
+  requirePublishedWorkspace(ticket: Ticket, assignment: Assignment): void {
+    const executor: EngineOptions['executor'] & {
+      assertWorkspacePublished?(ticket: Ticket, assignment: Assignment): void
+    } = this.options.executor
+    executor.assertWorkspacePublished?.(ticket, assignment)
   }
 
   /**
@@ -87,13 +102,24 @@ export class Tickets extends EnginePart {
    * gave the Eval its strength, or the Eval's last Trigger for an Eval recorded before `primary` existed.
    */
   create(id: string, decisionId: string, mandate: Mandate, evaluation: Pick<Evaluation, 'triggerIds' | 'primary'>,
-    outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, at: string): void {
+    outcome: Extract<AssessmentOutcome, { kind: 'accept' }> & { acceptanceSpec?: AcceptanceSpec }, at: string): void {
     const { triggerIds } = evaluation
     // Fall back to the last trigger for Evals recorded before `primary` existed.
     const primary = this.repo.triggers.get(evaluation.primary ?? triggerIds.at(-1)!)
     const origin = { triggerId: primary?.id ?? triggerIds[0]!, triggerIds }
-    let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
+    const acceptance = dispatchAcceptance(outcome.acceptanceSpec, primary?.dispatch?.acceptanceSpec)
+    const requirements = dispatchRequirements(primary?.dispatch)
+    let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, ...acceptance, ...structuredClone(requirements),
+      channels: [], assignments: [], inputs: [], undelivered: [],
       createdAt: at, updatedAt: at, origin }
+    if (primary?.source === 'github' || primary?.source === 'feishu') {
+      const sources: EngineOptions['scope'] & {
+        instance?(id: string): { enabled: boolean; config: { repository?: unknown } } | undefined
+      } = this.options.scope
+      const github = sources.instance?.('github')
+      if (github?.enabled && typeof github.config.repository === 'string' && github.config.repository)
+        ticket.birthRepository = github.config.repository.toLowerCase()
+    }
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
@@ -103,6 +129,19 @@ export class Tickets extends EnginePart {
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
     const assignment = latestAssignment(ticket)
     if (!assignment || ticket.assignments.length !== 1 || assignment.state !== 'pending') throw new Error('Missing initial assignment')
+    // A host can fill missing targets, but cannot replace the original dispatch.
+    for (const field of ['completionPolicy', 'joinBarrier', 'projectProfile'] as const) {
+      if (requirements[field] && JSON.stringify(requirements[field]) !== JSON.stringify(ticket[field])) throw new UserError('commandConflict')
+    }
+    const derived = primary?.dispatch?.acceptanceSpec ? undefined : deriveAcceptance(ticket, primary)
+    const pinned = dispatchAcceptance(ticket.acceptanceSpec ?? acceptance.acceptanceSpec ?? derived, acceptance.acceptanceSpec)
+    if (pinned.acceptanceSpec) {
+      ticket.acceptanceSpec = assignment.acceptanceSpec = pinned.acceptanceSpec
+      // The original worker and delegated assignment readers both page this text. Keep the original
+      // instructions and include the complete criteria. No authorization is parsed from this projection.
+      if (ticket.execution) ticket.execution.assignment = [ticket.execution.assignment, JSON.stringify(pinned)].filter(Boolean).join('\n\n')
+    }
+    bindCompletionPolicy(ticket, true)
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
@@ -114,13 +153,25 @@ export class Tickets extends EnginePart {
    * @throws UserError when the ticket is unknown or has ended.
    */
   bind(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
-    if (!liveTicket(this.require(ticketId))) throw new UserError('ticketEnded')
-    this.subscribe(ticketId, thread)
     const ticket = this.require(ticketId)
-    const followed = threadKey(thread)
-    const follow = ticket.follows?.find(item => item.thread === followed)
-    // Re-binding a thread reopens it if previously closed; `own` remains true once set.
-    if (follow) { follow.own ||= own; delete follow.closed } else ticket.follows = [...ticket.follows ?? [], { thread: followed, own }]
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    this.pullRegistry.bind(ticket, thread, own)
+    if (thread.source === 'github' && !ticket.pullRepositories?.[threadKey(thread)]) {
+      const follow = ticket.follows!.find(item => item.thread === threadKey(thread))!
+      const identity = ticketPullIdentity(ticket, follow)
+      if (identity?.repository && !follow.repository) {
+        follow.repository = identity.repository
+        if (identity.repoId !== identity.repository) follow.repoId = identity.repoId
+      }
+    }
+    // A mounted project can first become known after the worker starts.
+    if (!ticket.acceptanceSpec && (ticket.pullGrants?.length || ticket.execution?.taskBranchBindings?.length)) {
+      const spec = deriveAcceptance(ticket, this.repo.triggers.get(ticket.origin.triggerId))
+      const assignment = latestAssignment(ticket)
+      if (spec && assignment) ticket.acceptanceSpec = assignment.acceptanceSpec = spec
+    }
+    bindCompletionPolicy(ticket)
+    this.subscribe(ticketId, thread)
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
     return ticket
@@ -130,13 +181,13 @@ export class Tickets extends EnginePart {
    * work has not finished (see `unfinished`); such work ends the ticket once it reports ready.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
-    const closed = threadKey(thread)
-    for (const ticket of this.repo.tickets.open()) {
-      const follow = ticket.follows?.find(item => item.thread === closed && !item.closed)
+    const open = this.repo.tickets.open()
+    for (const ticket of open) {
+      const follow = ticket.follows?.find(item => !item.closed && matchesPullClose(ticket, item, thread, open))
       if (!follow) continue
       follow.closed = { at, outcome }
       this.repo.tickets.save(ticket)
-      const done = this.followsDone(ticket)
+      const done = this.followsDone(ticket, 'close')
       if (!done || this.unfinished(ticket, at)) continue
       // Work resumed after the close and finished ends now.
       const resumed = Date.parse(latestAssignment(ticket)?.createdAt ?? '') > Date.parse(at)
@@ -144,15 +195,51 @@ export class Tickets extends EnginePart {
     }
   }
   /**
-   * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
-   * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
+   * All delivery PRs count, including those opened by other departments. Only
+   * non-PR conversations retain the original own-thread completion rule.
    */
-  followsDone(ticket: Ticket): Follow['closed'] {
+  followsDone(ticket: Ticket, event: 'report' | 'close' = 'report'): Follow['closed'] | Completion {
+    if (!preservesAssignmentPolicy(ticket)) return
+    if (ticket.completionPolicy !== undefined && !reportOnly(ticket.completionPolicy)) {
+      const assignment = latestAssignment(ticket)
+      // Only the reporting transaction may attest which inputs and PR generations it covered.
+      // In particular, a close after a reopen cannot renew an old ready report, even on a clock tie.
+      if (event === 'report' && assignment?.report?.state === 'ready') {
+        assignment.readyContext = stageContext(ticket)
+        this.repo.tickets.save(ticket)
+      } else if (event === 'close' && !assignment?.readyContext) return
+      return evaluateCompletionPolicy(this.reportedWork(ticket))
+    }
     const follows = ticket.follows ?? []
+    const pulls = trackedPulls(ticket)
+    if (pulls.length) {
+      if (pulls.some(p => !p.follow.closed)) return
+      const rejected = pulls.find(p => p.follow.closed?.outcome === 'closed')
+      if (rejected) return rejected.follow.closed
+      return pulls.map(p => p.follow.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+    }
     const own = follows.filter(item => item.own)
     const counted = own.length ? own : follows
     if (!counted.length || counted.some(item => !item.closed)) return undefined
     return counted.map(item => item.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+  }
+
+  /** A standalone source can deliver a new message after the last step. The
+   * original hand-back path sends an untouched message to a fresh evaluation
+   * on close. It must never be counted as accepted or discarded by this PR. */
+  private reportedWork(ticket: Ticket): Ticket {
+    const policy = ticket.completionPolicy, assignment = latestAssignment(ticket)
+    if (!ticket.birthRepository || !policy?.reportRequired || policy.requiredPulls.length !== 1
+      || policy.deliverables.length || ticket.acceptanceSpec || ticket.joinBarrier || assignment?.report?.state !== 'ready'
+      || !assignment.idleAt || assignment.resultReviews?.length) return ticket
+    const { idleAt, report } = assignment
+    const inputs = ticket.inputs.filter(input => {
+      if (input.kind !== 'trigger' || !input.human || input.readAt !== null || input.deliveredTo !== assignment.id
+        || input.at <= report.at || input.at > idleAt) return true
+      const trigger = this.repo.triggers.get(input.triggerId)
+      return !trigger || !this.owners(trigger).includes(ticket.id) || this.takenUp(ticket, trigger)
+    })
+    return inputs.length === ticket.inputs.length ? ticket : { ...ticket, inputs }
   }
   /**
    * The Trigger to attach to a ticket, once the ticket may take it.
@@ -247,6 +334,9 @@ export class Tickets extends EnginePart {
   /** Replace a reviewed executor result with remaining authorized work, keeping all original inputs and evidence. */
   continueReviewed(ticket: Ticket, previous: Assignment, reviewId: string, instructions: string, targetInstanceId?: string, targetInstanceIds?: string[]): Assignment {
     if (workerHelpPending(ticket)) throw new Error('Cannot reassign pending Worker help to another recipient')
+    if (latestAssignment(ticket)?.id !== previous.id || previous.state === 'ended')
+      throw new Error('上一轮工作已变化，请重新查看任务结果。')
+    this.requirePublishedWorkspace(ticket, previous)
     this.endAssignment(ticket, previous, 'continuedAfterReview')
     this.requeueUntaken(ticket, previous)
     const assignment = this.newAssignment(ticket)
@@ -354,6 +444,11 @@ export class Tickets extends EnginePart {
     if (first?.kind !== 'trigger') return
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
+    for (const follow of ticket.follows ?? []) {
+      if (follow.closed) continue
+      const ref = this.repo.threads.get(follow.thread)?.ref
+      if (ref) this.pullRegistry.link(ticket, ref, follow.own)
+    }
     const assignment = this.newAssignment(ticket)
     // A resumed ticket uses its original route. Never silently collapse a group to its first child.
     const original = ticket.assignments[0]!
@@ -452,7 +547,23 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
     const current = latestAssignment(ticket)
-    if (current && (outcome === 'completed' || outcome === 'merged')) this.options.resultReview?.verifyCompletion?.(ticket, current)
+    if (outcome === 'completed' || outcome === 'merged') {
+      if (!preservesAssignmentPolicy(ticket)) return
+      if (ticket.completionPolicy !== undefined && !reportOnly(ticket.completionPolicy)
+        && evaluateCompletionPolicy(this.reportedWork(ticket))?.outcome !== outcome) return
+      if (outcome === 'merged' && trackedPulls(ticket).some(p => p.follow.closed?.outcome !== 'merged')) return
+      const stage = evaluateStage(ticket)
+      if (stage && (stage.status !== 'approved' || current?.resultReviews?.at(-1)?.decision?.kind !== 'accept'
+        || current.report?.state !== 'ready' || ticket.undelivered.length || ticket.delivery || ticket.attention || workerHelpPending(ticket))) return
+      if ((stage || ticket.completionPolicy && !reportOnly(ticket.completionPolicy)) && !this.dispatch.revalidate(ticket.mandate)) return
+    }
+    if (current && (outcome === 'completed' || outcome === 'merged')) {
+      this.options.resultReview?.verifyCompletion?.(ticket, current)
+      // A ready report following a PR checked its revision when submitted.
+      // A remote merge can also arrive without a local report. Its stop
+      // schedules workspace release after commit, outside the source poll.
+      if (outcome === 'completed') this.requirePublishedWorkspace(ticket, current)
+    }
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
     const until = workerReadUntil(ticket)
@@ -502,6 +613,8 @@ export class Tickets extends EnginePart {
   /** Add a pending Assignment; a failed delivery to the one before it no longer concerns the ticket. */
   private newAssignment(ticket: Ticket, replaced?: Assignment): Assignment {
     const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
+    if (ticket.acceptanceSpec) assignment.acceptanceSpec = dispatchAcceptance(undefined, ticket.acceptanceSpec).acceptanceSpec
+    if (ticket.completionPolicy) assignment.completionPolicy = structuredClone(ticket.completionPolicy)
     if (replaced?.executionTarget) assignment.executionTarget = replaced.executionTarget
     if (replaced?.executionTargets?.length) assignment.executionTargets = [...replaced.executionTargets]
     if (replaced?.continuation) assignment.continuation = { ...replaced.continuation }

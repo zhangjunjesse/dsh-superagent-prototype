@@ -1,6 +1,8 @@
 /** Real DSH capabilities for the original Superagent application running in one independent business process. */
 import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { scopeOf, scopeParentOf } from '@deepseek-ai/dsh-scope';
 import * as original from '../../lib/process-runtime.js';
 import { workerBoundary, checkInstructionPaths } from './workspace-boundary.mjs';
@@ -10,14 +12,262 @@ import { workerQueueDenied } from './native-transport.mjs';
 import { NativeJournal, nativeHash } from './native-journal.mjs';
 import { executeWithCredentials } from './credential-execution.mjs';
 import { decodeEnvironment, scopedSubprocessEnvironment } from './native-environment.mjs';
-import { executeWorkerTool } from './worker-execution.mjs';
+import { executeWorkerTool, workerShellAccess } from './worker-execution.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 
 const deliveries = new WeakMap();
+const promptWorkspaces = new WeakMap();
+
+// The manager owns the live registry and mount fences. A context may host
+// multiple managers, and a restarted business process replaces its NativeHost.
+export function registerPromptWorkspace(manager) {
+  if (!manager?.ctx) return () => {};
+  const owners = promptWorkspaces.get(manager.ctx) ?? new Set();
+  promptWorkspaces.set(manager.ctx, owners);
+  owners.add(manager);
+  return () => owners.delete(manager);
+}
+
+// Only the host's active link pins and original grants identify repositories.
+// A writable local slot, a branch name or a skill never proves remote access.
+async function promptWorkspace(host, { ticketId, ticketDir }, workRef, signal) {
+  const { instanceId } = host.config;
+  const manager = [...(promptWorkspaces.get(host.ctx) ?? [])].find(owner =>
+    owner.instances.get(instanceId)?.native === host && !owner.closing);
+  const hub = manager?.workspaceRuntime?.workspaceHub ?? manager?.workspaceAllocator?.store;
+  if (!hub?.db || !ticketId || !ticketDir) return {};
+  const { restrictRemoteGrant } = await import('../workspace-hub/shared-task-store.mjs');
+  const read = () => {
+    signal?.throwIfAborted();
+    host.active();
+    if (manager.closing || manager.instances.get(instanceId)?.native !== host || manager.topologyTransitions?.has(instanceId))
+      throw new Error('组织已变化，请重新核对项目。');
+    const registry = hub.repositories?.registryFor(instanceId) ?? manager.workspaceRuntime?.repoRegistry ?? hub.repoRegistry ??
+      manager.workspaceAllocator?.broker?.registry;
+    if (!registry) return [];
+    const tree = [...manager.instances.values()].map(({ config }) => ({ id: config.instanceId, parent: config.allowedParents[0] }));
+    const permitted = registry.resolveEffectiveOrgRepos(instanceId, tree);
+    const pins = hub.db.prepare(`SELECT DISTINCT s.projectKey,s.leaseId,s.fence,s.slotPath,s.workRef,s.role,s.initialSha,
+      b.birthRepoGrant,b.remoteGrant,g.userOriginGrant,g.remoteGrant AS originalGrant
+      FROM ticket_workspaces w JOIN ticket_slot_links l USING(mountId)
+      JOIN slot_leases s ON s.slotId=l.slotId AND s.leaseId=l.leaseId AND s.fence=l.fence AND s.workRef=w.workRef
+      LEFT JOIN ticket_birth_grants b ON b.instanceId=w.instanceId AND b.ticketId=w.ticketId AND b.workRef=w.workRef AND b.repoId=s.projectKey
+      LEFT JOIN work_repo_grants g ON g.workRef=w.workRef AND g.repoId=b.repoId
+      WHERE w.instanceId=? AND w.ticketId=? AND w.ticketDir=? AND w.ownerPid=? AND w.ownerStartedAt=?
+      ORDER BY s.projectKey`).all(instanceId, ticketId, ticketDir, process.pid, Math.trunc(performance.timeOrigin));
+    const selected = [];
+    for (const pin of pins) {
+      const repo = permitted.find(item => item.repoId === pin.projectKey);
+      // Never turn a partial match on a multi-repository task into a unique binding.
+      if (!repo || !pin.birthRepoGrant || !pin.userOriginGrant || workRef && pin.workRef !== workRef || !hub.isSlotActive(pin)) return [];
+      const grant = restrictRemoteGrant(repo, pin.role, pin.birthRepoGrant, pin.userOriginGrant,
+        pin.originalGrant ? JSON.parse(pin.originalGrant) : 'read-verify',
+        pin.remoteGrant ? JSON.parse(pin.remoteGrant) : 'read-verify');
+      const repoRole = grant.role === 'release-merge' && grant.allowedActions.some(a => a === 'gh_pr_merge' || a === 'prod_deploy') ? 'release-merge'
+        : grant.allowPush && grant.allowedActions.includes('gh_pr_create') ? 'branch-write' : 'read-verify';
+      selected.push({ scope: { projectId: repo.projectId, repoId: repo.repoId, repoRole },
+        leaseId: pin.leaseId, fence: pin.fence, headSha: pin.initialSha });
+    }
+    return selected;
+  };
+  const mounted = read(), repoScopes = mounted.map(item => item.scope);
+  // Several repositories can share project instructions. Keep every grant
+  // separate and never choose one repository's revision for the whole set.
+  const common = repoScopes[0]?.projectId;
+  const workspace = common && repoScopes.every(scope => scope.projectId === common)
+    ? { projectId: common, repoScopes } : { repoScopes };
+  if (!workRef || mounted.length !== 1) return workspace;
+  const [{ scope: { projectId, repoId }, headSha }] = mounted;
+  const revision = hub.listRevisions(workRef).findLast(row => row.kind === 'git-tree' && row.repoKey === repoId &&
+    row.headSha === headSha && row.sourceBinding?.projectId === projectId && row.sourceBinding.repoId === repoId);
+  if (!revision) return workspace;
+  // A later hand-off can describe just the last commit. Recompute the full
+  // comparison in the host's bare repository, including both sides of renames.
+  const baseSha = revision.taskBaseSha ?? revision.baseSha;
+  const valid = value => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+  if (!valid(headSha) || !valid(baseSha) || basename(repoId) !== repoId) return workspace;
+  const { gitRun } = await import('../workspace-hub/bare-hub.mjs');
+  const changedFiles = (await gitRun(join(hub.dataRoot, 'repos', repoId + '.git'),
+    ['diff', '--name-only', '--no-renames', '-z', baseSha, headSha, '--'], { signal })).split('\0').filter(Boolean);
+  if (nativeHash(read()) !== nativeHash(mounted)) throw new Error('仓库或权限已变化，请重新核对本次改动。');
+  return { ...workspace, projectRevision: { kind: 'git-tree', sourceBinding: { projectId, repoId }, headSha,
+    baseSha, taskBaseSha: baseSha, changedFiles, changedFileCount: changedFiles.length } };
+}
+
+// Always include a parent of each possible starting directory. Git only
+// compares ceilings as it moves upward; a ceiling at cwd alone is ineffective.
+export function workspaceGitEnvironment({ stateDir, workspace, workspacesRoot, dataRoot, cwd }, environment = {}) {
+  const roots = [stateDir, stateDir && dirname(stateDir), workspacesRoot, workspace && dirname(workspace),
+    cwd && dirname(cwd), dataRoot, dataRoot && dirname(dataRoot)].filter(Boolean);
+  const ceilings = new Set(roots.map(root => realpathSync.native(root)));
+  for (const path of (environment.GIT_CEILING_DIRECTORIES ?? process.env.GIT_CEILING_DIRECTORIES ?? '').split(delimiter)) {
+    if (path) ceilings.add(path);
+  }
+  return { ...environment, GIT_CEILING_DIRECTORIES: [...ceilings].join(delimiter) };
+}
+
+// Skill directories can be created after the Agent starts. Pin the physical
+// location of the existing prefix so a later link cannot move the boundary.
+function physicalSkillRoot(path) {
+  try { return realpathSync.native(path); }
+  catch (error) {
+    if (error.code !== 'ENOENT' || dirname(path) === path) throw error;
+    return join(physicalSkillRoot(dirname(path)), basename(path));
+  }
+}
+
+// Each Agent gets its own provider. Adding organization paths to the common
+// preset would advertise one team's skills in every other team's Session.
+export function organizationSkillConfig({ workspace, skillDirectory, customSkillDirs = [], bundledSkillDir }) {
+  const roles = fileURLToPath(new URL('../../skills/sj-roles', import.meta.url));
+  const directories = new Set();
+  for (const base of [workspace, skillDirectory].filter(Boolean)) {
+    for (const kind of ['.dsh', '.agents']) {
+      const root = resolve(base, kind, 'skills');
+      if (relative(physicalSkillRoot(root), join(physicalSkillRoot(resolve(base)), kind, 'skills')))
+        throw new Error('组织技能目录不能通过链接指向其他位置。');
+      directories.add(root);
+    }
+  }
+  if (existsSync(roles)) directories.add(roles);
+  for (const path of [...customSkillDirs, bundledSkillDir, process.env.DSH_BUNDLED_SKILL_DIR]) if (path) directories.add(resolve(path));
+  return { includeDefaultRoots: false, customSkillDirs: [...directories], watchFollowSymlinks: false,
+    ...(process.platform === 'darwin' && { watchUsePolling: true, watchPollIntervalMs: 1000 }) };
+}
+
+export function organizationSkillProvider(scope, control, config, watch = true, reserved = new Set()) {
+  const anchor = scope.get('profileContext')?.installAnchor ??
+    (process.env.JARVIS_DSH_PACKAGE ? join(process.env.JARVIS_DSH_PACKAGE, 'package.json') : import.meta.url);
+  const { FileSystemSkillProvider } = createRequire(anchor)('@deepseek-ai/dsh-skill-filesystem');
+  const settings = organizationSkillConfig(config);
+  const roots = settings.customSkillDirs.map(physicalSkillRoot);
+  const contains = (root, path) => {
+    const part = relative(root, path);
+    return !isAbsolute(part) && part !== '..' && !part.startsWith(`..${sep}`);
+  };
+  // DSH follows links during discovery and loading even when its watchers
+  // don't. Check both the skill body and the resource directory it grants.
+  function allowed(candidate, skill = candidate) {
+    if (reserved.has(candidate.name) || reserved.has(skill.name)) return false;
+    const paths = new Set([candidate.locator?.path, candidate.locator?.directory, skill.path, skill.resourceBase?.path]);
+    try {
+      const physical = [...paths].map(path => realpathSync.native(path));
+      return roots.some(root => physical.every(path => contains(root, path)));
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return false;
+      throw error;
+    }
+  }
+  class OrganizationSkillProvider extends FileSystemSkillProvider {
+    async list(options) {
+      const result = await super.list(options);
+      const candidates = (Array.isArray(result) ? result : result.candidates).filter(candidate => allowed(candidate));
+      return Array.isArray(result) ? candidates : { ...result, candidates };
+    }
+    async get(candidate, options) {
+      if (!allowed(candidate)) return;
+      const skill = await super.get(candidate, options);
+      if (skill && allowed(candidate, skill)) return skill;
+    }
+  }
+  return new OrganizationSkillProvider(scope, control, { ...settings, providerName: 'superjarvis-organization', watch });
+}
+
+// DSH reports instruction changes for paths touched by read/write/edit. The
+// ordinary workspace rule rejects *all* outgoing links, including repo/. For
+// a verified mount, apply the same digest and link checks in its physical tree.
+async function checkedInstructions(boundary, binding, instanceId, source, claimed) {
+  const { cwd, assignmentId, policy: { ticketId } } = binding;
+  if (await checkInstructionPaths(boundary, cwd, source, claimed)) return true;
+  if (!ticketId || !source.changes?.length || !await checkInstructionPaths(boundary, cwd, { ...source, changes: [] })) return false;
+  const project = source.baselineIdentity ? resolve(cwd, JSON.parse(source.baselineIdentity).projectRoot) : boundary;
+  for (const change of source.changes) {
+    if (await checkInstructionPaths(boundary, cwd, { ...source, changes: [change] }, claimed)) continue;
+    const file = resolve(project, change.path);
+    if (!['repo', 'repos'].includes(relative(cwd, file).split(sep)[0])) return false;
+    let access;
+    try {
+      access = workerShellAccess({ workspace: cwd, instanceId, ticketId, assignmentId, args: { workdir: dirname(file) } });
+      if (!access.env.SUPERJARVIS_SLOT_LEASE_ID || !await checkInstructionPaths(access.workdir, access.workdir,
+        { changes: [{ ...change, path: basename(file) }] }, true)) return false;
+      access.check();
+    } catch { return false; }
+    finally { access?.finish(); }
+  }
+  return true;
+}
 const nativeOwners = new WeakMap();
 const lifecycleGuards = new WeakMap();
 const preparedAssembly = Symbol('dsh-superagent-native-assembly');
 const byName = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+const skillKey = name => name.replace(/^dsh-superagent-/, '');
+// Translate only installed role identifiers. A workspace path remains a path,
+// and cannot confer a built-in role by sharing the card's filename.
+const roleAliases = new Map([
+  ['sj-independent-test', 'sj-qa-verifier'], ['sj-quality-review', 'sj-quality-reviewer'],
+  ['sj-development', 'sj-developer'], ['sj-ops', 'sj-release-ops'], ['sj-release', 'sj-release-ops'],
+  ['sj-group-intake', 'sj-coordinator'], ['sj-rd-management', 'sj-coordinator'],
+  ['sj-requirements', 'sj-requirements'],
+]);
+for (const name of roleAliases.values()) roleAliases.set(name, name);
+export function canonicalWorkerSkill(name) {
+  return typeof name === 'string' ? roleAliases.get(skillKey(name)) ?? name : name;
+}
+const skillAllowed = (policy, name) => !policy.reserved.has(name) || policy.skills.some(skill => skill.name === name);
+
+// Saved cards already include their effective user edits. The package still
+// owns their reference directories. Neither a selected external name nor an
+// identically named workspace file can opt a different project into a card.
+export async function sessionSkills(host, policy) {
+  const context = policy.skillContext;
+  const requirements = policy.role === 'worker' && policy.selectedSkills?.some(name => canonicalWorkerSkill(name) === 'sj-requirements');
+  const catalog = context || requirements ? original.loadVersionedSkills() : new Map();
+  const selected = new Set();
+  const role = canonicalWorkerSkill(context?.roleSkill);
+  if (role && catalog.get(role)?.kind === 'role') selected.add(role);
+  if (requirements) {
+    if (catalog.get('sj-requirements')?.kind !== 'role') throw new Error('找不到需求分析手册，请检查安装文件。');
+    selected.add('sj-requirements');
+  }
+  if (context?.runbook) {
+    const { repoScopes } = await promptWorkspace(host, { ticketId: policy.ticketId, ticketDir: policy.cwd });
+    const [scope] = repoScopes ?? [];
+    if (policy.role !== 'worker' || context.repoRole !== 'release-merge' || catalog.get(context.runbook)?.kind !== 'runbook' ||
+        repoScopes?.length !== 1 || scope.repoRole !== 'release-merge' ||
+        scope.projectId !== context.projectId || scope.repoId !== context.repoId)
+      throw new Error('项目、仓库或发布权限已经变化，请重新核对操作手册。');
+    selected.add(context.runbook);
+  }
+  const seen = new Map();
+  for (const skill of policy.skills) {
+    const name = canonicalWorkerSkill(skillKey(skill.name)), card = catalog.get(name);
+    if (card && !selected.has(name)) continue;
+    if (seen.has(name)) continue;
+    seen.set(name, card ? { ...skill, name, resourceDirectory: card.resourceDirectory } : skill);
+  }
+  for (const name of selected) {
+    const { description, content, resourceDirectory } = catalog.get(name);
+    if (!seen.has(name)) seen.set(name, { name, description, content, resourceDirectory });
+  }
+  const reserved = new Set();
+  for (const name of [...catalog.keys(), ...seen.keys(), ...[...roleAliases.keys()].filter(key => catalog.has(canonicalWorkerSkill(key)))]) {
+    reserved.add(name); reserved.add('dsh-superagent-' + name);
+  }
+  const selectedSkills = [...new Set(policy.selectedSkills ?? [])].filter(name => !reserved.has(name)).sort();
+  return { skills: [...seen.values()].sort(byName), selectedSkills, reserved };
+}
+
+// Only the shell journal can produce a notice. Discard any stale or duplicated
+// proposal in the inbox, then take the current state once at the real step.
+function appendShellEvidence(binding, shell, messages, step) {
+  if (binding.role !== 'worker' || !messages.length && step <= 1) return;
+  const ids = new Set(messages.map(message => message.id));
+  for (const message of shell.annotations(binding.id)) {
+    if (ids.has(message.id)) continue;
+    messages.push(message);
+    ids.add(message.id);
+  }
+}
 const ownerReasons = new Set(['review_required', 'cancelled', 'pending_messages', 'pending_delivery', 'pending_followup', 'pending_help']);
 const toolOutput = Object.freeze({
   schema: Object.freeze({ type: 'object', additionalProperties: true }),
@@ -33,7 +283,7 @@ function immutableDescriptor(value) {
   return Object.freeze(Object.fromEntries(Object.keys(value).sort().map(key => [key, immutableDescriptor(value[key])])));
 }
 function compiledSurface(binding, policy, externalSkills) {
-  const digest = nativeHash([policy.skills, policy.skillDirectory, externalSkills]);
+  const digest = nativeHash([policy.skillContext, policy.skills, policy.skillDirectory, externalSkills]);
   const signature = nativeHash([policy.role, policy.promptRevision, digest, [...policy.allowedTools].sort(), policy.tools]);
   if (binding.surface?.signature === signature) return binding.surface;
   return Object.freeze({ signature,
@@ -42,6 +292,36 @@ function compiledSurface(binding, policy, externalSkills) {
   });
 }
 const fileTools = new Set(['read', 'read_image', 'glob', 'grep', 'write', 'edit']);
+// Report only a ticket-relative target to the constraint resolver. Keep the
+// managed repo mount name, but never rely on a user-created alias below it.
+// An ambiguous path carries no proof and is refused by must_not_touch.
+function protectedWritePath(workspace, requested) {
+  if (typeof requested !== 'string' || !requested) return;
+  const logical = resolve(workspace, requested), local = relative(workspace, logical);
+  if (!local || isAbsolute(local) || local === '..' || local.startsWith('..' + sep)) return;
+  const parts = local.split(sep);
+  const mount = parts[0].toLowerCase() === 'repos' ? 2 : parts[0].toLowerCase() === 'repo' ? 1 : 0;
+  if (mount >= parts.length) return;
+  const root = resolve(workspace, ...parts.slice(0, mount));
+  const canonical = resolve(physicalSkillRoot(root), ...parts.slice(mount));
+  if (relative(canonical, physicalSkillRoot(logical))) return;
+  return parts.join('/');
+}
+const deployDenied = () => new Error('生产发布需要用 jarvis_prod_deploy 单独运行。请先确认仓库、拉取请求和要发布的版本。');
+// The shim can request only an exact candidate. The broker independently
+// checks both proofs and records the submitted operation before the send.
+export function productionCommand(args, policy) {
+  const command = args?.command;
+  if (typeof command !== 'string') return;
+  const plain = command.normalize('NFKC').replace(/['"`^]|\\\r?\n/gu, '');
+  const remote = /(?:^|[^\w-])(?:ssh|scp|sftp|rsync|plink|pscp|sshpass)(?:\.exe)?(?=\s|$)/i;
+  if (remote.test(plain) && (policy?.skillContext?.repoRole === 'release-merge' ||
+      /(?:^|[^a-z0-9])prod(?:uction)?(?:[^a-z0-9]|$)/i.test(plain))) throw deployDenied();
+  if (!/\bjarvis_prod_deploy\b/i.test(plain)) return;
+  const exact = /^jarvis_prod_deploy[ \t]+--repo-id[ \t]+([\p{L}\p{N}_.-]{1,200})[ \t]+--pr[ \t]+([1-9]\d*)[ \t]+--revision[ \t]+((?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64}))$/u.exec(command.trim());
+  if (!exact || !Number.isSafeInteger(Number(exact[2])) || args.run_in_background) throw deployDenied();
+  return { repoId: exact[1], prNumber: Number(exact[2]), revision: exact[3] };
+}
 const samePath = (a, b) => {
   const canonical = value => { const path = realpathSync.native(value); return process.platform === 'win32' ? path.toLowerCase() : path; };
   return canonical(a) === canonical(b);
@@ -60,6 +340,10 @@ const errorValue = error => {
   return error;
 };
 const admissionAuthority = policy => ({ role: policy.role, ...(policy.ticketId ? { ticketId: policy.ticketId } : {}), ...(policy.assignmentId ? { assignmentId: policy.assignmentId } : {}) });
+function verifyRouterDelivery(policy, input) {
+  if (policy.routerRequestSeq !== undefined && (input.mode !== 'steer' || input.requestId !== policy.routerNativeRequestId))
+    throw new Error('分派请求已变化，已停止发送之前的消息。');
+}
 const activityFingerprint = work => nativeHash(work.map(item => [item.kind, item.id]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 const acknowledgedContext = (message, rows) => rows.some(row => row.state === 'acknowledged' && row.hash === nativeHash(row.input) &&
   typeof row.input.mode === 'object' && typeof row.input.mode?.inject === 'string' && original.messageId(row.input.requestId) === message.id &&
@@ -160,6 +444,21 @@ export function installNativeLifecycleGuard(ctx, instances) {
     };
     guard = { configurations, refresh, bind }; lifecycleGuards.set(ctx, guard);
     ctx.on('agent/created', ({ agent }) => { refresh(); bind(agent); });
+    // agent/request only selects the model. DSH awaits prepareCall afterwards.
+    // Run the final check after any asynchronous request or credential middleware,
+    // when the adapter iterator is first advanced, never merely when it is built.
+    ctx.on('llm/stream', async function* (options, next) {
+      const agent = options.sessionId && ctx.agents.get(options.sessionId);
+      const host = agent && nativeOwners.get(agent)?.host;
+      const binding = host?.bindings.get(options.sessionId);
+      if (!host?.operationGate && !binding?.pendingRequest) {
+        if (!host && owners.has(options.sessionId)) throw new Error('原任务已停止，无法继续发送请求。');
+        yield* next();
+        return;
+      }
+      if (!binding || binding.agent !== agent) throw new Error('原任务已变化，无法继续发送请求。');
+      yield* host.sendRequest(binding, options, next);
+    });
   }
   for (const config of instances) guard.configurations.set(realpathSync.native(config.stateDir), config);
   guard.refresh();
@@ -167,7 +466,9 @@ export function installNativeLifecycleGuard(ctx, instances) {
 }
 
 export class NativeHost {
-  constructor(ctx, config, peer, { managementOnly = false, isCurrent = () => true, adoption, capabilityHold, modelCatalog, operationGate, credentials } = {}) {
+  constructor(ctx, config, peer, { managementOnly = false, isCurrent = () => true, adoption, capabilityHold, modelCatalog, operationGate, credentials, workspaceAllocator, dataRoot } = {}) {
+    this.workspaceAllocator = workspaceAllocator;
+    this.workspaceRoots = { ...config, dataRoot: dataRoot ?? config.dataRoot };
     this.credentials = credentials;
     this.ctx = ctx; this.config = config; this.managementOnly = managementOnly; this.isCurrent = isCurrent;
     this.modelCatalog = modelCatalog;
@@ -379,8 +680,9 @@ export class NativeHost {
   }
   async owner(method, input, signal) {
     this.active();
-    const registersArtifacts = method === 'tool' && input.name === 'orchestrator_report' && input.args?.artifacts?.length;
-    return this.wire.call(method, input, signal, registersArtifacts ? 180000 : undefined);
+    const workspaceOperation = method === 'tool' && input.name === 'orchestrator_report'
+      || method === 'authorize' && input.operation === 'request';
+    return this.wire.call(method, input, signal, workspaceOperation ? 900_000 : undefined);
   }
   async policy(sessionId, bind = false, queueRequestId) {
     const policy = await this.owner('policy', { sessionId, bind, ...(queueRequestId && { queueRequestId }) });
@@ -393,7 +695,20 @@ export class NativeHost {
       if (tools.some(t => t.name === tool.name) || policy.allowedTools.includes(tool.name)) throw new Error('Reserved credential tool name');
       tools.push(tool);
     }
-    return { ...policy, tools: tools.sort(byName), skills: [...policy.skills].sort(byName), environment: decodeEnvironment(policy.environment) };
+    if (policy.routerRequestSeq !== undefined && (policy.role !== 'orchestrator' ||
+        !Number.isSafeInteger(policy.routerRequestSeq) || policy.routerRequestSeq < 1 ||
+        typeof policy.routerRequestId !== 'string' || !policy.routerRequestId ||
+        typeof policy.routerNativeRequestId !== 'string' || !policy.routerNativeRequestId))
+      throw new Error('无法确认当前分派请求，请刷新后重试。');
+    const prepared = { ...policy, tools: tools.sort(byName), ...await sessionSkills(this, policy),
+      environment: workspaceGitEnvironment({ ...this.workspaceRoots, cwd: policy.cwd }, decodeEnvironment(policy.environment)) };
+    // The compatibility callback carries a Router invocation token in the
+    // assignment slot. It is not a Worker assignment or delivery authority.
+    if (policy.routerRequestSeq !== undefined && policy.assignmentId !== undefined) {
+      if (policy.assignmentId !== 'router-request:' + policy.routerRequestSeq) throw new Error('分派请求编号不一致。');
+      delete prepared.assignmentId;
+    }
+    return prepared;
   }
   binding(id) {
     const binding = this.bindings.get(id);
@@ -444,6 +759,7 @@ export class NativeHost {
     if ((persisted || live) && !trusted && !previous) throw new Error('Persisted DSH Session has no verified instance ownership');
     if (trusted && (trusted.role !== policy.role || !samePath(trusted.cwd, policy.cwd) || trusted.ticketId !== policy.ticketId)) throw new Error('Original Session ownership does not match the adoption manifest');
     if (persisted?.header?.cwd && !samePath(persisted.header.cwd, input.cwd)) throw new Error('Persisted native Session has a different workspace');
+    if (policy.role === 'worker') workerBoundary(this.config.workspace, realpathSync.native(policy.cwd));
     this.journal.bind({ id: input.sessionId, role: input.role, cwd: realpathSync.native(input.cwd) });
     const preset = input.role === 'worker' ? 'dsh-superagent-worker' : 'dsh-superagent-router';
     // Use the same workspace placement and Session controller as original
@@ -509,6 +825,9 @@ export class NativeHost {
     binding.disposers.push(scope.tools.guard(execution => {
       if (this.lifecycleStopping || this.closed || this.closing || !this.isCurrent() || execution.agent !== agent || this.bindings.get(binding.id) !== binding) return 'Native instance request is no longer active';
       if (!binding.effective?.has(execution.name)) return 'Tool is outside this Session role or organization capability';
+      // A shared DSH preset can also publish role names. Do not load a
+      // shadowed disk card or a card belonging to another assignment.
+      if (execution.name === 'skill' && !skillAllowed(binding.policy, execution.arguments?.name)) return '这项技能不属于当前任务。';
       if (this.capabilityHold?.frozen) return 'Worker capability application has frozen native tool invocations';
       return binding.role === 'orchestrator' ? original.noWait(execution, () => this.routed(agent)) : undefined;
     }));
@@ -516,26 +835,70 @@ export class NativeHost {
       this.lifecycleAdmission();
       execution.signal = AbortSignal.any([execution.signal, this.lifetime.signal].filter(Boolean));
       return this.trackExecution(async () => {
-        const shell = binding.role === 'worker' && ['bash', 'pwsh'].includes(execution.name);
-        const operation = shell && this.operationGate && this.environment.synchronousSpawn ? this.shellOperation(binding, execution) : undefined;
-        let id, result;
+        const command = ['bash', 'pwsh'].includes(execution.name);
+        const shell = binding.role === 'worker' && command;
+        const args = execution.arguments;
+        const commandName = execution.name, commandText = args?.command, background = args?.run_in_background;
+        const deploy = command && productionCommand(args, binding.policy);
+        const checkCommand = () => {
+          if (execution.name !== commandName || command && (execution.arguments?.command !== commandText ||
+              execution.arguments?.run_in_background !== background)) throw new Error('要运行的命令已变化，请重新确认。');
+        };
+        const gate = this.operationGate, ticketId = binding.policy.ticketId, assignmentId = binding.assignmentId;
+        if (deploy && (!shell || !gate || !this.environment.synchronousSpawn || binding.parent)) throw deployDenied();
+        const operation = shell && gate && this.environment.synchronousSpawn ? this.shellOperation(binding, execution) : undefined;
+        let id, result, access, deployment, registered;
         try {
+          // The shell spawn and the later broker dispatch are two separate
+          // launches. Pin both snapshots before either owner authorization.
+          if (deploy) {
+            deployment = gate.open({ sessionId: binding.id, ticketId, assignmentId, tool: execution.name,
+              signal: execution.signal, deployment: true });
+            if (!operation || !deployment?.deploymentSignal || !deployment.consumePermit) throw deployDenied();
+          }
           await this.verifyInvocation(binding, 'tool', execution.name, execution.signal, operation?.id, operation);
           this.capabilityAdmission();
+          checkCommand();
           operation?.check(false);
           id = execution.callId ?? ++this.invocationSequence;
           binding.toolInvocations ??= new Map(); binding.toolInvocations.set(id, execution.name);
           let attempt;
-          const environment = shell ? workerShellEnvironment(binding.policy.environment, this.config.instanceId, binding.id)
+          if (shell) access = workerShellAccess({ workspace: binding.cwd, args: execution.arguments,
+            instanceId: this.config.instanceId, ticketId: binding.policy.ticketId, assignmentId: binding.assignmentId });
+          const environment = shell ? { ...workerShellEnvironment(binding.policy.environment, this.config.instanceId, binding.id), ...access.env }
             : binding.policy.environment;
+          if (deployment) {
+            const tool = execution.name;
+            await this.verifyInvocation(binding, 'tool', tool, execution.signal, deployment.id, deployment);
+            const { registerDeploymentPermit } = await import('./host-repo-broker.mjs');
+            const check = () => {
+              this.capabilityAdmission();
+              checkCommand();
+              execution.signal.throwIfAborted();
+              access.check();
+              if (this.operationGate !== gate || this.bindings.get(binding.id) !== binding ||
+                  binding.assignmentId !== assignmentId || binding.policy.ticketId !== ticketId ||
+                  !binding.effective.has(tool) || binding.toolInvocations.get(id) !== tool) throw deployDenied();
+            };
+            check();
+            deployment.check(true);
+            registered = registerDeploymentPermit({ ...deploy, instanceId: this.config.instanceId, ticketId,
+              assignmentId, leaseToken: access.env.SJ_REPO_LEASE, signal: deployment.deploymentSignal,
+              launch: start => deployment.consumePermit(() => { check(); return start(); }) });
+            environment.SJ_PROD_PERMIT = registered.id;
+          }
           // Missing credentials and invalid references have no command to recover.
           // Record the attempt only when we actually enter the DSH dispatcher.
           const dispatch = () => {
+            checkCommand();
             if (shell && typeof execution.arguments?.command === 'string') {
               attempt = this.shell.start({ sessionId: binding.id, rootSession: binding.parent ?? binding.id, ticketId: binding.policy.ticketId,
                 assignmentId: binding.assignmentId, authority: [admissionAuthority(binding.policy), binding.policy.allowedTools, binding.policy.environment],
                 cwd: binding.cwd, execution, name: execution.name, args: execution.arguments, sweep: true });
               environment.SUPERJARVIS_RUN_ID = attempt.id;
+              // Resolve the logical mount only once. Persist the original
+              // ticket-relative request, never a path that could be reused.
+              execution.arguments = { ...args, workdir: access.workdir };
             }
             return next();
           };
@@ -547,7 +910,8 @@ export class NativeHost {
                   !binding.effective.has(execution.name)) throw new Error('Credential command ownership changed');
             }, () => attempt?.deniedBeforeSpawn());
             result = await this.environment.run(environment, run, shell ? (start, method) => {
-              const launch = () => operation ? operation.launch(start, method, attempt) : start();
+              const checkedStart = () => { checkCommand(); access.check(); return start(); };
+              const launch = () => operation ? operation.launch(checkedStart, method, attempt) : checkedStart();
               return attempt ? this.processes.launch(attempt, launch) : launch();
             } : undefined);
           }
@@ -555,6 +919,10 @@ export class NativeHost {
           attempt?.result(result?.value, result?.isError === true);
           return result;
         } finally {
+          registered?.finish();
+          deployment?.finish();
+          if (access) execution.arguments = args;
+          access?.finish();
           if (id !== undefined) binding.toolInvocations.delete(id);
           operation?.complete(result);
         }
@@ -569,9 +937,11 @@ export class NativeHost {
       if (result.kind !== 'enter') return result;
       const messages = [];
       for (const message of result.messages) {
+        if (message.source?.kind === 'superjarvis-shell' || message.id?.startsWith('sj-shell:')) continue;
+        if (message.source?.kind === 'skill-invocation' && !skillAllowed(binding.policy, message.source.name)) continue;
         // A restored inbox can still contain an update from the old preset.
         if (message.source?.kind === 'agent-instructions' && (!boundary ||
-          !await checkInstructionPaths(boundary, binding.cwd, message.source, payload.messages.some(item => item.id === message.id)))) continue;
+          !await checkedInstructions(boundary, binding, this.config.instanceId, message.source, payload.messages.some(item => item.id === message.id)))) continue;
         messages.push(message);
       }
       if (this.lifecycleStopping) return { kind: 'reject' };
@@ -580,8 +950,8 @@ export class NativeHost {
       const admitted = messages.filter(message => !revoked.has(message.id));
       // Join the next real step without waking an idle Worker or changing
       // the static prompt. The Session event acknowledges committed notices.
-      if (binding.role === 'worker' && (admitted.length || payload.step > 1))
-        admitted.push(...this.shell.annotations(binding.id));
+      if (this.bindings.get(binding.id) !== binding || !this.isCurrent()) return { kind: 'reject' };
+      appendShellEvidence(binding, this.shell, admitted, payload.step);
       return { ...result, messages: admitted };
     }, { prepend: true }));
     if (!descendant) {
@@ -624,19 +994,10 @@ export class NativeHost {
           ? { ...tool, description: tool.description + ' Inspect with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Completion arrives automatically. End the turn instead of polling.' }
           : tool) };
     }, { prepend: true }));
-    binding.disposers.push(scope.on('agent/request', async (_payload, next) => {
-      this.capabilityAdmission();
-      await this.admitted(binding, _payload.signal);
-      await this.verifyInvocation(binding, 'request', undefined, _payload.signal);
-      this.capabilityAdmission();
-      const result = await next();
-      this.capabilityAdmission();
-      return result;
-    }, { prepend: true }));
-    if (!descendant) {
-      const skills = scope.inject(['skills'], child => { binding.skillScope = child; binding.skillSignature = undefined; this.refreshSkills(binding); });
-      binding.disposers.push(() => skills.dispose()); await skills;
-    }
+    binding.disposers.push(scope.on('agent/request', ({ signal }, next) =>
+      this.prepareRequest(binding, signal, next), { prepend: true }));
+    const skills = scope.inject(['skills'], child => { binding.skillScope = child; binding.skillSignature = undefined; this.refreshSkills(binding); });
+    binding.disposers.push(() => skills.dispose()); await skills;
     await this.refresh(binding, descendant);
   }
   routed(agent) {
@@ -645,6 +1006,66 @@ export class NativeHost {
       const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session) : projections?.stateOf?.(agent.session, 'agentPreset');
       return (selected ?? agent.session.header.agentPreset) === 'dsh-superagent-router';
     } catch { return false; }
+  }
+  async authorizeRequest(binding, signal) {
+    this.capabilityAdmission();
+    const gate = this.operationGate, policy = binding.policy, assignment = binding.assignmentId;
+    const ticketId = policy.ticketId ?? policy.attribution?.ticketId;
+    const assignmentId = assignment ?? policy.attribution?.assignmentId;
+    const sessionId = binding.parent ?? binding.id;
+    const check = () => {
+      this.capabilityAdmission();
+      signal?.throwIfAborted();
+      if (gate !== this.operationGate || this.bindings.get(binding.id) !== binding ||
+          binding.assignmentId !== assignment || binding.policy !== policy ||
+          binding.parent && this.bindings.get(binding.parent)?.assignmentId !== assignment)
+        throw new Error('任务已变化，未发送模型请求。');
+    };
+    // Capture all four revisions before waiting for delivery, policy or owner IPC.
+    const permit = gate?.openRequest({ sessionId, ticketId, assignmentId, role: binding.role, signal });
+    try {
+      if (gate && (!permit?.id || !permit.consumePermit)) throw new Error('无法核实本次模型请求的授权。');
+      await this.admitted(binding, signal);
+      check();
+      await this.verifyInvocation(binding, 'request', undefined, signal, permit?.id, permit);
+      check();
+      permit?.check(true);
+      if (permit) return { signal, permit, check };
+    } catch (error) { permit?.finish(); throw error; }
+  }
+  async prepareRequest(binding, signal, next) {
+    binding.pendingRequest?.permit.finish();
+    binding.pendingRequest = undefined;
+    const request = await this.authorizeRequest(binding, signal);
+    try {
+      const result = await next();
+      this.capabilityAdmission();
+      request?.check();
+      request?.permit.check(true);
+      if (request) binding.pendingRequest = request;
+      return result;
+    } catch (error) { request?.permit.finish(); throw error; }
+  }
+  async *sendRequest(binding, options, next) {
+    // Auxiliary calls don't go through agent/request and must never borrow a
+    // prepared model send. Every retry must obtain its own authorization.
+    const request = options.purpose ? await this.authorizeRequest(binding, options.signal) : binding.pendingRequest;
+    if (!request) throw new Error('无法确认本次模型请求属于当前任务。');
+    if (binding.pendingRequest === request) binding.pendingRequest = undefined;
+    let iterator, done = false;
+    try {
+      if (request.signal !== options.signal || options.sessionId !== binding.id)
+        throw new Error('无法确认本次模型请求属于当前任务。');
+      const first = request.permit.consumePermit(() => {
+        request.check();
+        iterator = next()[Symbol.asyncIterator]();
+        return iterator.next();
+      });
+      for (let step = await first; !(done = step.done); step = await iterator.next()) yield step.value;
+    } finally {
+      request.permit.finish();
+      if (!done) await iterator?.return?.();
+    }
   }
   // An explicit background job may return its id before the shell finishes
   // preparation. Retain admission only for that live job until spawn or settlement.
@@ -731,6 +1152,11 @@ export class NativeHost {
   async verifyInvocation(binding, operation, toolName, signal, operationId, shell) {
     const sessionId = binding.parent ?? binding.id;
     const assignment = binding.assignmentId;
+    const { routerRequestSeq, routerRequestId } = binding.policy;
+    const assertRouter = policy => {
+      if (policy.routerRequestSeq !== routerRequestSeq || policy.routerRequestId !== routerRequestId)
+        throw new Error('分派请求已变化，已停止处理之前的请求。');
+    };
     if (operationId && !shell?.fullPolicy) {
       // Only native Worker shells can use this lookup. A full policy from an
       // older owner cannot be mistaken for a response to this invocation.
@@ -741,22 +1167,30 @@ export class NativeHost {
       if (!fresh.allowedTools.includes(toolName)) throw new Error('Tool is outside the current organization or delegated capability');
     } else {
       const fresh = await this.policy(sessionId);
+      assertRouter(fresh);
       if (binding.role === 'worker' && binding.assignmentId !== fresh.assignmentId) throw new Error('Worker request belongs to an obsolete assignment');
       if (toolName && !fresh.allowedTools.includes(toolName) && !fresh.tools.some(tool => tool.name === toolName && (!binding.parent || toolName === this.credentials?.tool.name))) throw new Error('Tool is outside the current organization or delegated capability');
     }
+    // For gated file tools, check the file boundary here. The operation check
+    // needs the single-use id opened by executeWorkerTool for each launch.
+    const gatedFile = this.operationGate && operation === 'tool' && binding.fileDefinitions?.has(toolName);
     const receipt = await this.owner('authorize', { sessionId, operation, toolName, ...(assignment && { invocationAssignment: assignment }),
+      ...(gatedFile && { fileInvocation: { assignmentId: assignment, nativeFileAccess: binding.nativeFileAccess() } }),
       ...(operationId && { operationId }) }, signal);
     shell?.accept?.(receipt);
     signal?.throwIfAborted();
+    assertRouter(binding.policy);
     if (binding.role === 'worker' && (binding.assignmentId !== assignment || this.bindings.get(binding.id) !== binding ||
         toolName && !binding.effective.has(toolName))) throw new Error('Worker authorization changed during admission');
   }
   refreshSkills(binding) {
-    const signature = nativeHash([binding.policy.promptRevision, binding.policy.skills]);
+    const signature = nativeHash([binding.policy.promptRevision, binding.policy.skillContext, binding.policy.skills, binding.policy.skillDirectory]);
     if (!binding.skillScope || binding.skillSignature === signature) return;
     binding.skillSignature = undefined;
     for (const dispose of binding.skills.splice(0)) dispose();
-    for (const skill of binding.policy.skills) binding.skills.push(binding.skillScope.skills.register({ name: skill.name,
+    binding.skills.push(binding.skillScope.skills.registerProvider(control => organizationSkillProvider(binding.skillScope, control,
+      { ...this.config, skillDirectory: binding.policy.skillDirectory }, true, binding.policy.reserved)));
+    for (const skill of binding.parent ? [] : binding.policy.skills) binding.skills.push(binding.skillScope.skills.register({ name: skill.name,
       description: skill.description, content: skill.content, source: 'runtime',
       ...(skill.resourceDirectory ? { resourceBase: { kind: 'directory', path: skill.resourceDirectory } } : {}) }));
     binding.skillSignature = signature;
@@ -816,7 +1250,7 @@ export class NativeHost {
   async refresh(binding, descendant = false) {
     const { scope, agent, policy } = binding;
     try {
-      if (!descendant) this.refreshSkills(binding);
+      this.refreshSkills(binding);
       // Keep the existing restriction during discovery. Resolve actual tool identities and
       // replace their registrations synchronously only after the last asynchronous lookup.
       const skillScope = binding.skillScope;
@@ -844,7 +1278,9 @@ export class NativeHost {
       const business = surface.tools.filter(tool => descendant ? tool.name === this.credentials?.tool.name : tool.name !== 'research_propose_candidate' || hasFilePair);
       binding.effective = new Set([...available.keys(), ...business.map(tool => tool.name)]);
       const assignmentId = policy.assignmentId;
-      const signature = nativeHash([surface.signature, [...available.keys()].sort(), nativeFiles.map(([name]) => name).sort(), assignmentId]);
+      const { routerRequestSeq, routerRequestId, attribution } = policy;
+      const signature = nativeHash([surface.signature, [...available.keys()].sort(), nativeFiles.map(([name]) => name).sort(),
+        assignmentId, routerRequestSeq, routerRequestId, attribution]);
       if (signature !== binding.toolSignature || nativeFiles.some(([name, definition]) => binding.fileDefinitions?.get(name) !== definition)) {
         binding.toolSignature = undefined;
         for (const dispose of [...binding.toolDisposers.splice(0), ...binding.fileDisposers.splice(0)]) dispose();
@@ -880,7 +1316,13 @@ export class NativeHost {
               } finally { permit.finish(); }
             }
             const draft = definition.name === 'research_propose_candidate';
-            const result = await this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }),
+            if (binding.policy.routerRequestSeq !== routerRequestSeq || binding.policy.routerRequestId !== routerRequestId)
+              throw new Error('分派请求已经变化，请重新核对。');
+            // Preserve the existing owner callback's invocation token slot.
+            // Diagnostic attribution never substitutes for the live sequence.
+            const invocation = routerRequestSeq === undefined ? assignmentId && { assignmentId }
+              : { assignmentId: 'router-request:' + routerRequestSeq, routerRequestSeq, routerRequestId, attribution };
+            const result = await this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...invocation,
               ...((draft || definition.name === 'orchestrator_report') && nativeFileAccess() && { nativeFileAccess: true }) }, execution.signal);
             if (definition.name === 'orchestrator_report') {
               const concludeSkippedReason = this.concludeReport(binding, assignmentId, execution, result);
@@ -894,12 +1336,20 @@ export class NativeHost {
         for (const [name, definition] of nativeFiles) binding.fileDisposers.push(scope.tools.register({ ...definition,
           execute: async (args, execution) => {
             this.capabilityAdmission(); execution.signal?.throwIfAborted();
-            const authorize = () => this.owner('authorize', { sessionId: binding.parent ?? binding.id, operation: 'tool', toolName: name,
+            const sessionId = binding.parent ?? binding.id, ticketId = binding.policy.ticketId;
+            const gate = this.operationGate;
+            const write = name === 'write' || name === 'edit';
+            const path = gate && write ? protectedWritePath(binding.cwd, args?.file_path) : undefined;
+            const operationGate = gate && write ? { open: input => gate.open({ ...input, path }) } : gate;
+            const authorize = () => this.owner('authorize', { sessionId, operation: 'tool', toolName: name,
               fileInvocation: { assignmentId, nativeFileAccess: nativeFileAccess() } }, execution.signal);
-            await authorize();
+            if (!operationGate) await authorize();
             this.capabilityAdmission(); execution.signal?.throwIfAborted();
             if (!scope.tools.get(name, scopeParentOf(agent))) throw new Error('Native tool is restricted outside this instance');
             return executeWorkerTool({ scope, definition, name, args, execution, workspace: binding.cwd,
+              instanceId: this.config.instanceId, ticketId, assignmentId, sessionId, operationGate,
+              authorizeOperation: operationId => this.owner('authorize', { sessionId, operation: 'tool', toolName: name,
+                invocationAssignment: assignmentId, operationId }, execution.signal),
               readRoots: [binding.policy.skillDirectory, ...binding.policy.skills.flatMap(skill => skill.resourceDirectory ? [skill.resourceDirectory] : [])],
               materialRoot: join(this.config.stateDir, 'task-material-pulls'),
               authorizeMaterial: async materialPath => {
@@ -913,6 +1363,11 @@ export class NativeHost {
               },
               skills: binding.externalSkills, authorizeImage: authorize, check: () => {
                 this.capabilityAdmission(); execution.signal?.throwIfAborted();
+                if (gate && (this.operationGate !== gate || this.bindings.get(binding.id) !== binding ||
+                    write && path !== protectedWritePath(binding.cwd, args?.file_path) ||
+                    binding.policy.ticketId !== ticketId || binding.assignmentId !== assignmentId ||
+                    !binding.effective.has(name) || scope.tools.get(name, scopeParentOf(agent)) !== definition))
+                  throw new Error('Native file operation no longer belongs to the current Worker');
                 if (name === 'read_image' && (!assignmentId || binding.assignmentId !== assignmentId
                   || !binding.effective.has(name) || scope.tools.get(name, scopeParentOf(agent)) !== definition))
                   throw new Error('Current assignment or native image permission changed');
@@ -1002,6 +1457,13 @@ export class NativeHost {
   }
   record(event) {
     if (this.closed || !this.journal?.session(event.sessionId)) return;
+    if (event.kind === 'status' && event.status === 'idle') {
+      const binding = this.bindings.get(event.sessionId);
+      if (binding?.pendingRequest) {
+        binding.pendingRequest.permit.finish();
+        binding.pendingRequest = undefined;
+      }
+    }
     if (event.kind === 'status' && event.status === 'running') {
       const deliveryMessageId = this.bindings.get(event.sessionId)?.inserting;
       if (deliveryMessageId) event = { ...event, deliveryMessageId };
@@ -1033,9 +1495,11 @@ export class NativeHost {
   }
   async stageDelivery({ id, input }) {
     this.capabilityAdmission();
-    const binding = this.binding(input.sessionId), policy = await this.policy(input.sessionId);
+    const binding = this.binding(input.sessionId);
     await this.reconcileAdmissions(binding);
+    const policy = await this.policy(input.sessionId);
     this.capabilityAdmission();
+    if (this.journal.delivery(id)?.state !== 'acknowledged') verifyRouterDelivery(policy, input);
     const row = this.journal.stage(id, input, admissionAuthority(policy));
     if (row.state === 'revoked') throw new Error('Native delivery was revoked');
     if (row.state === 'acknowledged') return row;
@@ -1073,6 +1537,7 @@ export class NativeHost {
     if (!accepted || accepted.hash !== hash || accepted.state !== 'accepted') throw new Error('Owning application did not commit delivery acceptance');
     const eligible = async () => {
       const policy = await this.policy(row.input.sessionId, false, row.input.mode === 'queue' ? row.input.requestId : undefined);
+      verifyRouterDelivery(policy, row.input);
       if (row.authority && nativeHash(row.authority) !== nativeHash(admissionAuthority(policy))) {
         await this.revokeDelivery({ id, hash });
         throw new Error('Native input belongs to an obsolete assignment');
@@ -1087,8 +1552,8 @@ export class NativeHost {
     const held = await this.delivery.holds(binding.agent, row.input.requestId);
     // Both history inspection and queue restoration yield to the owner. Its earlier receipt
     // cannot override a cancellation, a new blocker or a revoked mandate during either await.
-    const workerQueue = binding.role === 'worker' && row.input.mode === 'queue';
-    if (workerQueue && !await eligible()) return { accepted: true, cancelled: true };
+    const recheck = binding.role === 'worker' && row.input.mode === 'queue' || binding.policy.routerRequestSeq !== undefined;
+    if (recheck && !await eligible()) return { accepted: true, cancelled: true };
     if (!held) {
       const current = this.journal.delivery(id);
       if (current.state === 'revoked') {
@@ -1104,7 +1569,7 @@ export class NativeHost {
           this.active(); this.capabilityAdmission();
           if (this.journal.delivery(id).state === 'revoked') throw new Error('Native delivery was revoked before recovery enqueue');
         });
-        if (workerQueue && !await eligible()) return { accepted: true, cancelled: true };
+        if (recheck && !await eligible()) return { accepted: true, cancelled: true };
       }
       const enqueued = binding.agent.session.snapshotEvents().some(event => event.type === 'agent/inbox/spliced' &&
         event.data.inserted.some(message => message.id === messageId));
@@ -1185,13 +1650,14 @@ export class NativeHost {
     this.active();
     // Keep receipts, cancellation and persistence callable while the business
     // owner drains; a stopping generation cannot start another execution.
-    if (['ensure', 'deliver', 'reconcileDeliveries', 'probe', 'runPrepare', 'readSourceImage'].includes(method)) {
+    if (['ensure', 'deliver', 'reconcileDeliveries', 'probe', 'runPrepare', 'prepareTicketWorkspace', 'readSourceImage'].includes(method)) {
       this.lifecycleAdmission(); signal = AbortSignal.any([signal, this.lifetime.signal].filter(Boolean));
     }
     if (this.lifecycleStopping && method === 'delegate' && !['query', 'stop'].includes(input?.operation)) this.lifecycleAdmission();
     if (method === 'modelCatalog') return this.modelCatalog ? this.modelCatalog() : this.ctx.sessionController.modelCatalog();
     if (method === 'resolveModel') return original.resolveRoleModel(this.ctx, input.model);
-    if (method === 'probe') return this.trackExecution(() => original.runAsWorker(this.ctx.subprocess, input.argv, input.cwd, signal, decodeEnvironment(input.environment)));
+    if (method === 'probe') return this.trackExecution(() => original.runAsWorker(this.ctx.subprocess, input.argv, input.cwd, signal,
+      workspaceGitEnvironment(this.workspaceRoots, decodeEnvironment(input.environment))));
     if (method === 'flush') return this.ctx.sessionPersistence.flush();
     if (method === 'inspect') {
       if (!this.journal?.session(input.sessionId) && !this.trusted.has(input.sessionId)) throw new Error('Session history does not belong to this organization');
@@ -1215,6 +1681,17 @@ export class NativeHost {
       return;
     }
     if (this.managementOnly) throw new Error('Management-only instance cannot start native Sessions or execute work');
+    if (method === 'prepareTicketWorkspace') {
+      this.capabilityAdmission(); signal.throwIfAborted();
+      return this.trackExecution(async () => {
+        const result = await this.workspaceAllocator?.prepareTicketWorkspace(input, signal);
+        if (!result?.managed || !result.workRef) return result ?? { managed: false };
+        return { ...result, ...await promptWorkspace(this, input, result.workRef, signal) };
+      });
+    }
+    if (method === 'releaseTicketWorkspace') {
+      return this.trackExecution(() => this.workspaceAllocator?.releaseTicketWorkspace(input, signal) ?? { managed: false });
+    }
     if (method === 'modelVerification') {
       this.lifecycleAdmission(); this.capabilityAdmission(); signal.throwIfAborted();
       if (!this.operationGate?.verifyModel) throw new Error('Model verification is unavailable');
@@ -1250,12 +1727,27 @@ export class NativeHost {
     if (method === 'commitDelivery') return this.commitDelivery(input);
     if (method === 'revokeDelivery') return this.revokeDelivery(input);
     if (method === 'readSourceImage') return this.trackExecution(() => this.sourceImage(input, signal));
-    if (method === 'runPrepare') return this.trackExecution(() => this.executor.runPrepare(input.command, input.cwd, decodeEnvironment(input.environment), signal));
+    if (method === 'runPrepare') return this.trackExecution(() => this.executor.runPrepare(input.command, input.cwd,
+      workspaceGitEnvironment({ ...this.workspaceRoots, cwd: input.cwd }, decodeEnvironment(input.environment)), signal));
     if (method === 'verifyDirectory') return this.executor.verifyDirectory(input.directory, signal,
-      input.environment === undefined ? undefined : decodeEnvironment(input.environment));
+      workspaceGitEnvironment({ ...this.workspaceRoots, cwd: input.directory }, decodeEnvironment(input.environment)));
     if (method === 'stopBackground') {
       if (!this.journal.session(input.sessionId) && !this.trusted.has(input.sessionId)) return;
       return this.drainBackground(input.sessionId, input.reason, input.keepInbox);
+    }
+    if (method === 'holds' && !this.bindings.has(input.sessionId)) {
+      // Recovery queries must not create, resume or wake a Router. An unread
+      // claim still owns a request, and an invalid or racing read is unknown.
+      const { sessionId, requestId } = input;
+      const owner = this.journal.session(sessionId) ?? this.trusted.get(sessionId);
+      if (owner?.role !== 'orchestrator' || owner.parent || !requestId || this.ctx.agents.get(sessionId))
+        throw new Error('无法确认之前的分派请求。');
+      const { meta, events } = await this.ctx.sessionController.inspect(sessionId);
+      this.active();
+      if (meta?.id !== sessionId || meta.parentSession || !samePath(owner.cwd, meta.cwd) ||
+          this.bindings.has(sessionId) || this.ctx.agents.get(sessionId))
+        throw new Error('分派会话已变化，请重新核对。');
+      return original.routerInboxOwns(events, requestId);
     }
     const binding = this.binding(input.sessionId);
     if (method === 'holds') return this.delivery.holds(binding.agent, input.requestId);
@@ -1265,7 +1757,16 @@ export class NativeHost {
     if (method === 'removePending') return this.executor.removePending(binding.id, input.messageIds);
     if (method === 'stopSubagents') return this.executor.stopSubagents(binding.id, input.keepInbox);
     if (method === 'runningJobs') return this.executor.runningJobs(binding.id, new Set(input.except));
-    if (method === 'collectJob') return this.executor.collectJob(binding.id, input.job, signal);
+    if (method === 'collectJob') {
+      const ended = await this.executor.collectJob(binding.id, input.job, signal);
+      if (!ended || !binding.policy.ticketId) return ended;
+      // A registry result alone cannot settle an interrupted shell. Only
+      // suppress the generic job notice when the same journal owns the event.
+      const tracked = this.journal.db.prepare(`SELECT 1 FROM shell_attempts_v1 WHERE session=?
+        AND json_extract(value,'$.ticketId')=? AND json_extract(value,'$.job.id')=?
+        AND (pending=1 OR json_extract(value,'$.job.settled.status')=?)`).get(binding.id, binding.policy.ticketId, input.job.id, ended.status);
+      return tracked ? { ...ended, shellEvidence: true } : ended;
+    }
     if (method === 'untilQuiet') return this.executor.untilQuiet(binding.id, signal, new Set(input.except));
     if (method === 'pendingShell') {
       if (binding.parent || binding.role !== 'worker' || !binding.policy.ticketId) throw new Error('Unknown Worker shell owner');
@@ -1333,6 +1834,7 @@ export class NativeHost {
     if (failures.length) throw new AggregateError(failures, 'Native background cleanup has not completed');
   }
   async disposeBinding(binding, markStopped = true) {
+    binding.pendingRequest?.permit.finish();
     if (this.bindings.get(binding.id) === binding) this.bindings.delete(binding.id);
     if (markStopped && !binding.handle && binding.agent && binding.scope && this.ctx.agents.get(binding.id) === binding.agent) {
       const denial = 'The owning organization runtime is stopped';

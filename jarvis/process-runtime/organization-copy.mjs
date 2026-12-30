@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
+import { normalizeProjectAssets } from '../projects-matters.mjs';
+import { getDiskFreeBytes } from '../workspace-hub/platform-ops.mjs';
+import { TeamProvisioner, readTeamProvisions as readProvisionJournal, teamRecoveryDescriptor } from './team-provisioner.mjs';
 import {
   canonicalJson,
   computeCopySeedDigest,
@@ -42,7 +45,7 @@ export function scanSkillsDirectory(skillsRoot) {
       if (!stat.isFile()) throw new SystemControlError(400, `技能目录包含不支持的文件类型：${relPath}`);
       const buffer = readFileSync(fullPath);
       const isText = buffer.length <= MAX_SKILL_TEXT_BYTES && !buffer.includes(0);
-      files.push({ relPath, sha256: sha256(buffer), ...(isText ? { text: buffer.toString('utf8') } : {}) });
+      files.push({ relPath, bytes: buffer.length, sha256: sha256(buffer), ...(isText ? { text: buffer.toString('utf8') } : {}) });
     }
   };
   walk(skillsRoot, '');
@@ -491,6 +494,7 @@ export function buildCopyPlan(rawRequest, sourceState) {
       seedOriginMeta,
       skillsDigest: unitState.skills?.digest ?? sha256(''),
       skillFileCount: unitState.skills?.files?.length ?? 0,
+      skillBytes: unitState.skills?.files?.reduce((sum, f) => sum + (f.bytes ?? 0), 0) ?? 0,
     });
   }
 
@@ -521,4 +525,294 @@ export function buildCopyPlan(rawRequest, sourceState) {
     warnings,
     followUps,
   };
+}
+
+// Keep repository identity tied to the reviewed mapping, not to the original
+// department's account or an unreviewed extra mapping in the request.
+function teamAssets(project, plan) {
+  const assets = normalizeProjectAssets(project.assets ?? { sources: [] });
+  const sources = [...assets.sources];
+  const aliases = new Set(sources.map(s => s.alias.toLowerCase()));
+  for (const { kind, repository } of plan.followUps) {
+    if (kind !== 'connect-github') continue;
+    const remoteUrl = 'https://github.com/' + repository;
+    if (sources.some(s => s.kind === 'git' &&
+      s.remoteUrl?.replace(/\.git\/?$/i, '').replace(/\/$/, '').toLowerCase() === remoteUrl.toLowerCase())) continue;
+    let alias = 'main';
+    for (let n = 2; aliases.has(alias); n++) alias = 'repo-' + n;
+    aliases.add(alias);
+    sources.push({ alias, kind: 'git', remoteUrl, writePolicy: 'worktree', required: true });
+  }
+  return normalizeProjectAssets({ ...assets, sources });
+}
+
+function savedTeam(control, requestId, plan) {
+  const created = control.nodes.filter(node => node.origin?.requestId === requestId);
+  if (!created.length) return null;
+  const ids = new Map(created.map(n => [n.origin.sourceId, n.id]));
+  const units = plan.units.map(({ sourceId, name, parentRef }) => {
+    const node = created.find(n => n.id === ids.get(sourceId));
+    const parent = parentRef.kind === 'external' ? parentRef.id : ids.get(parentRef.sourceId);
+    if (!node || node.name !== name || node.parent !== parent || created.length !== plan.units.length) {
+      throw new SystemControlError(409, '新团队的部门或上级已经变化，请先核对组织信息。');
+    }
+    return { sourceId, newId: node.id, name };
+  });
+  const followUps = plan.followUps.map(({ sourceId, parentRef, ...item }) => ({
+    ...item, instanceId: ids.get(sourceId),
+    ...(parentRef && { parentId: parentRef.kind === 'external' ? parentRef.id : ids.get(parentRef.sourceId) }),
+  }));
+  return { units, followUps, digest: sha256(canonicalJson(created)) };
+}
+
+// The step journal remains the single durable state, including compensation
+// and interrupted owners. Polling never reruns steps or needs the copy inputs.
+function publicProgress(progress) {
+  if (!progress.projectId) return progress;
+  const status = progress.state === 'complete' ? 'ready'
+    : ['running', 'rolling-back'].includes(progress.state) ? 'warming_up' : 'failed';
+  return { ...progress, provisionId: progress.requestId, status };
+}
+
+export function readTeamProvisions(rootDir) {
+  return readProvisionJournal(rootDir).map(publicProgress);
+}
+
+/**
+ * Called at the copy branch of SystemControl.save. saveCopy remains the single
+ * authority for staging all directories, seed validation and publishing a tree
+ * in one CAS. A failure on the fourth of six staged departments therefore never
+ * publishes the first three. An interrupted caller retries the same request.
+ */
+export async function provisionOrganizationCopy(control, input, {
+  signal, runtime = control.manager.workspaceRuntime, requireOwner, onProgress,
+  action = 'provision', rollbackOnFailure = true, awaitWarmup = false,
+} = {}) {
+  control.assertExecutionAllowed();
+  await control.initialization;
+  const undoOnly = object(input) && Object.keys(input).length === 1 && typeof input.rollbackTeam === 'string';
+  if (!undoOnly && (!object(input) || Object.keys(input).some(k => !['revision', 'copy', 'teamProject'].includes(k)) ||
+      !object(input.copy) || !/^[a-f0-9]{64}$/.test(input.copy.planDigest) || typeof input.copy.requestId !== 'string' ||
+      !input.copy.requestId.trim() || input.copy.requestId.length > 120 || /[\u0000-\u001f\u007f]/.test(input.copy.requestId))) {
+    throw new SystemControlError(400, '缺少团队创建信息，请重新预览。');
+  }
+  async function owner() {
+    if (typeof requireOwner !== 'function' || await requireOwner('请从当前工作区的浏览器页面管理团队。') === false) {
+      throw new SystemControlError(403, '请从当前工作区的浏览器页面管理团队。');
+    }
+  }
+  if (undoOnly) await owner();
+  const recovery = undoOnly && teamRecoveryDescriptor(control.rootDir, input.rollbackTeam);
+  const intent = recovery || structuredClone(input);
+  const { revision, copy, teamProject: project } = intent;
+  const { planDigest, ...request } = copy ?? {};
+  const requestId = recovery ? recovery.requestId : request.requestId.trim();
+  const projectState = () => runtime.store.setting('projects-matters');
+  async function authorize() {
+    if (project !== undefined || undoOnly) await owner();
+    control.assertExecutionAllowed();
+    if (control.closing || runtime?.closing) throw new SystemControlError(503, '服务正在停止，请重新打开页面后核对进度。');
+    if (project !== undefined) {
+      if (!runtime) throw new SystemControlError(503, '项目服务未就绪，请稍后再试。');
+      runtime.assertWriteAllowed();
+      if (runtime.isDraining?.() || runtime.workspaceUpdatePending?.()) {
+        throw new SystemControlError(409, '系统正在准备升级，请稍后再管理团队。');
+      }
+    }
+  }
+  if (!undoOnly && project !== undefined && (!object(project) || project.action !== 'create' ||
+      typeof project.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(project.id) || project.mode !== 'sj' ||
+      typeof project.name !== 'string' || !project.name.trim() || project.name.trim().length > 32 ||
+      !Number.isSafeInteger(project.revision) || project.defaultOrgId != null)) {
+    throw new SystemControlError(400, '请核对新项目的名称和跟进方式，新团队将成为默认负责部门。');
+  }
+  await authorize();
+  const started = project && Promise.withResolvers();
+  let latest;
+  const requireUnchangedProjectList = () => {
+    const { revision: current, value } = projectState();
+    if (current !== project.revision || value.projects.some(p => p.id === project.id) ||
+        value.trash.some(row => row.project?.id === project.id)) {
+      throw new SystemControlError(409, '项目记录已更新，请刷新项目列表后再试。');
+    }
+  };
+  const verifyTree = (team, { plan }) => {
+    if (savedTeam(control, requestId, plan)?.digest !== team.digest) {
+      throw new SystemControlError(409, '新团队的设置已变化，请核实后再继续。');
+    }
+  };
+  const steps = [{
+    key: 'plan', label: '正在核对部门、仓库和可用空间', repeatable: true,
+    async run() {
+      control.assertRevision(revision);
+      if (control.nodes?.some(n => n.origin?.requestId === requestId)) {
+        throw new SystemControlError(409, '该复制请求已提交，请勿重复提交。');
+      }
+      const plan = await control.copyPlan(request, { signal });
+      if (plan.digest !== planDigest) throw new SystemControlError(409, '源组织已修改，请重新预览。');
+      const capacity = plan.warnings.find(w => w.kind === 'capacity-exceeded');
+      if (capacity) throw new SystemControlError(409, capacity.message);
+      const bytes = plan.units.reduce((size, unit) => size + unit.skillBytes + Buffer.byteLength(canonicalJson(unit.seed)), 0);
+      if (getDiskFreeBytes(control.rootDir) < bytes + 1024 * 1024) {
+        throw new SystemControlError(507, '剩余空间不足，请清理磁盘后再试。');
+      }
+      if (project) { requireUnchangedProjectList(); teamAssets(project, plan); }
+      return {
+        revision, ...(project && { projectRevision: project.revision, projectName: project.name }),
+        units: plan.units.map(({ sourceId, parentRef, node }) => ({ sourceId, parentRef, name: node.name })),
+        followUps: plan.followUps,
+      };
+    },
+  }];
+  if (project) steps.push({
+    key: 'warmup', label: '正在准备仓库并检查项目目录', repeatable: true,
+    async run({ plan }) {
+      await authorize();
+      requireUnchangedProjectList();
+      const assets = teamAssets(project, plan);
+      // TeamProvisioner has committed the running step and still owns the
+      // request lock. Let HTTP finish even if preflight starts with sync I/O.
+      started.resolve({ provisionId: requestId, status: latest.status,
+        saved: { requestId, projectId: project.id, teamProvision: latest } });
+      await new Promise(resolve => setImmediate(resolve));
+      await authorize();
+      signal?.throwIfAborted();
+      requireUnchangedProjectList();
+      const hub = runtime.openWorkspaceHub();
+      // Warm the same profile-qualified bare repositories used by task
+      // preflight. They are shared caches, never deleted by compensation.
+      const check = await hub.preflight([{ projectKey: project.id, ...assets }], { timeoutMs: 120_000 });
+      if (!check.ok || check.sources.some(s => s.error || (s.kind === 'git' && s.remoteUrl && !s.headSha))) {
+        throw new SystemControlError(409, '项目目录或仓库还不能使用，请检查剩余空间、仓库地址和访问权限。');
+      }
+      return { sources: check.sources.length, offline: check.sources.filter(s => s.offlineFallback).length };
+    },
+  });
+  steps.push({
+    key: 'team', label: '正在创建部门，复制设置和技能',
+    async run({ plan }) {
+      await authorize();
+      if (project) requireUnchangedProjectList();
+      await control.saveCopy({ revision, copy }, { signal });
+      const team = savedTeam(control, requestId, plan);
+      if (!team) throw new SystemControlError(503, '还无法确认新部门是否已保存，请刷新后核实。');
+      return team;
+    },
+    recover: ({ plan }) => savedTeam(control, requestId, plan),
+    verify: verifyTree,
+    async compensate(team, { plan }) {
+      await authorize();
+      if (!savedTeam(control, requestId, plan)) {
+        await control.syncSavedRepoRegistry();
+        return;
+      }
+      verifyTree(team, { plan });
+      const ids = new Set(team.units.map(u => u.newId));
+      if (control.revision !== revision + 1 || team.units.some(({ newId }) =>
+        control.manager.instances.get(newId)?.phase !== 'stopped' || control.hasInFlightWork(newId)) ||
+        runtime?.store?.setting('projects-matters')?.value?.projects.some(p => ids.has(p.defaultOrgId))) {
+        throw new SystemControlError(409, '新部门已在使用或组织设置已变化，请核对后再撤回。');
+      }
+      // Respect the normal removal path, including retired identities and
+      // retained state for recovery. Never remove a workspace recursively.
+      await control.save({ revision: control.revision, nodes: control.nodes.filter(n => !ids.has(n.id)) });
+    },
+  });
+  if (project) {
+    const inspectProject = ({ team }) => {
+      const { value, revision: current } = projectState();
+      const found = value.projects.find(p => p.id === project.id);
+      if (!found) return null;
+      if (found.defaultOrgId !== team.units[0].newId || current !== project.revision + 1) {
+        throw new SystemControlError(409, '项目已被修改，请核对项目和负责部门后再继续。');
+      }
+      return { id: found.id, digest: sha256(canonicalJson(found)) };
+    };
+    steps.push({
+      key: 'project', label: '正在保存项目并关联负责部门',
+      async run(results) {
+        await authorize();
+        verifyTree(results.team, results);
+        requireUnchangedProjectList();
+        const assets = teamAssets(project, results.plan);
+        await runtime.saveProject({ ...project, defaultOrgId: results.team.units[0].newId,
+          ...(project.assets || assets.sources.length ? { assets } : {}) });
+        const saved = inspectProject(results);
+        if (!saved) throw new SystemControlError(503, '还无法确认项目是否已保存，请刷新后核实。');
+        return saved;
+      },
+      recover: inspectProject,
+      verify(saved, results) {
+        if (inspectProject(results)?.digest !== saved.digest) {
+          throw new SystemControlError(409, '项目内容已经变化，请先核对。');
+        }
+      },
+      async compensate(saved, results) {
+        await authorize();
+        const current = inspectProject(results);
+        if (!current) return;
+        const { value, revision: currentRevision } = projectState();
+        if (current.digest !== saved.digest || value.matters.some(m => m.projectId === saved.id)) {
+          throw new SystemControlError(409, '项目已修改或接到了新事项，请核对后再撤回。');
+        }
+        await runtime.saveProject({ action: 'delete', id: saved.id, revision: currentRevision, reason: '撤回团队创建' });
+      },
+    });
+  }
+  // Re-run projection sync even after recovery from a lost save response.
+  steps.push({
+    key: 'verify', label: '正在核对部门和仓库设置', repeatable: true,
+    async run(results) {
+      await authorize();
+      verifyTree(results.team, results);
+      if (project) {
+        const saved = projectState().value.projects.find(p => p.id === project.id);
+        if (!saved || sha256(canonicalJson(saved)) !== results.project.digest) {
+          throw new SystemControlError(409, '项目内容已变化，请核对后再继续。');
+        }
+        if (saved.assets) runtime.syncProjectAssets(project.id, saved.assets);
+      }
+      await control.syncSavedRepoRegistry();
+    },
+  });
+  const fingerprint = recovery ? recovery.fingerprint : sha256(canonicalJson(intent));
+  const provisioner = new TeamProvisioner({
+    rootDir: control.rootDir, requestId, projectId: project?.id,
+    fingerprint, steps, onProgress(progress) {
+      latest = publicProgress(progress);
+      onProgress?.({ ...latest });
+    },
+  });
+  if (undoOnly) return provisioner.rollback({ incompleteOnly: true });
+  if (action === 'rollback') return provisioner.rollback();
+  if (!['provision', 'resume'].includes(action)) throw new SystemControlError(400, '请选择创建、继续或撤回。');
+  async function finish() {
+    const { progress, results } = await provisioner[action === 'resume' ? 'resume' : 'provisionTeam']({ signal, rollbackOnFailure });
+    verifyTree(results.team, results);
+    if (project && !projectState().value.projects.some(p => p.id === project.id && p.defaultOrgId === results.team.units[0].newId)) {
+      throw new SystemControlError(409, '项目或负责部门已变化，请刷新后核对。');
+    }
+    const { units, followUps } = results.team;
+    return {
+      ...await control.get({ view: 'topology' }), view: 'configuration',
+      ...(project && { provisionId: requestId, status: 'ready' }),
+      saved: { effect: 'added-stopped', requestId, units, followUps, teamProvision: publicProgress(progress),
+        ...(project && { projectId: project.id, warmup: results.warmup }) },
+    };
+  }
+  if (!project) return finish();
+  // Concurrent retries can join exactly the same authorized preview. The
+  // durable request lock and fingerprint still arbitrate after a restart.
+  const pending = control.pendingTeamProvisions ??= new Map();
+  let job = pending.get(requestId);
+  if (job && job.fingerprint !== fingerprint) {
+    throw new SystemControlError(409, '这次创建的内容已变化。请核对原来的进度，再重新预览。');
+  }
+  if (!job) {
+    job = { fingerprint, started: started.promise, finished: finish().finally(() => pending.delete(requestId)) };
+    pending.set(requestId, job);
+  }
+  // Keep the rejection handler attached even after the early response. The
+  // journal records failed steps and completes compensation before rejection.
+  return awaitWarmup === true ? job.finished : Promise.race([job.started, job.finished]);
 }

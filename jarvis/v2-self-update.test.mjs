@@ -1,0 +1,835 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
+  symlinkSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import {
+  acquireDependencyLease, dependencyLinkType, pruneDependencyStore, verifyDependencyLease,
+} from './dsh/dependency-store.mjs';
+import {
+  atomicSwitchReleaseLink, computeSnapshotIntegrity, createPrecisionBackup, createTransaction, detectRunningRelease,
+  pruneOldReleasesAndBackups, readJson, recoverInterruptedUpdate, registerStagedRelease, resolveSelfUpdatePaths, restorePrecisionBackup,
+  verifyPrecisionBackup, verifySnapshotIntegrity, writeJsonAtomic,
+} from './dsh/self-update.mjs';
+import { assembleSnapshot } from './dsh/self-update-stage.mjs';
+import { runUpdateTransaction, verifyService } from './dsh/self-update-worker.mjs';
+import { mutateMatter } from './projects-matters.mjs';
+import { Store } from './store.mjs';
+
+function temporary(t) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'sj-update-v2-')));
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 3 }));
+  return home;
+}
+
+function database(file, fn) {
+  mkdirSync(dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try { return fn(db); } finally { db.close(); }
+}
+
+function setData(file, value) {
+  database(file, db => {
+    db.exec('CREATE TABLE IF NOT EXISTS data(value TEXT); DELETE FROM data');
+    db.prepare('INSERT INTO data(rowid, value) VALUES(42, ?)').run(value);
+  });
+}
+const data = file => database(file, db => db.prepare('SELECT value FROM data WHERE rowid=42').get().value);
+
+test('the repository release manifest covers the migration command and its complete TypeScript source tree', async t => {
+  const source = realpathSync(new URL('../', import.meta.url));
+  const snapshot = join(temporary(t), 'candidate');
+  const script = 'scripts/migrate-v2-architecture.mjs';
+  const pattern = 'src/**/*.ts';
+  const pkg = readJson(join(source, 'package.json'));
+  assert.ok(pkg.files.includes(script) && pkg.files.includes(pattern));
+  const manifest = assembleSnapshot(source, snapshot, { snapshotPath: source }, process.execPath);
+  assert.deepEqual(readJson(join(snapshot, 'package.json')).files, pkg.files);
+  const expected = globSync(pattern, { cwd: source }).map(path => path.replaceAll('\\', '/')).sort();
+  assert.ok(expected.includes('src/index.ts') && expected.includes('src/app/tools/main.ts'));
+  assert.deepEqual(manifest.files.filter(path => path.startsWith('src/')), expected);
+  assert.ok(manifest.files.includes(script));
+  assert.deepEqual(manifest.files, [...new Set(manifest.files)].sort());
+  // Derive the digest independently from the manifest and the original
+  // bytes. A missing path, added file or changed copy must fail this check.
+  const entries = manifest.files.map(path => [path,
+    createHash('sha256').update(readFileSync(join(source, path))).digest('hex')]);
+  assert.equal(createHash('sha256').update(JSON.stringify(entries)).digest('hex'), manifest.integritySha256);
+  assert.ok(verifySnapshotIntegrity(snapshot, manifest.integritySha256));
+  const { migrationServices } = await import(pathToFileURL(join(snapshot, script)));
+  const services = await migrationServices();
+  assert.equal(typeof services.Store, 'function');
+  assert.equal(typeof services.Prompts, 'function');
+  for (const name of [script, 'src/app/prompts.ts']) {
+    const file = join(snapshot, name);
+    rmSync(file);
+    assert.throws(() => verifySnapshotIntegrity(snapshot, manifest.integritySha256), /完整性/);
+    writeFileSync(file, 'changed');
+    assert.throws(() => verifySnapshotIntegrity(snapshot, manifest.integritySha256), /完整性/);
+    writeFileSync(file, readFileSync(join(source, name)));
+    assert.ok(verifySnapshotIntegrity(snapshot, manifest.integritySha256));
+  }
+});
+
+test('source expansion limits files to the declared tree and refuses traversal, broader globs and linked directories', t => {
+  const home = temporary(t), source = join(home, 'source');
+  const pattern = 'src/**/*.ts';
+  let n = 0;
+  const assemble = files => {
+    writeJsonAtomic(join(source, 'package.json'), { name: 'dsh-superagent', files });
+    return assembleSnapshot(source, join(home, 'snapshot-' + ++n), { snapshotPath: source }, process.execPath);
+  };
+  for (const name of ['src/main.ts', 'src/nested/data.json', 'src/nested/deep/module.ts', 'src/omit.ts',
+    'src/node_modules/unrelated.ts', 'other/outside.ts', 'scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs']) {
+    mkdirSync(dirname(join(source, name)), { recursive: true });
+    writeFileSync(join(source, name), name);
+  }
+  mkdirSync(join(source, 'node_modules'));
+  const { files } = assemble([pattern, '!src/omit.ts']);
+  assert.deepEqual(files.filter(path => path.startsWith('src/')), ['src/main.ts', 'src/nested/deep/module.ts']);
+  for (const name of ['../other', 'src/../other/**/*.ts', 'src\\..\\other\\**\\*.ts',
+    'src/**/*', 'scripts/*.mjs', 'scripts/../scripts/migrate-v2-architecture.mjs']) {
+    assert.throws(() => assemble([name]), /未核对的路径/, name);
+  }
+  symlinkSync(join(source, 'other'), join(source, 'src/nested/link'), dependencyLinkType());
+  assert.throws(() => assemble([pattern]), /链接/);
+  const script = 'scripts/migrate-v2-architecture.mjs';
+  symlinkSync(join(source, 'other'), join(source, script), dependencyLinkType());
+  assert.throws(() => assemble([script]), /链接/);
+});
+
+test('managed staging installs a real frozen local dependency once, keeps the rollback owner and collects only unused entries', t => {
+  const home = temporary(t);
+  const { rootDir, releasesDir, stateFile } = resolveSelfUpdatePaths(home);
+  const source = join(home, 'source');
+  const { packageManager } = readJson(new URL('../package.json', import.meta.url));
+  writeJsonAtomic(join(source, 'package.json'), { name: 'dsh-superagent', files: ['lib'], packageManager,
+    dependencies: { 'local-package': 'file:lib/local-package' } });
+  writeJsonAtomic(join(source, 'lib/local-package/package.json'), { name: 'local-package', version: '1.0.0' });
+  mkdirSync(join(source, 'scripts'));
+  for (const name of ['self-update-stage.mjs', 'self-update-control.mjs']) writeFileSync(join(source, 'scripts', name), 'export {};');
+  execFileSync('pnpm', ['install', '--lockfile-only', '--offline'], { cwd: source,
+    env: { ...process.env, PATH: dirname(process.execPath) + delimiter + process.env.PATH } });
+  function stage(releaseId) {
+    const snapshotPath = join(releasesDir, releaseId, 'snapshot');
+    mkdirSync(dirname(snapshotPath), { recursive: true });
+    const lease = assembleSnapshot(source, snapshotPath, null, process.execPath, { rootDir, releaseId });
+    const release = { releaseId, snapshotPath, ...lease };
+    verifyDependencyLease(rootDir, release);
+    writeJsonAtomic(join(dirname(snapshotPath), 'release-manifest.json'), release);
+    return release;
+  }
+  const one = stage('one'), two = stage('two'), three = stage('three');
+  assert.deepEqual([one.dependencyMode, two.dependencyMode, three.dependencyMode], ['installed', 'shared', 'shared']);
+  const cache = join(rootDir, 'dependencies', one.dependencyKey, 'node_modules');
+  for (const release of [one, two, three]) {
+    assert.equal(realpathSync(join(release.snapshotPath, 'node_modules')), cache);
+    assert.equal(readJson(join(cache, 'local-package/package.json')).version, '1.0.0');
+    assert.equal(release.dependencyIdentity.nodeAbi, process.versions.modules);
+  }
+  assert.equal(three.referenceCount, 3);
+  const count = () => database(join(rootDir, 'dependencies/leases.sqlite'), db =>
+    db.prepare('SELECT referenceCount FROM dependencies WHERE key=?').get(one.dependencyKey)?.referenceCount);
+  writeJsonAtomic(stateFile, { current: three, previous: two, staged: [] });
+  pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+  assert.equal(existsSync(one.snapshotPath), false);
+  assert.equal(count(), 2);
+  verifyDependencyLease(rootDir, two);
+  verifyDependencyLease(rootDir, three);
+  writeJsonAtomic(stateFile, { staged: [] });
+  pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+  assert.equal(count(), undefined);
+  assert.equal(existsSync(cache), false);
+});
+
+test('dependency leases are idempotent, bind all five inputs, reject damaged or redirected contents and preserve live links', t => {
+  const { rootDir, releasesDir } = resolveSelfUpdatePaths(temporary(t));
+  const create = (releaseId, runtime = {}, lock = 'a') => {
+    const snapshotPath = join(releasesDir, releaseId, 'snapshot');
+    writeJsonAtomic(join(snapshotPath, 'package.json'), { name: 'test', packageManager: 'pnpm@11.7.0' });
+    writeFileSync(join(snapshotPath, 'pnpm-lock.yaml'), lock);
+    const lease = acquireDependencyLease({ rootDir, releaseId, runtime, install: entry => {
+      mkdirSync(join(entry, 'node_modules'));
+      writeFileSync(join(entry, 'node_modules/durable'), 'verified');
+    } });
+    return { releaseId, snapshotPath, ...lease };
+  };
+  const original = create('one');
+  assert.equal(create('one').referenceCount, 1);
+  const variants = [create('lock', {}, 'b'), ...['platform', 'arch', 'nodeAbi', 'packageManager']
+    .map(field => create(field, { [field]: 'changed' }))];
+  assert.equal(new Set([original, ...variants].map(item => item.dependencyKey)).size, 6);
+  for (const variant of variants.slice(1)) assert.throws(() => verifyDependencyLease(rootDir, variant), /共享依赖/);
+  assert.equal(dependencyLinkType('win32'), 'junction');
+  assert.equal(dependencyLinkType('darwin'), 'dir');
+  assert.equal(dependencyLinkType('linux'), 'dir');
+  const link = join(original.snapshotPath, 'node_modules');
+  const modules = realpathSync(link);
+  database(join(rootDir, 'dependencies/leases.sqlite'), db => db.prepare('DELETE FROM dependencyLeases WHERE releaseId=?').run('one'));
+  pruneDependencyStore(rootDir);
+  assert.ok(existsSync(modules));
+  assert.throws(() => verifyDependencyLease(rootDir, original), /共享依赖/);
+  assert.equal(create('one').referenceCount, 1);
+  writeFileSync(join(modules, 'durable'), 'changed');
+  assert.throws(() => verifyDependencyLease(rootDir, original), /共享依赖/);
+  assert.throws(() => create('later'), /共享依赖/);
+  rmSync(link);
+  symlinkSync(join(variants[0].snapshotPath, 'node_modules'), link, dependencyLinkType());
+  assert.throws(() => verifyDependencyLease(rootDir, original), /共享依赖/);
+});
+
+function profile(home, hub = join(home, 'hub')) {
+  const stateDir = join(home, 'jarvis-state');
+  const paths = resolveSelfUpdatePaths(home);
+  writeJsonAtomic(join(home, 'launch.json'), { profile: 'jarvis', port: 41827, nodePath: process.execPath,
+    dshPackage: join(home, 'dsh') });
+  writeJsonAtomic(join(home, 'profiles/jarvis/cordis.patch.yml'), [{ id: 'jarvis', config: { stateDir, dataRoot: hub } }]);
+  const state = join(stateDir, 'jarvis-dsh.sqlite'), file = join(hub, 'hub.sqlite');
+  const processes = join(stateDir, 'superjarvis/processes.json');
+  setData(state, 'original messages');
+  setData(file, 'original hub');
+  return { state, file, paths, processes };
+}
+
+test('cold SQLite backup folds committed WAL rows into hub.sqlite and checks every database before restore', t => {
+  const home = temporary(t);
+  const { file, state, paths } = profile(home);
+  const pending = database(file, db => {
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE data SET value='committed WAL'");
+    return ['', '-shm', '-wal'].map(suffix => [suffix, readFileSync(file + suffix)]);
+  });
+  for (const [suffix, bytes] of pending) writeFileSync(file + suffix, bytes);
+  const saved = createPrecisionBackup(home, 'cold');
+  assert.deepEqual(saved.workspaceHub, { path: 'hub/hub.sqlite', present: true, method: 'sqlite-backup' });
+  assert.deepEqual(saved.files.filter(row => row.path.startsWith('hub/')).map(row => row.path), ['hub/hub.sqlite']);
+  for (const [suffix, bytes] of pending) assert.deepEqual(readFileSync(file + suffix), bytes);
+  verifyPrecisionBackup(home, 'cold');
+  setData(file, 'changed hub');
+  setData(state, 'changed state');
+  restorePrecisionBackup(home, 'cold');
+  assert.equal(data(file), 'committed WAL');
+  assert.equal(data(state), 'original messages');
+  const dir = join(paths.backupsDir, 'cold');
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  // Even a checksum-consistent but damaged database must fail quick_check.
+  const row = saved.files.find(item => item.path === saved.workspaceHub.path);
+  const corrupt = Buffer.alloc(row.size, 0x61);
+  writeFileSync(join(dir, row.path), corrupt);
+  row.sha256 = digest(corrupt);
+  const manifest = join(dir, 'backup-manifest.json');
+  writeJsonAtomic(manifest, saved);
+  writeFileSync(join(dir, 'backup-manifest.sha256'), digest(readFileSync(manifest)));
+  setData(state, 'newer state');
+  assert.throws(() => verifyPrecisionBackup(home, 'cold'), /数据库检查失败.*hub.sqlite/);
+  assert.throws(() => restorePrecisionBackup(home, 'cold'), /数据库检查失败/);
+  assert.equal(data(state), 'newer state');
+});
+
+test('a separate configured database is the only external target and a second profile prevents replacement', t => {
+  const dir = temporary(t), home = join(dir, 'home');
+  const { state, file } = profile(home, join(dir, 'separate'));
+  const unrelated = join(dir, 'separate/elsewhere.sqlite');
+  setData(unrelated, 'unrelated');
+  const saved = createPrecisionBackup(home, 'cold');
+  assert.deepEqual(saved.files.filter(row => row.path.startsWith('@external/')).map(row => row.path), ['@external/hub/hub.sqlite']);
+  verifyPrecisionBackup(home, 'cold');
+  setData(file, 'new hub');
+  restorePrecisionBackup(home, 'cold');
+  assert.equal(data(file), 'original hub');
+  assert.equal(data(unrelated), 'unrelated');
+  setData(state, 'new state');
+  database(file, db => db.exec("CREATE TABLE workspace_owners(profile TEXT); INSERT INTO workspace_owners VALUES('someone else')"));
+  assert.throws(() => restorePrecisionBackup(home, 'cold'), /其他工作区/);
+  assert.equal(data(state), 'new state');
+  assert.equal(existsSync(resolveSelfUpdatePaths(home).restoreJournalFile), false);
+});
+
+function child(instanceId, state = 'ready') {
+  return { instanceId, phase: 'running', startup: { state } };
+}
+
+test('a rollback checks committed operations in the live WAL without modifying either database or their sidecars', t => {
+  const home = temporary(t), { state, file, paths } = profile(home);
+  database(file, db => db.exec(`
+    CREATE TABLE external_operations(operationId TEXT PRIMARY KEY, idempotencyKey TEXT, kind TEXT, state TEXT);
+    INSERT INTO external_operations VALUES('one','key','gh_pr_create','submitted');
+  `));
+  createPrecisionBackup(home, 'previous');
+  setData(state, 'after upgrade');
+  const wal = database(file, db => {
+    db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA wal_autocheckpoint=0;
+      UPDATE external_operations SET state='observed' WHERE operationId='one';
+    `);
+    return ['', '-wal', '-shm'].map(suffix => [file + suffix, readFileSync(file + suffix)]);
+  });
+  for (const [path, bytes] of wal) writeFileSync(path, bytes);
+  assert.throws(() => restorePrecisionBackup(home, 'previous'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assert.equal(existsSync(paths.restoreJournalFile), false);
+  for (const [path, bytes] of wal) assert.deepEqual(readFileSync(path), bytes);
+  assert.equal(data(state), 'after upgrade');
+  assert.equal(database(file, db => db.prepare('SELECT state FROM external_operations').get().state), 'observed');
+  verifyPrecisionBackup(home, 'previous');
+});
+
+for (const [name, table, definition, insert, change] of [
+  ['jarvis-dsh.sqlite', 'turns', 'seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, value TEXT',
+    "(1,'m1','pending')", "UPDATE turns SET value='completed'"],
+  ['jarvis.sqlite', 'turns', 'seq INTEGER PRIMARY KEY, id TEXT UNIQUE, value TEXT',
+    "(1,'m1','first')", "INSERT INTO turns VALUES(2,'m2','new question')"],
+  ['organization-gateway.sqlite', 'conversations', 'id TEXT PRIMARY KEY, cursor INTEGER NOT NULL',
+    "('c1',1)", "UPDATE conversations SET cursor=2"],
+  ['jarvis.sqlite', 'release_approvals', 'id TEXT PRIMARY KEY, decision TEXT',
+    "('r1','approved')", "UPDATE release_approvals SET decision='revoked'"],
+  ['departments/alpha/custom.sqlite', 'release_approvals', 'id TEXT PRIMARY KEY, decision TEXT',
+    "('r1','approved')", "INSERT INTO release_approvals VALUES('r2','declined')"],
+  ['jarvis-dsh.sqlite', 'matter_authorizations', 'message_id TEXT PRIMARY KEY, message_digest TEXT, matter_id TEXT, created_at TEXT, scope_hash TEXT',
+    "('m1','digest','work','today','original')", "UPDATE matter_authorizations SET scope_hash='revised'"],
+]) {
+  test('a changed ' + table + ' record in ' + name + ' prevents the entire rollback', t => {
+    const home = temporary(t), { state, file, paths } = profile(home);
+    const daily = join(dirname(state), name);
+    database(daily, db => db.exec(`CREATE TABLE ${table}(${definition}); INSERT INTO ${table} VALUES${insert}`));
+    createPrecisionBackup(home, 'previous');
+    database(daily, db => db.exec(change));
+    setData(file, 'keep live hub');
+    const before = readFileSync(daily);
+    assert.throws(() => restorePrecisionBackup(home, 'previous'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+    assert.equal(existsSync(paths.restoreJournalFile), false);
+    assert.deepEqual(readFileSync(daily), before);
+    assert.equal(data(file), 'keep live hub');
+  });
+}
+
+for (const [table, definition, rows, deletion] of [
+  ['turns', 'seq INTEGER PRIMARY KEY, id TEXT UNIQUE, value TEXT', "(1,'a','first'),(2,'b','second')", 'WHERE seq=1'],
+  ['external_operations', 'operationId TEXT PRIMARY KEY, kind TEXT, state TEXT',
+    "('first','git_push','observed'),('second','prod_deploy','submitted')", "WHERE operationId='second'"],
+  ['conversations', 'id TEXT PRIMARY KEY, cursor INTEGER', "('c1',1)", ''],
+  ['matter_authorizations', 'message_id TEXT PRIMARY KEY, matter_id TEXT', "('a','m'),('b','m')", "WHERE message_id='a'"],
+  ['autonomy_grants', 'grant_id TEXT PRIMARY KEY, revoked INTEGER', "('a',0)", ''],
+  ['autonomy_charges', 'command_id TEXT PRIMARY KEY, grant_id TEXT', "('a','g'),('b','g')", "WHERE command_id='b'"],
+  ['session_switches', 'id TEXT PRIMARY KEY, phase TEXT', "('s','done')", ''],
+  ['work_control_outbox', 'request_id TEXT PRIMARY KEY, state TEXT', "('c','pending')", ''],
+]) {
+  test('rollback refuses deleted ' + table + ' rows even when no replacement was inserted', t => {
+    const home = temporary(t), { state, file, paths } = profile(home);
+    const [target, other] = table === 'external_operations' ? [file, state] : [state, file];
+    database(target, db => db.exec(`CREATE TABLE ${table}(${definition}); INSERT INTO ${table} VALUES${rows}`));
+    createPrecisionBackup(home, 'previous');
+    database(target, db => db.exec(`DELETE FROM ${table} ${deletion}`));
+    const contents = readFileSync(target);
+    setData(other, 'keep current');
+    assert.throws(() => restorePrecisionBackup(home, 'previous'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+    assert.equal(existsSync(paths.restoreJournalFile), false);
+    assert.deepEqual(readFileSync(target), contents);
+    assert.equal(data(other), 'keep current');
+  });
+}
+
+test('a deleted history table or removed database cannot be repopulated from the backup', t => {
+  const home = temporary(t), { state } = profile(home);
+  const file = join(dirname(state), 'jarvis.sqlite');
+  database(file, db => db.exec("CREATE TABLE turns(id); INSERT INTO turns VALUES('removed')"));
+  createPrecisionBackup(home, 'previous');
+  database(file, db => db.exec('DROP TABLE turns'));
+  assert.throws(() => restorePrecisionBackup(home, 'previous'), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+  rmSync(file);
+  assert.throws(() => restorePrecisionBackup(home, 'previous'), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assert.equal(existsSync(file), false);
+});
+
+test('a null schema addition and unrelated changes allow a verified restore of unchanged protected rows', t => {
+  const home = temporary(t), { file } = profile(home);
+  database(file, db => db.exec(`
+    CREATE TABLE external_operations(operationId TEXT PRIMARY KEY, idempotencyKey TEXT, kind TEXT, issuedAt INTEGER);
+    INSERT INTO external_operations VALUES('one','key','git_push',9007199254740993);
+  `));
+  createPrecisionBackup(home, 'previous');
+  database(file, db => db.exec('ALTER TABLE external_operations ADD COLUMN sendingUntil INTEGER'));
+  setData(file, 'changed settings');
+  restorePrecisionBackup(home, 'previous');
+  assert.equal(data(file), 'original hub');
+  assert.equal(database(file, db => db.prepare('SELECT CAST(issuedAt AS TEXT) AS ts FROM external_operations').get().ts),
+    '9007199254740993');
+});
+
+test('an interrupted restore tolerates an exact intermediate main file, never a detached WAL or a later write', t => {
+  const home = temporary(t), { state, paths } = profile(home);
+  const group = database(state, db => {
+    db.exec(`
+      PRAGMA journal_mode=WAL;
+      CREATE TABLE turns(seq INTEGER PRIMARY KEY, id TEXT UNIQUE, value TEXT);
+      INSERT INTO turns VALUES(1,'m1','pending');
+      PRAGMA wal_checkpoint(TRUNCATE);
+      UPDATE turns SET value='completed';
+    `);
+    return ['', '-wal', '-shm'].map(suffix => [suffix, readFileSync(state + suffix)]);
+  });
+  for (const [suffix, bytes] of group) writeFileSync(state + suffix, bytes);
+  createPrecisionBackup(home, 'previous');
+  rmSync(state);
+  assert.throws(() => restorePrecisionBackup(home, 'previous'), /无法核对新记录/);
+  assert.deepEqual(readFileSync(state + '-wal'), group[1][1]);
+  // The main file has already been renamed, its WAL has not.
+  for (const suffix of ['-wal', '-shm']) rmSync(state + suffix);
+  writeFileSync(state, group[0][1]);
+  const journal = { status: 'restoring', backupId: 'previous' };
+  writeJsonAtomic(paths.restoreJournalFile, journal);
+  restorePrecisionBackup(home, 'previous');
+  assert.equal(existsSync(paths.restoreJournalFile), false);
+  database(state, db => {
+    assert.equal(db.prepare('SELECT value FROM turns').get().value, 'completed');
+    db.exec("INSERT INTO turns VALUES(2,'m2','later')");
+  });
+  writeJsonAtomic(paths.restoreJournalFile, journal);
+  assert.throws(() => restorePrecisionBackup(home, 'previous'), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assert.equal(database(state, db => db.prepare('SELECT value FROM turns WHERE seq=2').get().value), 'later');
+  assert.deepEqual(readJson(paths.restoreJournalFile), journal);
+});
+
+test('an incomplete SQLite header in a custom store blocks recovery before touching other data', t => {
+  const home = temporary(t), { state, file, paths } = profile(home);
+  const custom = join(dirname(state), 'custom.sqlite');
+  database(custom, db => db.exec("CREATE TABLE turns(id TEXT PRIMARY KEY, value TEXT); INSERT INTO turns VALUES('1','first')"));
+  createPrecisionBackup(home, 'previous');
+  setData(file, 'keep current');
+  const bytes = readFileSync(custom);
+  for (const size of [0, 10, 500]) {
+    writeFileSync(custom, bytes.subarray(0, size));
+    assert.throws(() => restorePrecisionBackup(home, 'previous'), /无法核对新记录/);
+    assert.equal(existsSync(paths.restoreJournalFile), false);
+    assert.equal(data(file), 'keep current');
+    assert.deepEqual(readFileSync(custom), bytes.subarray(0, size));
+  }
+});
+
+function updateFixture(t) {
+  const home = temporary(t), { state, file, paths } = profile(home);
+  const original = join(home, 'legacy'), snapshotPath = join(paths.releasesDir, 'candidate/snapshot');
+  for (const dir of [original, snapshotPath]) writeJsonAtomic(join(dir, 'package.json'), { name: 'dsh-superagent' });
+  atomicSwitchReleaseLink(home, original);
+  const fromReleaseId = detectRunningRelease(home).releaseId;
+  const manifest = { releaseId: 'candidate', stagedFromReleaseId: fromReleaseId,
+    snapshotPath, integritySha256: computeSnapshotIntegrity(snapshotPath) };
+  writeJsonAtomic(join(dirname(snapshotPath), 'release-manifest.json'), manifest);
+  registerStagedRelease(home, manifest);
+  const runtime = join(home, 'runtime.json');
+  let pid = 100, alive = true;
+  writeJsonAtomic(runtime, { pid });
+  const ops = {
+    nodePath: process.execPath, minSoakMs: 0, pollMs: 1, verifyTimeoutMs: 1000,
+    isPidAlive: id => alive && id === pid,
+    inspectState: async () => ({ status: alive ? 'running' : 'stopped', pid }),
+    stopService: async () => { alive = false; rmSync(runtime); return { status: 'stopped' }; },
+    startService: async (_, { onSpawn }) => {
+      alive = true;
+      onSpawn({ pid: ++pid, kill() { alive = false; rmSync(runtime, { force: true }); } });
+      writeJsonAtomic(runtime, { pid });
+      return { status: 'started', pid };
+    },
+    fetchImpl: async url => url.endsWith('api/health')
+      ? Response.json({ ready: true, pid, releaseId: detectRunningRelease(home).releaseId })
+      : new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } }),
+  };
+  const run = (options, overrides) => {
+    const tx = createTransaction(home, { mode: 'immediate', ...options });
+    return runUpdateTransaction(home, tx.id, { ...ops, ...overrides });
+  };
+  const apply = overrides => run({ fromReleaseId, targetReleaseId: 'candidate' }, overrides);
+  const rollback = (restoreBackup, overrides) => run({ action: 'rollback', restoreBackup }, overrides);
+  return { home, state, file, paths, original, snapshotPath, ops, apply, rollback };
+}
+
+test('Store.clear() after switching blocks the final restore and interrupted recovery', async t => {
+  const f = updateFixture(t);
+  const store = new Store(f.state);
+  try { store.addTurn({ id: 'old', user: '清空后不应再出现' }); } finally { store.close(); }
+  assert.equal((await f.apply()).phase, 'completed');
+  const result = await f.rollback(true, {
+    atomicSwitchReleaseLink(...args) {
+      atomicSwitchReleaseLink(...args);
+      const live = new Store(f.state);
+      try { live.clear(); } finally { live.close(); }
+    },
+  });
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.result.code, 'SELF_UPDATE_NEWER_RECORDS');
+  assert.equal(result.result.needsRecovery, true);
+  await assert.rejects(recoverInterruptedUpdate(f.home, f.ops), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assert.equal(database(f.state, db => db.prepare('SELECT count(*) AS n FROM turns').get().n), 0);
+});
+
+test('a new matter without approvals blocks a manual restore before either release link changes', async t => {
+  const f = updateFixture(t);
+  new Store(f.state).close();
+  assert.equal((await f.apply()).phase, 'completed');
+  const store = new Store(f.state);
+  try {
+    assert.equal(store.setting('projects-matters').value.matters.length, 0);
+    await mutateMatter(store, { action: 'create', revision: 0, id: 'm-new', title: '升级后新增的事项' });
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, 0);
+  } finally { store.close(); }
+  const result = await f.rollback(true, { atomicSwitchReleaseLink: () => assert.fail('must refuse before switching') });
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.result.code, 'SELF_UPDATE_NEWER_RECORDS');
+  assert.equal(result.result.failedPhase, 'backing_up');
+  assert.equal(realpathSync(f.paths.currentLink), f.snapshotPath);
+  const live = new Store(f.state);
+  try { assert.equal(live.setting('projects-matters').value.matters[0].title, '升级后新增的事项'); }
+  finally { live.close(); }
+});
+
+test('a matter title change committed only in the live WAL blocks restore without disturbing the sidecars', async t => {
+  const home = temporary(t), { state, file, paths } = profile(home);
+  const first = new Store(state);
+  try { await mutateMatter(first, { action: 'create', revision: 0, id: 'm-first', title: '初始标题' }); }
+  finally { first.close(); }
+  createPrecisionBackup(home, 'previous');
+  setData(file, 'keep live');
+  const live = new Store(state);
+  let wal;
+  try {
+    live.db.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)');
+    const main = readFileSync(state);
+    const { revision } = live.setting('projects-matters');
+    await mutateMatter(live, { action: 'update', revision, id: 'm-first', title: '修改后的标题' });
+    assert.equal(live.setting('projects-matters').value.matters[0].title, '修改后的标题');
+    assert.deepEqual(readFileSync(state), main);
+    wal = ['', '-wal', '-shm'].map(suffix => [state + suffix, readFileSync(state + suffix)]);
+  } finally { live.close(); }
+  for (const [path, bytes] of wal) writeFileSync(path, bytes);
+  assert.throws(() => restorePrecisionBackup(home, 'previous'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assert.equal(existsSync(paths.restoreJournalFile), false);
+  for (const [path, bytes] of wal) assert.deepEqual(readFileSync(path), bytes);
+  assert.equal(data(file), 'keep live');
+});
+
+test('the entire projects-matters setting is protected even without a new revision or release approval', async t => {
+  const home = temporary(t), { state, file } = profile(home);
+  const daily = join(dirname(state), 'jarvis.sqlite');
+  const store = new Store(daily);
+  try { await mutateMatter(store, { action: 'create', revision: 0, id: 'm-first', title: '初始标题' }); }
+  finally { store.close(); }
+  createPrecisionBackup(home, 'previous');
+  setData(file, 'keep live');
+  const saved = database(daily, db => db.prepare("SELECT * FROM settings WHERE id='projects-matters'").get());
+  for (const change of [
+    "UPDATE settings SET value=json_set(value,'$.matters[0].title','新标题')",
+    "UPDATE settings SET value=json_set(value,'$.matters[0].status','blocked')",
+    "UPDATE settings SET value=json_set(value,'$.projects',json('[{\"id\":\"another\"}]'))",
+    'UPDATE settings SET revision=revision+1',
+    'DELETE FROM settings',
+  ]) {
+    database(daily, db => {
+      db.prepare('INSERT OR REPLACE INTO settings VALUES (?,?,?)').run(saved.id, saved.revision, saved.value);
+      db.exec(change + " WHERE id='projects-matters'");
+    });
+    const bytes = readFileSync(daily);
+    assert.throws(() => restorePrecisionBackup(home, 'previous'), { code: 'SELF_UPDATE_NEWER_RECORDS' }, change);
+    assert.deepEqual(readFileSync(daily), bytes);
+    assert.equal(data(file), 'keep live');
+  }
+  database(daily, db => {
+    db.prepare('INSERT INTO settings VALUES (?,?,?)').run(saved.id, saved.revision, saved.value);
+    db.exec("UPDATE settings SET revision=revision+1 WHERE id='basic'");
+  });
+  restorePrecisionBackup(home, 'previous');
+  assert.equal(data(file), 'original hub');
+});
+
+function pendingRelease(file) {
+  const store = new Store(file);
+  try {
+    const { conversationId, generation } = store.initializeSessionBinding();
+    const { revision, value } = store.setting('projects-matters');
+    const matterId = 'm-1', requestId = 'confirm-deploy', workRef = 'JW-abc000000001';
+    value.matters.push({ id: matterId, createdAt: new Date().toISOString(), conversationId, workRefs: [workRef] });
+    store.save('projects-matters', revision, value);
+    const approval = { requestId, matterId, workRef, conversationId, generation, manual: true, source: 'user',
+      userId: 'local-user', repository: 'org/repo', action: 'deploy', prNumber: 12, baseRef: 'main',
+      baseSha: '1'.repeat(40), headSha: '2'.repeat(40), candidateTreeSha: '3'.repeat(40), acceptanceSpecDigest: '4'.repeat(64) };
+    store.enqueueMatterControl({ requestId, matterId, action: 'resume', payload: { workRef, input: { confirmedRelease: true } } });
+    store.recordReleaseApproval(approval);
+    assert.ok(store.findReleaseApproval(approval));
+    return approval;
+  } finally { store.close(); }
+}
+
+function assertInvalidated(file, approval, state) {
+  const store = new Store(file);
+  try {
+    assert.equal(store.db.prepare('SELECT state FROM work_control_outbox WHERE request_id=?').get(approval.requestId).state, state);
+    assert.equal(store.findReleaseApproval(approval), undefined);
+  } finally { store.close(); }
+}
+
+test('manual rollback cannot resurrect a failed deployment confirmation by restoring a pending control request', async t => {
+  const f = updateFixture(t), approval = pendingRelease(f.state);
+  const approvals = () => database(f.state, db => db.prepare('SELECT * FROM release_approvals').all());
+  const before = approvals();
+  const applied = await f.apply();
+  assert.equal(applied.phase, 'completed');
+  database(f.state, db => db.prepare("UPDATE work_control_outbox SET state='failed' WHERE request_id=?").run(approval.requestId));
+  assert.deepEqual(approvals(), before);
+  assertInvalidated(f.state, approval, 'failed');
+  setData(f.file, 'keep live hub');
+  const result = await f.rollback(true, { atomicSwitchReleaseLink: () => assert.fail('must reject before switching') });
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.result.failedPhase, 'backing_up');
+  assert.equal(result.result.code, 'SELF_UPDATE_NEWER_RECORDS');
+  assert.equal(realpathSync(f.paths.currentLink), f.snapshotPath);
+  assert.equal(existsSync(f.paths.restoreJournalFile), false);
+  assert.equal(data(f.file), 'keep live hub');
+  await f.ops.stopService();
+  assert.throws(() => restorePrecisionBackup(f.home, applied.backupId), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assertInvalidated(f.state, approval, 'failed');
+});
+
+test('a superseded request after the switch blocks both the final restore and automatic recovery', async t => {
+  const f = updateFixture(t), approval = pendingRelease(f.state);
+  assert.equal((await f.apply()).phase, 'completed');
+  const result = await f.rollback(true, {
+    atomicSwitchReleaseLink(...args) {
+      atomicSwitchReleaseLink(...args);
+      database(f.state, db => db.exec("UPDATE work_control_outbox SET state='superseded'"));
+    },
+  });
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.result.needsRecovery, true);
+  assert.equal(result.result.code, 'SELF_UPDATE_NEWER_RECORDS');
+  await assert.rejects(recoverInterruptedUpdate(f.home, f.ops), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assertInvalidated(f.state, approval, 'superseded');
+});
+
+test('completed or cancelled control requests stay settled even if their approvals are unchanged', t => {
+  const home = temporary(t), { state } = profile(home);
+  const { requestId } = pendingRelease(state);
+  createPrecisionBackup(home, 'previous');
+  for (const outcome of ['done', 'cancelled']) {
+    database(state, db => db.prepare('UPDATE work_control_outbox SET state=? WHERE request_id=?').run(outcome, requestId));
+    assert.throws(() => restorePrecisionBackup(home, 'previous'), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+    assert.equal(database(state, db => db.prepare('SELECT state FROM work_control_outbox').get().state), outcome);
+  }
+});
+
+for (const [reason, change] of [
+  ['deleted approval', 'DELETE FROM release_approvals'],
+  ['removed conversation', 'DELETE FROM session_binding'],
+  ['replaced matter', "UPDATE settings SET value=json_set(value,'$.matters[0].createdAt','replacement') WHERE id='projects-matters'"],
+]) {
+  test('a stale backup cannot restore deployment authority after a ' + reason, t => {
+    const home = temporary(t), { state } = profile(home), approval = pendingRelease(state);
+    createPrecisionBackup(home, 'previous');
+    database(state, db => db.exec(change));
+    assertInvalidated(state, approval, 'pending');
+    assert.throws(() => restorePrecisionBackup(home, 'previous'), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+    assertInvalidated(state, approval, 'pending');
+  });
+}
+
+test('manual restore refuses a newly created hub before switching either link, then code-only rollback keeps every operation', async t => {
+  const f = updateFixture(t);
+  rmSync(f.file);
+  assert.equal((await f.apply()).phase, 'completed');
+  const kinds = ['gh_pr_create', 'gh_pr_merge', 'prod_deploy', 'git_push'];
+  let switches = 0;
+  const result = await f.rollback(true, {
+    stopService: async () => {
+      // The outgoing service can finish a write after the rollback was queued.
+      database(f.file, db => {
+        db.exec('CREATE TABLE external_operations(operationId TEXT PRIMARY KEY, idempotencyKey TEXT UNIQUE, kind TEXT)');
+        for (const kind of kinds) db.prepare('INSERT INTO external_operations VALUES(?,?,?)').run(kind, 'key-' + kind, kind);
+      });
+      return f.ops.stopService();
+    },
+    atomicSwitchReleaseLink: (...args) => { switches++; return atomicSwitchReleaseLink(...args); },
+  });
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.result.failedPhase, 'backing_up');
+  assert.match(result.error, /外部操作/);
+  assert.equal(!!result.result.needsRecovery, false);
+  assert.equal(switches, 0);
+  assert.equal(realpathSync(f.paths.currentLink), f.snapshotPath);
+  assert.equal(realpathSync(join(f.home, 'profiles/jarvis/node_modules/dsh-superagent')), f.snapshotPath);
+  assert.equal(existsSync(f.paths.restoreJournalFile), false);
+  assert.equal((await f.rollback(false)).phase, 'completed');
+  assert.equal(realpathSync(f.paths.currentLink), f.original);
+  assert.deepEqual(database(f.file, db => db.prepare('SELECT idempotencyKey FROM external_operations ORDER BY rowid')
+    .all().map(row => row.idempotencyKey)), kinds.map(kind => 'key-' + kind));
+});
+
+test('failed startup and later recovery both refuse to overwrite a post-upgrade turn', async t => {
+  const f = updateFixture(t);
+  const result = await f.apply({
+    startService: async (...args) => {
+      await f.ops.startService(...args);
+      database(f.state, db => db.exec(`
+        CREATE TABLE turns(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
+        INSERT INTO turns(id,value) VALUES ('m1','private conversation');
+      `));
+      throw new Error('candidate failed after writing');
+    },
+  });
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.result.needsRecovery, true);
+  assert.match(result.error, /对话/);
+  assert.doesNotMatch(result.error, /private conversation/);
+  assert.equal(realpathSync(f.paths.currentLink), f.snapshotPath);
+  await assert.rejects(recoverInterruptedUpdate(f.home, f.ops), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+  assert.equal(realpathSync(f.paths.currentLink), f.snapshotPath);
+  assert.equal(existsSync(f.paths.restoreJournalFile), false);
+  assert.equal(database(f.state, db => db.prepare('SELECT value FROM turns').get().value), 'private conversation');
+});
+
+test('the restore checks again for new approvals after the locked switch and before replacing any data', async t => {
+  const f = updateFixture(t);
+  assert.equal((await f.apply()).phase, 'completed');
+  setData(f.file, 'outgoing hub');
+  let locked;
+  const result = await f.rollback(true, {
+    atomicSwitchReleaseLink: async (...args) => {
+      await new Promise(resolve => setImmediate(resolve));
+      locked = [dirname(f.file), dirname(f.state)].every(dir => existsSync(dir + '.lock'));
+      atomicSwitchReleaseLink(...args);
+      database(f.state, db => db.exec(`
+        CREATE TABLE release_approvals(id TEXT PRIMARY KEY, decision TEXT);
+        INSERT INTO release_approvals VALUES('r1','approved');
+      `));
+    },
+  });
+  assert.equal(locked, true);
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.result.needsRecovery, true);
+  assert.match(result.error, /发布确认/);
+  assert.equal(data(f.file), 'outgoing hub');
+  assert.equal(database(f.state, db => db.prepare('SELECT decision FROM release_approvals').get().decision), 'approved');
+  assert.equal(existsSync(f.paths.restoreJournalFile), false);
+});
+
+test('a stale or incomplete process list cannot turn a managed update into a root-only health check', async t => {
+  const home = temporary(t);
+  const { paths, processes } = profile(home);
+  const old = join(home, 'legacy'), snapshotPath = join(paths.releasesDir, 'candidate/snapshot');
+  for (const dir of [old, snapshotPath]) writeJsonAtomic(join(dir, 'package.json'), { name: 'dsh-superagent' });
+  atomicSwitchReleaseLink(home, old);
+  const fromReleaseId = detectRunningRelease(home).releaseId;
+  const manifest = { releaseId: 'candidate', stagedFromReleaseId: fromReleaseId,
+    snapshotPath, integritySha256: computeSnapshotIntegrity(snapshotPath) };
+  writeJsonAtomic(join(dirname(snapshotPath), 'release-manifest.json'), manifest);
+  registerStagedRelease(home, manifest);
+  writeJsonAtomic(join(dirname(processes), 'system-config.json'), { nodes: [{ id: 'root' }, { id: 'child' }] });
+  writeJsonAtomic(join(home, 'runtime.json'), { pid: 100, startedAt: '2026-01-01T00:00:00.000Z' });
+  const at = '2026-01-01T00:00:01.000Z';
+  const instances = [child('root'), { instanceId: 'child', phase: 'stopped' }];
+  for (const record of [{ hostPid: 100, at, instances: [child('root')] },
+    { hostPid: 99, at, instances }, { hostPid: 100, at: '2025-12-31T23:59:59.000Z', instances }]) {
+    writeJsonAtomic(processes, record);
+    const tx = createTransaction(home, { mode: 'immediate', fromReleaseId, targetReleaseId: 'candidate' });
+    const result = await runUpdateTransaction(home, tx.id, { nodePath: process.execPath, isPidAlive: id => id === 100,
+      stopService: async () => assert.fail('an ambiguous inventory cannot authorize a stop') });
+    assert.equal(result.phase, 'failed');
+    assert.equal(result.result.failedPhase, 'queued');
+    assert.match(result.error, /无法确认更新前/);
+    assert.equal(realpathSync(paths.currentLink), old);
+  }
+});
+
+test('a healthy root cannot substitute for a missing, held, stale, or unconfirmed child', async t => {
+  const home = temporary(t);
+  const { processes } = profile(home);
+  let clock = 0;
+  const verify = () => verifyService(home, { releaseId: 'next' }, { pid: 100 }, true, {
+    isPidAlive: () => true, minSoakMs: 0, pollMs: 10, verifyTimeoutMs: 100,
+    now: () => clock, delay: async ms => { clock += ms; }, expectedChildren: ['a', 'b'],
+    fetchImpl: async url => url.endsWith('api/health')
+      ? Response.json({ pid: 100, ready: true, releaseId: 'next' })
+      : new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } }),
+  });
+  for (const row of [null, { ...child('b'), executionHeld: true }, { ...child('b'), startup: {} }, child('b', 'starting')]) {
+    writeJsonAtomic(processes, { hostPid: 100, instances: [child('root'), child('a'), ...(row ? [row] : [])] });
+    await assert.rejects(verify(), /验证超时.*b/);
+  }
+  writeJsonAtomic(processes, { hostPid: 99, instances: [child('root'), child('a'), child('b')] });
+  await assert.rejects(verify(), /验证超时/);
+  writeJsonAtomic(processes, { hostPid: 100, instances: [child('root'), child('a'), child('b', 'blocked')] });
+  await assert.rejects(verify(), /部门 b 启动失败/);
+  writeJsonAtomic(processes, { hostPid: 100, instances: [child('root'), child('a'), child('b')] });
+  await verify();
+});
+
+// Service processes and HTTP are controlled. Transaction, links, locks, child
+// records and both databases exercise the real updater on an isolated profile.
+for (const outcome of ['ready', 'blocked', 'missing', 'rollback also blocked']) {
+  test('child readiness through release and rollback: ' + outcome, async t => {
+    const home = temporary(t);
+    const { state, file, paths, processes } = profile(home);
+    const old = join(home, 'legacy'), snapshotPath = join(paths.releasesDir, 'candidate/snapshot');
+    for (const dir of [old, snapshotPath]) writeJsonAtomic(join(dir, 'package.json'), { name: 'dsh-superagent' });
+    atomicSwitchReleaseLink(home, old);
+    const fromReleaseId = detectRunningRelease(home).releaseId;
+    const manifest = { releaseId: 'candidate', stagedFromReleaseId: fromReleaseId,
+      snapshotPath, integritySha256: computeSnapshotIntegrity(snapshotPath) };
+    writeJsonAtomic(join(dirname(snapshotPath), 'release-manifest.json'), manifest);
+    registerStagedRelease(home, manifest);
+    const tx = createTransaction(home, { mode: 'immediate', fromReleaseId, targetReleaseId: 'candidate' });
+    const runtime = join(home, 'runtime.json');
+    writeJsonAtomic(runtime, { pid: 100 });
+    writeJsonAtomic(join(dirname(processes), 'root-runtime-intent.json'), { desiredRunning: true, confirmed: true });
+    writeJsonAtomic(processes, { hostPid: 100, instances: [child('root'), child('b'), child('a'),
+      { instanceId: 'sleep', phase: 'stopped', sleepReason: 'idle' }] });
+    let pid = 100, alive = true, clock = 0, releaseChecks = 0;
+    const result = await runUpdateTransaction(home, tx.id, {
+      nodePath: process.execPath, now: () => clock, delay: async ms => { clock += ms; },
+      minSoakMs: 0, pollMs: 10, verifyTimeoutMs: 100, releaseTimeoutMs: 50,
+      isPidAlive: id => id === pid && alive,
+      stopService: async () => {
+        assert.deepEqual(readJson(paths.transactionFile).expectedChildren, ['a', 'b']);
+        alive = false;
+        rmSync(runtime);
+        writeJsonAtomic(processes, { instances: [] });
+        return { status: 'stopped' };
+      },
+      startService: async (_, { onSpawn }) => {
+        alive = true;
+        pid++;
+        onSpawn({ pid, kill() { alive = false; } });
+        writeJsonAtomic(runtime, { pid });
+        if (pid === 101) {
+          setData(file, 'candidate hub');
+          setData(state, 'candidate messages');
+        }
+        return { status: 'started', pid };
+      },
+      fetchImpl: async url => {
+        if (!url.endsWith('/api/health')) return new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } });
+        const releasing = readJson(paths.transactionFile).phase === 'releasing';
+        const instances = [child('root')];
+        if (pid === 102) instances.push(child('a'), child('b', outcome === 'rollback also blocked' ? 'blocked' : 'ready'));
+        else if (releasing) {
+          instances.push(child('a'));
+          if (outcome !== 'missing') instances.push(child('b', outcome === 'ready' ? (releaseChecks ? 'ready' : 'starting') : 'blocked'));
+          releaseChecks++;
+        }
+        writeJsonAtomic(processes, { hostPid: pid, instances });
+        return Response.json({ ready: true, pid, ...(pid === 101 && { releaseId: 'candidate',
+          verificationState: releasing ? 'ready' : 'verifying' }) });
+      },
+    });
+    const success = outcome === 'ready', unrecovered = outcome === 'rollback also blocked';
+    assert.equal(result.phase, success ? 'completed' : unrecovered ? 'failed' : 'rolled_back', result.error);
+    assert.equal(!!result.result.needsRecovery, unrecovered);
+    assert.equal(realpathSync(paths.currentLink), success ? snapshotPath : old);
+    assert.equal(data(state), success ? 'candidate messages' : 'original messages');
+    assert.equal(data(file), success ? 'candidate hub' : 'original hub');
+    assert.equal(releaseChecks, success ? 2 : outcome === 'missing' ? 5 : 1);
+  });
+}

@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,8 +28,15 @@ import { workersIsolated } from '../process-runtime/model-isolation.mjs';
 import { verificationRuntime } from '../model-test/runner.mjs';
 import { ModelTests } from '../model-test/service.mjs';
 import { getMatterById, isWorkRef } from '../projects-matters.mjs';
+import { bindMatterRuntime } from './org-management-tools.mjs';
+import { previewArtifactVersion, usesSessionMaterialGrants } from './read-capabilities.mjs';
+import {
+  registerMatterControl, matterControlView, scanGhostMatterWorks, startMatterMonitor,
+  restoreMatterHistory,
+} from './matter-control.mjs';
 
-export const name = 'dsh-superagent-jarvis';
+// Cordis registers this entry under the installed bundle's package name.
+export const name = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).name + '-jarvis';
 export const inject = ['agents', 'agentPresets', 'sessionController', 'sessionPersistence', 'tools', 'systemPrompt', 'llm', 'webServer', 'connection',
   'subprocess', 'permissionPresets', 'workspaceRegistry'];
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
@@ -122,6 +129,14 @@ function bindUpdateGuards(runtime, selfUpdate) {
   runtime.setWriteFreezeGuard?.(() => freezeReason(selfUpdate));
 }
 
+function dailyReportReader(runtime, tasks, args, origin) {
+  if (args?.preview === true) return previewArtifactVersion(runtime, args, { tasks, checkAccess: () => origin });
+  return readRecentReports({
+    tasks, store: runtime.store, conversationId: origin.conversationId, organizationId: 'root',
+    includesSecret: values => runtime.credentials.includesSecret(values),
+  }, args);
+}
+
 export async function apply(ctx, config) {
   if (!config || !isAbsolute(config.stateDir || '') || !isAbsolute(config.workspace || '')) throw new Error('Jarvis requires absolute stateDir and workspace');
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Jarvis requires a loopback DSH web server');
@@ -146,10 +161,7 @@ export async function apply(ctx, config) {
     dataFile: join(config.stateDir, 'jarvis-dsh.sqlite') }, {
     executionHeld, getSystem: config.systemManagement === false ? undefined : () => system,
     readOrganizationDirectory,
-    readRecentReports: (args, origin) => readRecentReports({
-      tasks, store: runtime.store, conversationId: origin.conversationId, organizationId: 'root',
-      includesSecret: values => runtime.credentials.includesSecret(values),
-    }, args),
+    readRecentReports: (args, origin) => dailyReportReader(runtime, tasks, args, origin),
   });
   const csrf = randomBytes(32).toString('hex');
   // ready() starts notification recovery. Block model-test dispatch even
@@ -263,8 +275,18 @@ export async function apply(ctx, config) {
   // A local shutdown runs while the session and job services are still live.
   // Cordis subsequently disposes all plugins in parallel. Join the same close
   // operation so that no disposer reopens a store or repeats cancellation.
-  let closing, stopping = false;
+  let closing, stopping = false, stopMatterMonitor;
+  async function startMatterChecks() {
+    if (stopping || stopMatterMonitor) return;
+    try {
+      await scanGhostMatterWorks(runtime, tasks);
+      const report = await restoreMatterHistory(runtime);
+      if (report?.unresolved?.length) ctx.logger.warn(`有 ${report.unresolved.length} 条历史决定仍需核对归属。`);
+    } catch { ctx.logger.warn('部分历史任务暂时无法核对，请检查任务记录。'); }
+    if (!stopping) stopMatterMonitor = startMatterMonitor(runtime, message => ctx.logger.warn(message));
+  }
   const pending = [
+    ['事项检查', () => stopMatterMonitor?.()],
     ['系统升级', () => selfUpdate?.close?.()],
     ['组织和任务', () => system?.close()],
     ['项目测试凭据', () => modelTests?.close()],
@@ -340,6 +362,7 @@ export async function apply(ctx, config) {
           if (failed) throw new Error('Organization recovery failed');
         }
         if (!stopping && startupHold()) throw new Error('Verification release interrupted');
+        if (!stopping) await startMatterChecks();
       } catch (error) {
         try { modelTests?.close(); }
         finally {
@@ -350,16 +373,30 @@ export async function apply(ctx, config) {
       } finally { bindUpdateGuards(runtime, selfUpdate); }
     });
   }
-  const tasks = new TaskVisibility({ runtime, system });
-  const handler = createJarvisHandler(ctx, runtime, { csrf, system, systemError, get modelTests() { return modelTests; },
-    get logs() { return logs; }, tasks, selfUpdate, isStopping: () => stopping });
+  const { tasks, handler } = createJarvisDshService(ctx, runtime, { csrf, system, systemError, get modelTests() { return modelTests; },
+    get logs() { return logs; }, selfUpdate, isStopping: () => stopping });
+  if (!executionHeld) await startMatterChecks();
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler }));
   ctx.logger.info('Jarvis available at /jarvis/');
+}
+
+/** Bind the HTTP and tool readers to the same authenticated task and material owners. */
+export function createJarvisDshService(ctx, runtime, services) {
+  const { system, csrf = randomBytes(32).toString('hex') } = services;
+  if (!runtime.executionHeld) runtime.credentials ??= new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
+  const tasks = new TaskVisibility({ runtime, system });
+  runtime.readRecentReports ??= (args, origin) => dailyReportReader(runtime, tasks, args, origin);
+  if (system) bindMatterRuntime(system, runtime, tasks);
+  const handler = createJarvisHandler(ctx, runtime, { csrf, tasks, system, systemError: services.systemError,
+    get modelTests() { return services.modelTests; }, get logs() { return services.logs; },
+    selfUpdate: services.selfUpdate, isStopping: services.isStopping });
+  return { handler, tasks, csrf };
 }
 
 /** Authenticate protected APIs before reading data or starting a streamed response. */
 export function createJarvisHandler(ctx, runtime, services) {
   const { csrf, system, systemError, tasks, selfUpdate, isStopping } = services;
+  const matterControl = registerMatterControl(runtime, services);
   bindUpdateGuards(runtime, selfUpdate);
   const stateKey = randomBytes(32);
   const browserOwner = peer => !!peer && peer === ctx.connection.browserPeer && peer.principal?.kind === 'owner';
@@ -425,15 +462,19 @@ export function createJarvisHandler(ctx, runtime, services) {
       const promptsPath = path === '/api/prompts' || path.startsWith('/api/prompts/');
       const tasksPath = path === '/api/tasks' || path.startsWith('/api/tasks/');
       const projectsMattersPath = path === '/api/projects-matters' || path.startsWith('/api/projects-matters/');
+      const controls = path.startsWith('/api/matters/') || path === '/api/artifacts/preview';
       const workspacePath = path === '/api/workspace-hub' || path.startsWith('/api/workspace-hub/');
       const comparePath = path === '/api/rsi/compare';
-      if (mutating && selfUpdate || credentialsPath || updatePath || systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || workspacePath || comparePath || dailyConversationPaths.has(path)) {
+      if (mutating && selfUpdate || controls || credentialsPath || updatePath || systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || workspacePath || comparePath || dailyConversationPaths.has(path)) {
         if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('暂时无法验证登录状态，请稍后再试。', 503);
         const rejection = ctx.connection.requestRejection(req);
+        if (rejection !== undefined && usesSessionMaterialGrants(system) &&
+            (path === '/api/artifacts/preview' || /^\/api\/system\/[^/]+\/artifacts\//.test(path)))
+          throw new UserError('请先登录，再查看这份成果。', 403);
         if (rejection !== undefined) throw new UserError(rejection === 401
           ? '登录已失效，请重新登录后再试。' : '当前账号无权访问。', rejection);
       }
-      if (mutating && (req.headers['x-jarvis-csrf'] !== csrf || (updatePath || workspacePath || projectsMattersPath || selfUpdate) && !csrf))
+      if (mutating && (req.headers['x-jarvis-csrf'] !== csrf || (controls || updatePath || workspacePath || projectsMattersPath || selfUpdate) && !csrf))
         throw new UserError('页面会话已失效，请刷新页面', 403);
       const isOwner = () => browserOwner(ctx.connection.admit?.(req)?.peer);
       const requireOwner = message => {
@@ -502,6 +543,22 @@ export function createJarvisHandler(ctx, runtime, services) {
         ensureWritable();
         return value;
       };
+      const checkMatterOwner = () => {
+        ensureWritable();
+        requireOwner('请从当前工作区的浏览器页面操作事项。');
+      };
+      if (controls) {
+        if (req.method !== 'POST') throw new UserError('请提交要执行的操作。', 405);
+        checkMatterOwner();
+        const input = await body(req);
+        checkMatterOwner();
+        if (path === '/api/artifacts/preview') {
+          const preview = await previewArtifactVersion(runtime, input, { tasks, req });
+          checkMatterOwner();
+          return json(res, 200, preview);
+        }
+        return json(res, 200, await matterControl(path, input, checkMatterOwner));
+      }
       if (workspacePath) {
         const check = () => {
           requireOwner('请从当前工作区的浏览器页面管理工作目录。');
@@ -592,7 +649,7 @@ export function createJarvisHandler(ctx, runtime, services) {
           }
           return json(res, 200, await system.get(view === 'topology' ? { view } : undefined));
         }
-        if (path === '/api/system' && req.method === 'PUT') return json(res, 200, await system.save(await body(req, 400000)));
+        if (path === '/api/system' && req.method === 'PUT') return json(res, 200, await system.save(await body(req, 400000), { requireOwner }));
         if (path === '/api/system/copy-plan' && req.method === 'POST') return json(res, 200, await system.copyPlan(await body(req, 400000)));
         const copyContextMatch = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/copy-context$/.exec(path);
         if (copyContextMatch && req.method === 'GET') {
@@ -651,7 +708,7 @@ export function createJarvisHandler(ctx, runtime, services) {
             for (const project of view.projects ?? []) delete project.assets;
             for (const row of view.trash ?? []) if (row.project) delete row.project.assets;
           }
-          return json(res, 200, view);
+          return json(res, 200, matterControlView(runtime, view));
         };
         const modelTest = /^\/api\/projects-matters\/projects\/([a-z0-9][a-z0-9_-]{0,47})\/model-test$/.exec(path);
         if (modelTest) {
@@ -678,7 +735,37 @@ export function createJarvisHandler(ctx, runtime, services) {
               .some(p => p.id === input.id && p.assets)) requireOwner('请从当前工作区的浏览器页面修改项目来源。');
           return projectResponse(await runtime.saveProject(input));
         }
-        if (path === '/api/projects-matters/matters' && req.method === 'PUT') return projectResponse(await runtime.saveMatter(await body(req, 1_048_576)));
+        if (path === '/api/projects-matters/matters' && req.method === 'PUT') {
+          const { action, id, ...fields } = await body(req, 1_048_576);
+          const actions = new Map([['pause','pause'], ['resume','resume'], ['cancel','cancel'], ['delete','cancel'],
+            ['close_early','complete'], ['mark_done','complete'], ['reopen','reopen'], ['record_decision','answer'],
+            ['accept_done','review'], ['accept_advance','review']]);
+          if (actions.has(action)) {
+            checkMatterOwner();
+            const operation = actions.get(action);
+            const input = { requestId: randomUUID(), ...fields, ...(action === 'delete' && { delete: true }),
+              ...(action === 'mark_done' && { markDone: true }), ...(operation === 'review' && { decision: action }) };
+            return json(res, 200, await matterControl('/api/matters/' + id + '/' + operation, input, checkMatterOwner));
+          }
+          if (fields.involvement === 'auto' && !runtime.store.autonomyGrant(id)?.valid)
+            throw new UserError('请选中这件事，在对话中确认允许自动推进。', 403);
+          if (action === 'batch_dispatch' && Array.isArray(fields.ids)) {
+            const pending = runtime.store.db.prepare("SELECT 1 FROM work_control_outbox WHERE matter_id=? AND state IN ('pending','waiting')");
+            for (const selected of fields.ids) {
+              if (typeof selected !== 'string') throw new UserError('请核对所选事项。');
+              const prior = getMatterById(runtime.store, selected)?.matter;
+              if (pending.get(selected) || prior?.status === 'paused' && prior.workRefs.length)
+                throw new UserError('请先核对所选事项的暂停状态，再分别确认继续。', 409);
+            }
+          }
+          if (action === 'update' || action === 'assign' || action === 'restore_plan') {
+            const prior = getMatterById(runtime.store, id)?.matter;
+            const status = fields.status ?? fields.targetStatus;
+            if (prior?.workRefs.length && (status && status !== prior.status || action === 'restore_plan'))
+              throw new UserError('这件事已关联团队工作，请先在事项中确认操作。', 409);
+          }
+          return projectResponse(await runtime.saveMatter({ action, ...(id !== undefined && { id }), ...fields }));
+        }
         if (path === '/api/projects-matters/trash' && req.method === 'PUT') {
           const input = await body(req, 1_048_576);
           if (runtime.store.setting('projects-matters').value.trash?.some(row =>
@@ -737,11 +824,17 @@ export function createJarvisHandler(ctx, runtime, services) {
       if (req.method === 'PUT' && path === '/api/model') {
         const saved = await runtime.saveModel(await body(req));
         if (typeof system?.syncRootModel === 'function' && saved?.value?.endpoint && saved?.value?.model) {
-          await system.syncRootModel({
-            provider: saved.value.endpoint,
-            model: saved.value.model,
-            ...(saved.value.reasoning && saved.value.reasoning !== 'default' ? { reasoningEffort: saved.value.reasoning } : {}),
-          }).catch(() => {});
+          try {
+            await system.syncRootModel({
+              provider: saved.value.endpoint,
+              model: saved.value.model,
+              ...(saved.value.reasoning && saved.value.reasoning !== 'default' ? { reasoningEffort: saved.value.reasoning } : {}),
+            });
+          } catch {
+            const message = '对话模型已保存，但集团模型未能同步。请刷新后核对设置再试。';
+            ctx.logger?.warn(message);
+            throw new UserError(message, 503);
+          }
         }
         return json(res, 200, saved);
       }

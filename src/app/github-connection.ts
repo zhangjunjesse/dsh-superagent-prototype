@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { z } from 'zod'
-import { executable } from '../deployment.ts'
+import { executable, GithubAccountsSchema, type GithubAccessMode } from '../deployment.ts'
 import { commandLine } from '../infra/command-line.ts'
 import { withoutDirectory, workerBin } from '../infra/environment.ts'
 import { createGithubConnection, GithubCredentialError, managedGithubDirectory, managedGithubExecutable, removeGithubConnection }
@@ -19,6 +19,8 @@ export interface GithubConnectionInput {
   method: 'token' | 'existing'
   token?: string
   cli?: string
+  /** Internal verifiers can bind a repository without requesting write access. */
+  accessMode?: GithubAccessMode
 }
 export type GithubConnectionErrorCode = 'invalid-repository' | 'invalid-input' | 'invalid-token' | 'source-unavailable'
   | 'unsupported-platform' | 'cli-missing' | 'account' | 'repository' | 'push-required' | 'notifications'
@@ -84,6 +86,7 @@ class ConnectionFailure extends Error {
 const RecordSchema = z.object({
   version: z.literal(1), id: z.uuid(), status: z.enum(['checking', 'saving', 'connected', 'failed', 'cancelled', 'interrupted']),
   revision: z.number().int().nonnegative(), repository: z.string().max(200), cli: z.string().max(4096).optional(),
+  accessMode: GithubAccountsSchema.shape.accessMode,
   login: z.string().regex(/^[A-Za-z0-9-]+$/).max(100).optional(),
   selected: z.object({ repository: z.string().max(200), cli: z.string().max(4096),
     login: z.string().regex(/^[A-Za-z0-9-]+$/).max(100) }).optional(),
@@ -221,6 +224,8 @@ export class GithubConnection {
       if (!Number.isSafeInteger(input.revision) || input.revision < 0 || !['token', 'existing'].includes(input.method))
         throw new ConnectionFailure('invalid-input')
       record.revision = input.revision
+      if (!GithubAccountsSchema.shape.accessMode.safeParse(input.accessMode).success) throw new ConnectionFailure('invalid-input')
+      if (input.accessMode === 'read-only') record.accessMode = input.accessMode
       record.repository = normalizeGithubRepository(input.repository)
       const block = this.block()
       if (!block) throw new ConnectionFailure('source-unavailable')
@@ -318,6 +323,7 @@ export class GithubConnection {
   private committed(record: ConnectionRecord, block = this.block()): boolean {
     return record.status === 'saving' && !!record.cli && !!record.login && !!block && block.revision > record.revision
       && block.value.config.repository === record.repository && block.value.config.cli === record.cli
+      && (block.value.config.accessMode ?? 'write') === (record.accessMode ?? 'write')
   }
   private async discard(record: ConnectionRecord): Promise<void> {
     if (!record.candidate) return
@@ -347,7 +353,7 @@ export class GithubConnection {
         delete input.token
         await this.persist()
       } else record.cli = cli
-      const checked = await this.check(record.cli, record.repository, signal)
+      const checked = await this.check(record.cli, record.repository, signal, record.accessMode, before.value.enabled)
       signal.throwIfAborted()
       const block = this.block()
       if (!block || block.revision !== input.revision) throw new ConnectionFailure('settings-conflict')
@@ -356,8 +362,10 @@ export class GithubConnection {
       record.status = 'saving'
       await this.persist()
       this.host.lifetime.throwIfAborted()
-      const result = await this.host.settings.save('source:github', { ...block.value,
-        config: { ...block.value.config, repository: checked.repository, cli: record.cli } }, input.revision, 'panel')
+      const config: Record<string, unknown> = { ...block.value.config, repository: checked.repository, cli: record.cli }
+      if (record.accessMode === 'read-only') config.accessMode = record.accessMode
+      else delete config.accessMode
+      const result = await this.host.settings.save('source:github', { ...block.value, config }, input.revision, 'panel')
       saved = true
       record.status = 'connected'
       record.restarting = result.restarting
@@ -379,7 +387,8 @@ export class GithubConnection {
       })
     }
   }
-  private async check(cli: string, repository: string, signal: AbortSignal): Promise<{ login: string; repository: string }> {
+  private async check(cli: string, repository: string, signal: AbortSignal, accessMode: GithubAccessMode = 'write',
+    sourceEnabled = true): Promise<{ login: string; repository: string }> {
     const request = async (path: string, code: GithubConnectionErrorCode): Promise<unknown> => {
       try {
         signal.throwIfAborted()
@@ -395,13 +404,16 @@ export class GithubConnection {
     const user = z.object({ login: z.string().regex(/^[A-Za-z0-9-]{1,100}$/), id: z.number().int().positive() })
       .safeParse(await request('user', 'account'))
     if (!user.success) throw new ConnectionFailure('account')
-    const repo = z.object({ full_name: z.string(), permissions: z.object({ push: z.boolean().nullable() }) })
+    const readOnly = accessMode === 'read-only'
+    const repo = z.object({ full_name: z.string(), permissions: z.object({ push: z.boolean().nullish(), pull: z.boolean().nullish() }) })
       .safeParse(await request(`repos/${repository}`, 'repository'))
-    if (!repo.success) throw new ConnectionFailure('repository')
-    if (repo.data.permissions.push !== true) throw new ConnectionFailure('push-required')
+    if (!repo.success || (readOnly ? repo.data.permissions.pull !== true : repo.data.permissions.push === undefined))
+      throw new ConnectionFailure('repository')
+    if (!readOnly && repo.data.permissions.push !== true) throw new ConnectionFailure('push-required')
     let canonical: string
     try { canonical = normalizeGithubRepository(repo.data.full_name) } catch { throw new ConnectionFailure('repository') }
-    if (!Array.isArray(await request('notifications?per_page=1', 'notifications'))) throw new ConnectionFailure('notifications')
+    if ((!readOnly || sourceEnabled) && !Array.isArray(await request('notifications?per_page=1', 'notifications')))
+      throw new ConnectionFailure('notifications')
     return { login: user.data.login, repository: canonical }
   }
   private async runCli(cli: string, args: string[], signal: AbortSignal): Promise<string> {

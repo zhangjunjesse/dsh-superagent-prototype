@@ -1,6 +1,7 @@
 /** Prompts settings group: section/skill editor, full composed prompt preview with diffing, and revision history. */
-import { Fragment, useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
+import type { PromptContext, PromptLayer } from '../app/prompts.ts'
 import type { PromptConfig, PromptsView } from './api.ts'
 import { SaveBar, useDraft, type DraftWords } from './draft.tsx'
 import { changedSections, isPart, isSkill, lineDiff, partKey, partText, partWith, sectionLabel, sectionText, skillNameFree, withOverride,
@@ -13,6 +14,10 @@ import { Button, Icon, Input, SegmentedControl } from './controls.tsx'
 type Tab = 'edit' | 'full' | 'history'
 type Origin = { revision: number } | 'defaults' | { reset: string }
 interface PromptNote { from?: Origin; selection?: string }
+// A historical profile can differ even when every prompt byte matches. Keep its revision in the
+// persisted, comparable draft value, separate from the editable config and the optimistic save base.
+type PromptDraft = PromptConfig & { restoreFromRevision?: number }
+const historicalRevision = (from?: Origin) => typeof from === 'object' && 'revision' in from ? from.revision : undefined
 const originText = (t: T, view: PromptsView, from: Origin | undefined): string | undefined => from === undefined ? undefined
   : from === 'defaults' ? t('promptDraftFromDefaults') : 'revision' in from ? t('promptDraftFromHistory', { revision: from.revision })
   : t('promptDraftSectionReset', { part: sectionLabel(t, view, from.reset) })
@@ -28,29 +33,41 @@ export function PromptsPage() {
 
 function PromptsEditor({ view, reload }: { view: PromptsView; reload: () => Promise<void> }) {
   const { t, call, notify, notifySettingsChanged } = usePanel()
-  const saved = withOverrides(view.current.config)
-  const draft = useDraft<PromptConfig, PromptNote>({ key: `dsh-superagent/prompts/${view.masterId}`, saved, revision: view.revision,
+  const saved = useMemo(() => withOverrides(view.current.config), [view.current.config])
+  const draft = useDraft<PromptDraft, PromptNote>({ key: `dsh-superagent/prompts/${view.masterId}`, saved, revision: view.revision,
     reload,
-    save: async (config, baseRevision) => {
-      const result = await call('PUT prompts', { body: { config, baseRevision } })
+    save: async ({ restoreFromRevision, ...config }, baseRevision): Promise<ApiResponse<'PUT prompts'>> => {
+      // Drafts kept by earlier clients stored the source only in the history note.
+      const source = restoreFromRevision ?? historicalRevision(draft.meta?.from)
+      const result = await call('PUT prompts', { body: { config, baseRevision,
+        ...(source !== undefined && { restoreFromRevision: source }) } })
       notify(t(result.context_delivery === 'pending' ? 'promptSavedPending' : 'saved'))
       notifySettingsChanged({ kind: 'prompts' })
       return result
     } })
-  const config = draft.value
+  const { restoreFromRevision } = draft.value
+  const config = useMemo(() => {
+    const { restoreFromRevision: _revision, ...editable } = draft.value
+    return editable
+  }, [draft.value])
   const [tab, setTab] = useState<Tab>('edit')
   const [selection, select] = useState(draft.meta?.selection ?? 'communication')
   // Fall back to the first section when the selected section (e.g., a skill removed by discard) is no longer in the draft.
   const exists = isPart(selection) ? view.parts.some(part => part.key === partKey(selection)) : sectionText(config, selection) !== undefined
   const selected = exists ? selection : 'communication'
   const changed = changedSections(config, saved)
-  const edit = (next: PromptConfig, note: PromptNote = {}) => draft.edit(next, { from: note.from ?? draft.meta?.from,
-    selection: note.selection ?? selected })
+  const edit = (next: PromptConfig, note: PromptNote = {}) => {
+    const from = note.from ?? draft.meta?.from
+    const source = from === 'defaults' ? undefined : historicalRevision(from) ?? restoreFromRevision ?? historicalRevision(draft.meta?.from)
+    draft.edit(source === undefined ? next : { ...next, restoreFromRevision: source }, { from, selection: note.selection ?? selected })
+  }
   const open = (name: string) => { select(name); setTab('edit') }
   const words: DraftWords = { merged: revision => t('promptConflict', { revision }),
     conflict: (revision, paths) => t('promptConflictParts', { revision, parts: paths.map(([name, item]) => sectionLabel(t, view,
       item === undefined ? name! : name === 'skills' ? `skill/${item}` : name === 'overrides' ? `part/${item}` : name!)).join(t('listSeparator')) }),
     editing: [t('promptsDraftVersion', { revision: draft.revision }), t('promptChanges', { count: changed.length }),
+      restoreFromRevision !== undefined && historicalRevision(draft.meta?.from) === undefined &&
+        originText(t, view, { revision: restoreFromRevision }),
       originText(t, view, draft.meta?.from)].filter(Boolean).join(' · ') }
   const tabs = [{ value: 'edit' as const, label: t('promptViewEdit') }, { value: 'full' as const, label: t('promptViewFull') },
     { value: 'history' as const, label: t('promptViewHistory') }]
@@ -178,37 +195,89 @@ function BuiltInEditor({ config, view, part, onEdit }: {
 type Preview = ApiResponse<'POST prompts/preview'>
 type Target = 'orchestrator' | 'worker' | `skill/${string}`
 const KIND_LABEL = { team: 'promptPartTeam', fixed: 'promptPartFixed', generated: 'promptPartGenerated' } as const
+const channels = { internal_delegation: '上级交办', github: 'GitHub', feishu: '飞书', standalone: '独立任务' }
+const permissions = { none: '不使用仓库', 'read-verify': '只读检查', 'branch-write': '在任务分支开发', 'release-merge': '合并与发布' }
+type Scenario = Required<Pick<PromptContext, 'channelProfile' | 'repoRole'>>
+const sourceNames: Record<PromptLayer, string> = {
+  base: '基本规则', channelProfile: '消息来源', repoRole: '仓库权限', roleContext: '部门与岗位', projectProfile: '项目信息', userOverride: '自定义内容',
+}
+function PromptLayers({ preview, scenario, onChange, target }: {
+  preview: Preview; scenario?: Scenario; onChange: (next?: Scenario) => void; target: Target
+}) {
+  if (!preview.layers || !preview.layerSources) return null
+  const sources = isSkill(target) ? [preview.layerSources.skills[target.slice(6)]] : Object.values(preview.layerSources[target])
+  const label = (name: PromptLayer, value: string) => name === 'channelProfile' ? channels[value as keyof typeof channels]
+    : name === 'repoRole' ? permissions[value as keyof typeof permissions] : value
+  return <section aria-label="提示词的组成">
+    <div className="dt-actions">
+      <label>消息来源 <select className="dt-select dt-inline-select" aria-label="预览消息来源" value={scenario?.channelProfile ?? ''}
+        onChange={event => onChange(event.target.value ? { channelProfile: event.target.value as Scenario['channelProfile'],
+          repoRole: scenario?.repoRole ?? 'none' } : undefined)}>
+        <option value="">当前设置</option>
+        {Object.entries(channels).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+      </select></label>
+      <label>仓库权限 <select className="dt-select dt-inline-select" aria-label="预览仓库权限" value={scenario?.repoRole ?? ''}
+        onChange={event => onChange(event.target.value ? { channelProfile: scenario?.channelProfile ?? 'standalone',
+          repoRole: event.target.value as Scenario['repoRole'] } : undefined)}>
+        <option value="">当前设置</option>
+        {Object.entries(permissions).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+      </select></label>
+      {scenario && <Button size="sm" variant="outline" onClick={() => onChange()}>返回当前设置</Button>}
+    </div>
+    <Hint>切换场景只影响预览，不会保存选择或更改权限。这里没有指定任务时，部门和项目说明可能为空。</Hint>
+    <div className="dt-actions">{preview.layers.map(({ name, value }) => {
+      const count = sources.filter(source => source === name).length
+      return <span key={name} data-layer={name}>{sourceNames[name]} · {value ? label(name, value) : count ? `${count} 段` : '本次未使用'}</span>
+    })}</div>
+  </section>
+}
+
 function FullPrompt({ config, view, dirty, revision, onEdit }: {
   config: PromptConfig; view: PromptsView; dirty: boolean; revision: number; onEdit: (name: string) => void
 }) {
   const { t, call, notify } = usePanel()
   const [target, setTarget] = useState<Target>('orchestrator')
+  const [scenario, setScenario] = useState<Scenario>()
   const [compare, setCompare] = useState<'saved' | 'default'>(dirty ? 'saved' : 'default')
   // Keep the preview paired with the config it was composed from so diffs stay consistent until the next preview arrives.
-  const [preview, setPreview] = useState<{ config: PromptConfig; value: Preview }>()
+  const [preview, setPreview] = useState<{ config: PromptConfig; value: Preview; baseline?: Preview }>()
   const [error, setError] = useState<Error>()
+  const shown = dirty ? compare : 'default'
+  const reference = shown === 'saved' ? view.current.config : view.defaults
   useEffect(() => {
     let active = true
-    call('POST prompts/preview', { body: config }).then(value => { if (active) { setPreview({ config, value }); setError(undefined) } },
+    const render = (draft: PromptConfig) => {
+      const body = scenario ? { ...draft, previewContext: scenario } : draft
+      return call('POST prompts/preview', { body })
+    }
+    // A role-specific instruction must not look like an edit to the original prompt.
+    Promise.all([render(config), scenario && render(reference)]).then(([value, baseline]) => { if (active) {
+      setPreview({ config, value, baseline })
+      setTarget(previous => isSkill(previous) && !Object.hasOwn(value.skills, previous.slice(6)) ? 'worker' : previous)
+      setError(undefined)
+    } },
       (failure: Error) => { if (active) setError(failure) })
     return () => { active = false }
-  }, [call, config])
-  if (!preview || error) return <LoadState loading error={error} />
-  const shown = dirty ? compare : 'default'
+  }, [call, config, scenario, reference])
+  if (!preview || error) return <>{scenario && <Button onClick={() => { setError(undefined); setScenario(undefined) }}>返回当前设置</Button>}
+    <LoadState loading error={error} /></>
   // A built-in skill is a built-in part, by its key.
   const team = isSkill(target) && Object.hasOwn(preview.config.skills, target.slice(6))
   const parts: { name: string; kind: 'team' | 'fixed' | 'generated'; key?: string; heading?: string; text: string }[] = isSkill(target)
     ? [{ name: target, kind: team ? 'team' : 'fixed', ...team ? {} : { key: target }, text: preview.value.skills[target.slice(6)] ?? '' }]
     : preview.value.parts[target]
   const builtIn = (key: string) => view.parts.find(part => part.key === key)
+  const source = (name: string) => isSkill(target) ? preview.value.layerSources?.skills[target.slice(6)]
+    : preview.value.layerSources?.[target][name]
   return <>
+    <PromptLayers preview={preview.value} target={target} scenario={scenario}
+      onChange={next => { setPreview(undefined); setScenario(next) }} />
     <div className="dt-subhead">
       <select className="dt-select dt-inline-select" aria-label={t('promptPreviewTarget')} value={target}
         onChange={event => setTarget(event.target.value as Target)}>
         <option value="orchestrator">{valueLabel(t, 'promptRole', 'orchestrator')}</option>
         <option value="worker">{valueLabel(t, 'promptRole', 'worker')}</option>
-        {Object.keys(preview.value.skills).map(name => <option key={name} value={`skill/${name}`}>{sectionLabel(t, view,
-          `skill/${name}`)}</option>)}
+        {Object.keys(preview.value.skills).map(name => <option key={name} value={`skill/${name}`}>{name}</option>)}
       </select>
       <Hint>{t('promptFullState', { count: parts.length, chars: parts.reduce((sum, part) => sum + part.text.length, 0),
         state: dirty ? t('promptPreviewDraft') : t('promptPreviewSaved', { revision }) })}</Hint>
@@ -221,27 +290,34 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
     </div>
     {parts.map(part => {
       const { kind } = part
+      const layer = source(part.name)
+      const dynamic = part.name.startsWith('context/')
       const text = sectionText(preview.config, part.name) ?? ''
       const entry = part.key === undefined ? undefined : builtIn(part.key)
       // The text a part is compared with: a team section's, or a built-in part's, override or built-in text, in the saved
       // version or the defaults; a generated part holds data and is not compared.
       const from = (config: PromptConfig) => kind === 'team' ? partWith(part, sectionText(config, part.name) ?? '')
         : kind === 'fixed' && entry ? partText(config, entry) : undefined
-      const base = from(shown === 'saved' ? view.current.config : view.defaults)
+      const base = !preview.baseline ? from(reference) : kind === 'generated' ? undefined
+        : isSkill(target) ? preview.baseline.skills[target.slice(6)] ?? ''
+        : preview.baseline.parts[target].find(source => source.name === part.name)?.text ?? ''
       const edited = kind === 'team' ? !isSkill(part.name) && text !== sectionText(view.defaults, part.name)
         : !!entry && !!preview.config.overrides?.[entry.key]
       // A generated part's template the draft changed shows filled, as it is not compared.
       const template = kind === 'generated' && !!entry
         && preview.config.overrides?.[entry.key]?.text !== view.current.config.overrides?.[entry.key]?.text
       return <section key={part.name} className="dt-preview-part" data-editable={kind === 'team' || entry !== undefined || undefined}>
-        <div className="dt-preview-head"><b>{sectionLabel(t, view, entry ? `part/${entry.key}` : part.name)}</b><span>{t(KIND_LABEL[kind])}</span>
+        <div className="dt-preview-head"><b>{dynamic && layer ? layer === 'base' ? '决策记录示例' : sourceNames[layer]
+          : isSkill(part.name) && !entry ? part.name.slice(6) : sectionLabel(t, view, entry ? `part/${entry.key}` : part.name)}</b>
+          <span>{t(KIND_LABEL[kind])}</span>
+          {layer && !dynamic && <span>{sourceNames[layer]}</span>}
           {edited && <span className="dt-changed-tag">{t('promptChanged')}</span>}
           {(kind === 'team' || entry) && <button type="button" className="dt-textlink"
             onClick={() => onEdit(entry ? `part/${entry.key}` : part.name)}>{t('promptEditSource')}</button>}
         </div>
         {/* When comparing against saved, show only changes from this draft and fold the parts it leaves as they were. */}
         {base !== undefined && base !== part.text ? <Diff lines={lineDiff(base, part.text)} />
-          : shown === 'saved' && !template ? <Hint>{t(kind === 'generated' ? 'promptBuiltInFolded' : 'promptSameAsSaved')}</Hint>
+          : shown === 'saved' && !template && !dynamic ? <Hint>{t(kind === 'generated' ? 'promptBuiltInFolded' : 'promptSameAsSaved')}</Hint>
           : <pre className="dt-pre">{part.text}</pre>}
       </section>
     })}
@@ -270,6 +346,9 @@ function PromptHistory({ view, from, onLoad }: {
   })
   return <div className="dt-form">
     <Hint>{t('promptHistoryHint')}</Hint>
+    <Hint>{t('lang') === 'en'
+      ? 'Saving a historical version also restores its project settings and runbooks. Runbooks added later will no longer apply.'
+      : '保存历史版本时，项目设置和操作手册也会恢复到当时的状态。后来添加的手册将不再生效。'}</Hint>
     <ul className="dt-list">{[...view.revisions, ...older?.revisions ?? []].map(version => <li key={version.revision} className="dt-row">
       <div className="dt-row-main">
         <div className="dt-row-title">{t('promptHistoryItem', { revision: version.revision, time: version.savedAt

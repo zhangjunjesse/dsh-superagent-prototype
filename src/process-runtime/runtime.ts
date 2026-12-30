@@ -1,8 +1,10 @@
 /** Independent business owner of the original complete Superagent; native DSH stays shared. */
-import { roleGuidance } from './role-guidance.ts'
-export { fixedRoleInstructions } from './role-guidance.ts'
+import { buildRoleContext, roleGuidance, type ChannelProfile, type RepoRole } from './role-guidance.ts'
+export { buildRoleContext, fixedRoleInstructions } from './role-guidance.ts'
+export { loadVersionedSkills } from '../app/skill-files.ts'
+export { routerInboxOwns } from '../app/sessions.ts'
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, join, relative } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -28,7 +30,7 @@ import type { DelegationBinding, DelegationExecutor } from './delegation-executo
 import { WorkerToolSchema, WorkerSkillsSchema } from './worker-capabilities.ts'
 import { EngineConfigSchema, type EngineConfig } from './engine-config.ts'
 import type { TaskFiles } from './task-files.ts'
-import { OriginalAdoptionSchema, OriginalProcess, type ProcessRuntimeOptions as OriginalRuntimeOptions } from './original-runtime.ts'
+import { OriginalAdoptionSchema, OriginalProcess, type ProcessMaterialHost, type ProcessRuntimeOptions as OriginalRuntimeOptions } from './original-runtime.ts'
 import { inspectGithubSource } from './github-source-inspection.ts'
 export { inspectGithubSource, GithubSourceFact } from './github-source-inspection.ts'
 import type { ManagementRequest } from '../app/http.ts'
@@ -94,6 +96,8 @@ export interface ProcessRuntimeConfig {
   instanceId: string; organizationName: string; brainName: string; stateDir: string; workspace: string
   model: { provider: string; model: string; reasoningEffort?: string }; workerTools: string[]; maxWorkers: number
   description?: string; allowedParents?: string[]; delegationTargets?: Capability[]
+  /** Trusted owner setting. A delegated card cannot choose how it is admitted. */
+  deterministicPreparation?: boolean
   roleModels?: { worker?: ProcessRuntimeConfig['model']; router?: ProcessRuntimeConfig['model'] }
   workerSkills?: string[]
   engine?: EngineConfig
@@ -104,7 +108,7 @@ export interface ProcessRun {
   workspace?: string
 }
 export interface ProcessRunResult { text: string; status: 'complete' | 'failed' | 'cancelled'; error?: string; preparationDeadline?: PreparationDeadline }
-export interface ProcessHost {
+export interface ProcessHost extends ProcessMaterialHost {
   run(request: ProcessRun): Promise<ProcessRunResult>
   cancel(request: { sessionKey: string; requestId?: string }): Promise<unknown>
   /** Read the exact already-settled preparation from this owner's bridge journal, without starting a Session. */
@@ -163,12 +167,20 @@ interface RequestRecord extends ProcessRunResult {
 interface ActiveRequest extends ProcessRun { origin?: UserTurn; delegationId?: string; cancelRequested?: boolean; checkingReceipt?: boolean; partialText?: string }
 const turns = family<ProcessTurn, [string]>('process-runtime:turn:')
 const requests = family<Omit<RequestRecord, 'status'> & { status: 'running' | ProcessRunResult['status'] }, [string]>('process-runtime:request:')
+// Read only the identity and relationship fields of the atomically committed control file.
+// Model and tool permissions stay with the running owner and its live capability catalog.
+const OrganizationSnapshot = z.object({
+  version: z.literal(1), revision: z.number().int().positive(), identities: z.record(z.string(), z.string().refine(isAbsolute)),
+  nodes: z.array(z.object({ id: z.string(), name: z.string(), parent: z.string().nullable(),
+    workspace: z.string().refine(isAbsolute) })).min(1).max(60),
+})
 const ConfigSchema = z.object({
   instanceId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/), organizationName: z.string().trim().min(1).max(200),
   brainName: z.string().trim().min(1).max(200), stateDir: z.string().refine(isAbsolute), workspace: z.string().refine(isAbsolute),
   model: RoleModelSchema, workerTools: z.array(WorkerToolSchema), maxWorkers: z.number().int().min(1).max(16),
   roleModels: z.object({ worker: RoleModelSchema.optional(), router: RoleModelSchema.optional() }).strict().optional(),
   workerSkills: WorkerSkillsSchema.optional(),
+  deterministicPreparation: z.boolean().optional(),
   engine: EngineConfigSchema.optional(),
   description: z.string().max(2000).optional(), allowedParents: z.array(z.string().min(1)).optional(), delegationTargets: z.array(CapabilitySchema).optional(),
 }).strict()
@@ -341,6 +353,8 @@ export class ProcessRuntime {
   private ticking?: Promise<void>
   private idleRevision?: string
   private activeRevision?: string
+  private lastTopologyRevision?: number
+  private reparentFreeze?: { operationId: string; topologyRevision?: string | number; allowedParents: string[] }
   private readonly pumpHealth = this.board.claim('process-pump')
 
   constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, private readonly options: ProcessRuntimeOptions) {
@@ -362,13 +376,57 @@ export class ProcessRuntime {
     return this.ready
   }
 
+  /** Standalone runtimes have no SystemControl tree. Never infer a graph from the task workspace. */
+  private readRoleContext(channelProfile: ChannelProfile, repoRole: RepoRole, available: ReadonlySet<string> = new Set(),
+    parents = this.config.allowedParents ?? []) {
+    if (this.options.roleContextFor) return this.options.roleContextFor(channelProfile, repoRole, available)
+    const { instanceId, stateDir, workspace, delegationTargets } = this.config
+    const root = resolve(stateDir, '../../..')
+    if (relative(join(root, 'instances', instanceId, 'state'), stateDir)) return
+    const file = join(root, 'system-config.json')
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    if (!stat && this.lastTopologyRevision === undefined) return
+    if (!stat?.isFile()) throw new Error('无法核实组织信息，请重新读取。')
+    const { nodes, identities, revision } = OrganizationSnapshot.parse(JSON.parse(readFileSync(file, 'utf8')))
+    const byId = new Map(nodes.map(node => [node.id, node]))
+    const node = byId.get(instanceId)
+    if (!node || byId.size !== nodes.length || !Object.hasOwn(identities, instanceId) ||
+        relative(node.workspace, workspace) || relative(identities[instanceId]!, workspace) ||
+        revision < (this.lastTopologyRevision ?? 0) || parents.length !== Number(node.parent !== null) ||
+        (node.parent && node.parent !== parents[0])) throw new Error('部门归属或组织版本已变化，请重新核对。')
+    const parent = node.parent ? byId.get(node.parent) : undefined
+    const context = buildRoleContext({ instanceId, organizationName: node.name, parentInstanceId: node.parent,
+      parentName: parent?.name, topologyRevision: revision, repoRole, channelProfile,
+      childNodes: nodes.filter(child => child.parent === instanceId).map(({ id, name }) => ({
+        id, name, parent: instanceId, topologyRevision: revision,
+        available: available.has(id) && !!delegationTargets?.some(target => target.instanceId === id && target.tools.length),
+      })) })
+    this.lastTopologyRevision = revision
+    return context
+  }
+
+  private brainPrompt(delegation: boolean) {
+    const context = this.readRoleContext(delegation ? 'internal_delegation' : 'standalone', 'none')
+    const title = `你是${JSON.stringify(this.config.brainName)}，属于${JSON.stringify(context?.organizationName ?? this.config.organizationName)}`
+    const role = delegation ? 'delegation-brain' : 'jarvis'
+    const guidance = delegation ? roleGuidance.preparation : roleGuidance.chat + JSON.stringify(this.config.workerTools) + roleGuidance.operations
+    return `ROLE: ${role}\n${title}${guidance}${context ? '\n' + context.text : ''}`
+  }
+
   private start() {
     const { config, host, options } = this
+    // Pin the first committed revision before admitting requests. Losing the file later cannot
+    // turn a managed instance into a standalone one that would reuse its launch-time name.
+    if (!options.roleContextFor) this.readRoleContext('standalone', 'none')
     Store.ensureDirectory(config.stateDir)
-    this.original = new OriginalProcess(config, host, options, {
+    this.original = new OriginalProcess(config, host, { ...options,
+      routerOwnerActive: () => !this.stopping && !this.closed && !this.lostHost && !this.executionHeld &&
+        !this.original?.capabilityDrain?.frozen && options.routerOwnerActive?.() !== false,
+      roleContextFor: (channel, role, available) => this.readRoleContext(channel, role, available),
+    }, {
       historyIndex: host.historyIndex?.bind(host),
       prepare: (id, text, invocation) => this.run({ ...invocation, role: 'jarvis', delegationId: id, text,
-        systemPrompt: `ROLE: delegation-brain\n你是${JSON.stringify(config.brainName)}，属于${JSON.stringify(config.organizationName)}${roleGuidance.preparation}` }),
+        systemPrompt: this.brainPrompt(true) }),
       settled: (id, invocation) => this.settledPreparation(id, invocation),
       cancel: (sessionKey, requestId) => this.host.cancel({ sessionKey, requestId }),
     })
@@ -450,10 +508,11 @@ export class ProcessRuntime {
     if (this.active.has('jarvis')) throw new Error('Jarvis already has an active user turn')
     const selection = { ...(input.selectedWorkRef ? { selectedWorkRef: input.selectedWorkRef } : {}), ...(input.selectedQuestionId ? { selectedQuestionId: input.selectedQuestionId } : {}) }
     const turn: ProcessTurn = { id: input.id, user: input.text, assistant: '', at: new Date().toISOString(), status: 'running', ...selection }
+    const systemPrompt = this.brainPrompt(false)
     this.store.set(turns(input.id), turn)
     const origin: UserTurn = { conversationId: this.conversationId, userMessageId: input.id, text: input.text, at: turn.at, source: 'user', ...selection }
     const work = this.run({ sessionKey: 'jarvis', role: 'jarvis', requestId: `user:${key(input.id)}`, text: input.text,
-      systemPrompt: `ROLE: jarvis\n你是${JSON.stringify(this.config.brainName)}，属于${JSON.stringify(this.config.organizationName)}${roleGuidance.chat}${JSON.stringify(this.config.workerTools)}${roleGuidance.operations}`, origin })
+      systemPrompt, origin })
       .then(result => {
         const saved = this.closed ? turn : this.store.get(turns(input.id)) ?? turn
         const completed: ProcessTurn = { ...saved, assistant: result.text, status: result.status, ...(result.error ? { error: result.error } : {}),
@@ -781,6 +840,7 @@ export class ProcessRuntime {
     const workers = this.inspection ? [] : this.original.runtime.executor.activity().map(task => ({ kind: 'ticket', ...task }))
     const masterId = !this.inspection && this.original.runtime.masterId
     const master = masterId && this.options.native.sessions.current(masterId)?.status === 'running'
+    const routes = this.inspection ? [] : this.original.runtime.sessions.activeRouterSessions()
     const waitingTasks = tickets.filter(ticket => ticketStage(ticket).stage === 'person').map(ticket => ({ ticketId: ticket.id }))
     const pendingWork = !this.inspection && (this.pump.delayedStopCount > 0 || this.original.runtime.effects.pending('delegationAdmission')
       || tickets.some(ticket => !ticket.ended && (ticket.cancellation || this.original.retries.pending(ticket) || recoveryPending(ticket)))
@@ -791,6 +851,7 @@ export class ProcessRuntime {
       // A submitted command can be durable before the next tick places its trigger on a thread.
       queuedCommands: Number.isFinite(ledger?.nextDeadlines().command),
       activity: { work: [...workers, ...(master ? [{ kind: 'assessment', sessionId: masterId }] : []),
+        ...routes.map(sessionId => ({ kind: 'assessment', sessionId })),
         ...(pendingWork ? [{ kind: 'lifecycle' }] : [])], runtime: { waitingTasks } },
     }
   }
@@ -1327,6 +1388,10 @@ export class ProcessRuntime {
   /** Unlike Worker maintenance, a graph move must also wait for parked business tickets. */
   private topologySnapshot() {
     const activity = this.capabilitySnapshot(), tasks = [...activity.tasks, ...activity.waitingTasks]
+    for (const sessionId of this.original.runtime.sessions.activeRouterSessions()) {
+      if (!tasks.some(task => task.sessionId === sessionId)) tasks.push({ id: 'route:' + sessionId, kind: 'assessment',
+        title: '正在分派任务', status: 'running', sessionId, reasons: ['router_active'] })
+    }
     for (const row of this.delegated.list()) {
       if (!row.stopped || row.snapshot?.executionStopped === true) continue
       const id = `ticket:${row.request.parentTicketId}:${row.request.parentAssignmentId}`
@@ -1353,16 +1418,30 @@ export class ProcessRuntime {
     if (this.stopping || this.closed) throw new Error('Business runtime is stopping')
     return this.topologySnapshot()
   }
+  private verifyParentRevision(operationId: string) {
+    const freeze = this.reparentFreeze
+    if (freeze?.operationId !== operationId) throw new Error('Organization topology freeze changed')
+    // A tentative configuration can already point at the new parent. Until the atomic commit
+    // (including a compensating configure), the saved tree must still be the one we froze.
+    const topologyRevision = this.readRoleContext('internal_delegation', 'none', new Set(), freeze.allowedParents)?.topologyRevision
+    const pending = this.original.capabilityDrain.hasInFlightSlotsOrRouteJobs()
+    if (freeze.topologyRevision !== topologyRevision || pending) throw new Error('Organization topology or pending work changed during the move')
+  }
   async topologyPrepare(raw: unknown) {
     await this.ready
     if (this.stopping || this.closed) throw new Error('Business runtime is stopping')
     const { operationId } = z.object({ operationId: z.string().min(1).max(200) }).strict().parse(raw)
     const before = this.topologySnapshot()
     if (before.busy) return { ...before, prepared: false }
+    if (this.reparentFreeze && this.reparentFreeze.operationId !== operationId) throw new Error('Another operation owns the topology freeze')
+    this.reparentFreeze ??= { operationId, allowedParents: [...this.config.allowedParents ?? []],
+      topologyRevision: this.readRoleContext('internal_delegation', 'none')?.topologyRevision }
     try {
       await this.original.freezeTopology(operationId)
+      this.verifyParentRevision(operationId)
       return { ...this.topologySnapshot(), prepared: true }
     } catch (error) {
+      if (this.reparentFreeze?.operationId === operationId) this.reparentFreeze = undefined
       try { this.original.capabilityDrain.releaseTopology(operationId) } catch { /* Keep another maintenance owner's fence intact. */ }
       throw error
     }
@@ -1376,6 +1455,7 @@ export class ProcessRuntime {
       delegationTargets: z.array(CapabilitySchema).refine(value => new Set(value.map(target => target.instanceId)).size === value.length),
       delegationLimits: z.array(z.object({ sourceInstanceId: z.string().min(1).max(200), tools: z.array(WorkerToolSchema) }).strict()) }).strict().parse(raw)
     this.original.capabilityDrain.authorizeTopology(input.operationId)
+    this.verifyParentRevision(input.operationId)
     if (this.topologySnapshot().busy) throw new Error('Organization topology must wait for unfinished work')
     this.original.configureTopology(input)
     return { configured: true, instanceId: this.config.instanceId }
@@ -1384,6 +1464,7 @@ export class ProcessRuntime {
     await this.ready
     const { operationId } = z.object({ operationId: z.string().min(1).max(200) }).strict().parse(raw)
     this.original.capabilityDrain.releaseTopology(operationId)
+    if (this.reparentFreeze?.operationId === operationId) this.reparentFreeze = undefined
     return { released: true, instanceId: this.config.instanceId }
   }
   async capabilitiesFreeze(raw: unknown) {

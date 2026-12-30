@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import { latestAssignment, liveTicket, waitsForPerson, type Ticket, type Trigger } from '../core/index.ts'
 import type { Runtime } from '../app/runtime.ts'
+import { pendingRouterRequests } from '../app/scoped-router.ts'
 import { record } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
@@ -33,20 +34,27 @@ export class CapabilityDrain {
     const persisted = runtime.store.get(held)
     this.hold = persisted && StoredHoldSchema.parse(persisted)
     if (initial) this.set({ ...CapabilityHoldSchema.parse(initial), held: true })
+    if (processing) incoming.bindAssessor?.(runtime.assessor, runtime.sources)
   }
   get operationId(): string | undefined { return this.hold?.operationId }
   get frozen(): boolean { return !!this.topologyOperation || this.hold?.frozen === true }
   /** Topology fencing is transient: a restarted owner reads the host's committed graph. */
   freezeTopology(operationId: string): void {
     if (this.hold || this.topologyOperation && this.topologyOperation !== operationId) throw new Error('Another maintenance operation owns the topology freeze')
+    this.assertJobsSettled()
     this.topologyOperation = operationId
   }
-  authorizeTopology(operationId: string): void {
+  private topologyOwner(operationId: string): void {
     if (this.topologyOperation !== operationId) throw new Error('The operation does not own the topology freeze')
+  }
+  authorizeTopology(operationId: string): void {
+    this.topologyOwner(operationId)
+    this.assertJobsSettled()
   }
   releaseTopology(operationId: string): void {
     if (!this.topologyOperation) return
-    this.authorizeTopology(operationId); this.topologyOperation = undefined
+    // A late job must prevent configuration, never prevent releasing a failed freeze.
+    this.topologyOwner(operationId); this.topologyOperation = undefined
     if (this.processing) this.runtime.passes.request()
   }
   private matching(operationId: string): HoldRecord {
@@ -107,10 +115,39 @@ export class CapabilityDrain {
   /** In-place configuration can change only while this exact maintenance owner fences execution. */
   authorizeConfiguration(operationId: string): void {
     if (!this.matching(operationId).frozen) throw new Error('Worker capability configuration requires its frozen maintenance owner')
+    this.assertJobsSettled()
+  }
+  private assertJobsSettled(): void {
+    // A stopped owner may retain unsent effects, but even it cannot assume an
+    // unconfirmed native send ended when the previous process exited.
+    if (this.hasInFlightSlotsOrRouteJobs()) throw new Error('工作目录或任务分派还没准备好，请稍后重试。')
+  }
+  hasInFlightSlotsOrRouteJobs(): boolean {
+    return this.incoming.pendingAdmissionJobs().length > 0 || this.routeJobs().length > 0
+      || this.runtime.executor.activity().some(task => task.reasons.some(reason =>
+        reason === 'workspace_preparing' || reason === 'workspace_releasing' || reason === 'worker_launch'))
+  }
+  /** An effect stays in SQLite throughout its handler. Include its generation
+   * in the manifest so a replacement cannot inherit prior stop confirmation. */
+  private routeJobs(): CapabilityTask[] {
+    const { store } = this.runtime
+    const jobs: CapabilityTask[] = pendingRouterRequests(store).map(request => ({
+      id: `router:${request.instanceId}:${request.routerRequestSeq}:${request.requestId}`, kind: 'assessment',
+      title: '正在核对任务分派结果', sessionId: request.sessionId, status: 'pending', reasons: ['router_request'],
+    }))
+    if (this.processing || this.topologyOperation || !this.hold) {
+      for (const row of store.db.prepare(`SELECT kind, key, seq, generation FROM effect
+        WHERE kind IN ('assessment', 'relay', 'help', 'delegationAdmission', 'preflight')`).all()) {
+        jobs.push({ id: `route:${row.kind}:${row.seq}:${row.generation}:${row.key}`, kind: 'assessment',
+          title: '正在准备或分派任务', status: 'queued_delivery', reasons: ['route_job', String(row.kind)] })
+      }
+    }
+    return jobs
   }
   /** A synchronous observation: installing the hold/freeze always precedes this read. */
   snapshot(instanceId: string, extra: CapabilityTask[] = []) {
     const { runtime } = this, work = new Map(extra.map(task => [task.id, task])), waitingTasks: CapabilityTask[] = []
+    for (const task of this.routeJobs()) work.set(task.id, task)
     const activity = new Map(runtime.executor.activity().map(task => [task.ticketId, task]))
     for (const ticket of runtime.store.tickets.list()) {
       const observed = activity.get(ticket.id)
@@ -154,10 +191,18 @@ export class CapabilityDrain {
     }
     const incoming = this.incoming.activity()
     for (const row of incoming) {
-      if (row.phase !== 'preparing' || row.ticketId) continue
+      if (row.ticketId || row.phase !== 'preparing' && !(row.phase === 'routed' && row.status === 'pending')) continue
       const task: CapabilityTask = { id: `delegation:${row.id}`, kind: 'delegation', delegationId: row.id,
-        title: row.title, status: 'preparing', reasons: ['delegation_preparation'] }
+        title: row.title, status: row.phase === 'preparing' ? 'preparing' : 'queued_admission',
+        reasons: [row.phase === 'preparing' ? 'delegation_preparation' : 'delegation_admission'] }
       work.set(task.id, task)
+    }
+    // A stop can settle the business record before a catalog or repository
+    // read returns. Keep the original identity until the actual job exits.
+    for (const delegationId of this.incoming.pendingAdmissionJobs()) {
+      const id = `delegation:${delegationId}`
+      if (!work.has(id)) work.set(id, { id, kind: 'delegation', delegationId, title: '正在等待任务准备结束',
+        status: 'pending', reasons: ['delegation_job'] })
     }
     const tasks = [...work.values()].sort((a, b) => a.id.localeCompare(b.id)), hash = fingerprint(tasks.map(task => task.id))
     if (this.hold?.frozen) {

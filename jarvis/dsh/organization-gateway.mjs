@@ -1,9 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { commandId, isTerminalWork, repeatsFeedback, reviewFailureStates, ticketFailureRef, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/jarvis-gateway.js';
+import { isDeepStrictEqual } from 'node:util';
+import { commandId, fingerprint, isTerminalWork, repeatsFeedback, reviewFailureStates, ticketFailureRef, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/jarvis-gateway.js';
 import { UserError } from '../config.mjs';
 import { sqliteStateVersion } from '../store.mjs';
+import { matterRequirements, requirementReceiptFor, reworkRequest } from '../projects-matters.mjs';
 
 const unavailable = () => ({ status: 'unavailable', reason: '当前组织的任务引擎未运行，请先在组织架构管理中配置并启动。' });
 const invalidProjection = () => ({ status: 'unavailable', reason: '任务状态数据校验未通过，暂无法安全读取当前工单。' });
@@ -13,6 +15,37 @@ const uncertain = () => ({ status: 'unavailable', reason: '任务引擎暂不可
 // Held events have no active batch. Preserve their actual source during the
 // private recheck without adding a routing claim to the event or model input.
 const heldSource = Symbol('held source');
+
+// The manager builds this catalog from reciprocal edges and the tool intersection.
+// The original Engine still checks live readiness, authority and material access.
+function directDepartment(manager, id) {
+  const root = manager?.instances?.get('root'), child = manager?.instances?.get(id);
+  return id !== 'root' && child?.config.allowedParents.includes('root') &&
+    root?.config.delegationTargets.some(target => target.instanceId === id && target.tools.length);
+}
+
+// A direct resume/review can authorize a new scope before the proposed matter
+// revision is committed. Verify the exact saved command, including its plan.
+function boundControl(store, origin, scope, matter, turn) {
+  if (!origin.selectedWorkRef || !matter?.createdAt) return false;
+  const row = store.db.prepare(`SELECT * FROM work_control_outbox WHERE matter_id=? AND state='pending'
+    AND action IN ('resume','review','answer') AND json_extract(payload,'$.sent.userMessageId')=?`)
+    .get(matter.id, origin.userMessageId);
+  if (!row) return false;
+  const command = JSON.parse(row.payload), { input, sent, binding } = command;
+  return input.requestId === row.request_id && input.action === row.action && input.matterId === matter.id &&
+    command.workRef === origin.selectedWorkRef && command.createdAt === matter.createdAt &&
+    binding.sessionId === origin.sessionId && binding.conversationId === origin.conversationId &&
+    binding.generation === origin.generation && sent.operation === 'new' && !command.receipt &&
+    sent.quoteDigest === fingerprint(origin.text) && isDeepStrictEqual(sent.scope, requirementReceiptFor(scope)) &&
+    (turn ? command.turnId === turn.id && command.turnDigest === sent.quoteDigest :
+      !command.turnId && command.at === origin.at && origin.userMessageId === 'matter-control:' + row.request_id);
+}
+
+const dispatchScopes = origin => origin.userContext?.requirementsBatch ??
+  (origin.userContext?.requirements ? [origin.userContext.requirements] : []);
+const projectProof = (input, origin) => fingerprint([origin.source, origin.generation, origin.sessionId, origin.selectedWorkRef,
+  origin.text, origin.autonomy, input.request.quote, input.references, dispatchScopes(origin)]);
 
 /** Existing native delivery manifests retain their actual database; a fresh install needs no legacy plugin. */
 class DeliveryLedgers {
@@ -78,15 +111,22 @@ class DeliveryLedgers {
 
 /** Preserves native daily history/delivery while new task authority stays inside its owning process. */
 export class OrganizationGateway {
-  constructor({ dataFile, manager, legacy, binding, adoptedRoot, onWorkerDecisions, onActivity }) {
+  constructor({ dataFile, manager, legacy, binding, adoptedRoot, store, resolveMaterialConstraints, onWorkerDecisions, onActivity }) {
+    this.resolveMaterialConstraints = resolveMaterialConstraints;
+    this.store = store;
     this.onWorkerDecisions = onWorkerDecisions;
     this.onActivity = onActivity;
     mkdirSync(dirname(dataFile), { recursive: true });
     this.manager = manager; this.legacy = adoptedRoot ? () => undefined : legacy; this.binding = binding;
     this.rootIdentity = adoptedRoot?.identity ?? { deploymentId: 'root', principalId: 'local-user' };
     this.db = new DatabaseSync(dataFile);
-    try { this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    try { this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS operations (message_id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS retired_matter_controls (message_id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS root_project_delegations (
+        message_id TEXT PRIMARY KEY REFERENCES operations(message_id) ON DELETE CASCADE,
+        trigger_id TEXT UNIQUE NOT NULL, conversation_id TEXT NOT NULL, project_id TEXT NOT NULL,
+        target_id TEXT NOT NULL, matters TEXT NOT NULL, proof TEXT NOT NULL, work_ref TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS research_requests (issue TEXT PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
         conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
         command_id TEXT, work_ref TEXT, received_at TEXT);
@@ -95,6 +135,9 @@ export class OrganizationGateway {
       CREATE TABLE IF NOT EXISTS works (work_ref TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT NOT NULL,
         title TEXT NOT NULL, received_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, work_ref TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS offline_source_exports (
+        work_ref TEXT NOT NULL, command_id TEXT NOT NULL, ticket_id TEXT NOT NULL, assignment_id TEXT NOT NULL,
+        files TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(work_ref,ticket_id,assignment_id));
       CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS pending_work_refs (conversation_id TEXT NOT NULL, work_ref TEXT NOT NULL,
         PRIMARY KEY(conversation_id,work_ref));
@@ -134,11 +177,20 @@ export class OrganizationGateway {
     return versions.includes(null) ? null : versions;
   }
   connectManager(manager) {
+    this.removeProjectRouter?.();
     this.removeResearchReader?.();
     this.removeResearchReader = undefined;
     this.removeActivityObserver?.();
     this.manager = manager;
     this.removeActivityObserver = undefined;
+    // A new owner can recover a queued trigger before another daily turn arrives.
+    this.removeProjectRouter = manager?.ctx?.on?.('tools/pre-execute', (execution, next) => {
+      if (manager === this.manager && !this.closing) {
+        const reason = this.applyProjectRoute(execution);
+        if (reason) return { kind: 'deny', reason };
+      }
+      return next();
+    }, { prepend: true });
     this.removeResearchReader = manager?.registerResearchReader?.(source => {
       if (manager !== this.manager) throw new Error('Research source owner changed');
       return this.researchSource(source);
@@ -146,6 +198,74 @@ export class OrganizationGateway {
     this.removeActivityObserver = this.onActivity && manager?.observeDelegations?.(() => {
       if (this.manager === manager && !this.closing) this.onActivity();
     });
+  }
+  // Resolve only a selection authenticated by the daily owner. Names, target
+  // suggestions in tags, and quoted commands never choose a department.
+  routeRootProjectDelegation(origin) {
+    const store = this.store ?? this.manager?.workspaceRuntime?.store;
+    const binding = this.binding();
+    if (!store || binding?.status !== 'ready' || binding.conversationId !== origin.conversationId ||
+        binding.dshSessionId !== origin.sessionId || binding.generation !== origin.generation) return;
+    const scopes = dispatchScopes(origin);
+    const ids = scopes.map(row => row.matterId);
+    if (!ids.length) return;
+    const state = store.setting('projects-matters').value;
+    const matters = ids.map(id => state.matters.find(m => m.id === id));
+    const project = state.projects.find(p => p.id === matters[0]?.projectId);
+    if (project?.mode !== 'sj' || !project.defaultOrgId || project.defaultOrgId === 'root') return;
+    if (matters.some(m => !m || m.projectId !== project.id ||
+        m.conversationId && m.conversationId !== origin.conversationId ||
+        origin.selectedWorkRef && !m.workRefs?.includes(origin.selectedWorkRef))) return;
+    let control = false, rework;
+    if (origin.source === 'user') {
+      const turn = store.turn(origin.userMessageId);
+      if (turn && (turn.id !== origin.userMessageId || turn.source !== 'user' || turn.human === false || turn.autonomy ||
+          turn.user !== origin.text || turn.createdAt !== origin.at || turn.conversationId !== origin.conversationId ||
+          turn.generation !== origin.generation || turn.dshSessionId !== origin.sessionId)) return;
+      control = ids.length === 1 && boundControl(store, origin, scopes[0], matters[0], turn);
+      if (!control) {
+        if (!turn || turn.selectedWorkRef !== origin.selectedWorkRef) return;
+        const tags = turn.contextTagIds?.filter(id => id.startsWith('matter:')) ?? [];
+        if (tags.length ? tags.length !== ids.length || ids.some(id => !tags.includes('matter:' + id)) : !turn.selectedWorkRef) return;
+        if (tags.length === 1) rework = reworkRequest(matters[0], turn.user, project);
+      }
+    } else if (ids.length !== 1 || ids[0] !== origin.autonomy?.matterId || !origin.selectedWorkRef) return;
+    if (!control && matters.some((matter, i) => {
+      const original = rework ? { ...matter, requirementsEpoch: rework.revision, rework } : matter;
+      const { plan: _dispatchPlan, ...scope } = scopes[i];
+      return !isDeepStrictEqual(matterRequirements(original, project), scope);
+    })) return;
+    if (!directDepartment(this.manager, project.defaultOrgId) || !this.removeProjectRouter)
+      throw new UserError('项目负责部门暂时无法接收任务，请检查部门设置后重试。', 409);
+    return { projectId: project.id, targetId: project.defaultOrgId,
+      matters: scopes.map(({ matterId, requirementsRevision }) => ({ matterId, requirementsRevision })) };
+  }
+  // Pin only the initial acceptance, before native guards and the Engine's own
+  // prepareTarget/selectTarget. Never create a second child command: the root
+  // ticket and its ordinary delegation own review, pause and cancellation.
+  applyProjectRoute(execution) {
+    const { name, agent, arguments: args } = execution;
+    if (!agent || !['orchestrator_route', 'orchestrator_eval_decide'].includes(name)) return;
+    const binding = this.manager.instances?.get('root')?.native?.bindings?.get(agent.id);
+    if (binding?.agent !== agent || binding.role !== 'orchestrator' || binding.parent) return;
+    const batch = name === 'orchestrator_route';
+    const decisions = batch ? args?.decisions : [args];
+    if (!Array.isArray(decisions)) return;
+    let resolved;
+    for (const [index, item] of decisions.entries()) {
+      if ((batch ? item?.kind : item?.decision) !== 'accept' || typeof item.trigger_id !== 'string') continue;
+      const route = this.db.prepare('SELECT target_id,work_ref FROM root_project_delegations WHERE trigger_id=?').get(item.trigger_id);
+      if (!route) continue;
+      const scope = binding.policy?.attribution;
+      if (scope && (scope.instanceId !== 'root' || scope.role !== 'router' ||
+          route.work_ref && scope.workRef !== route.work_ref)) return '分派请求已经变化，请重新核对。';
+      if (!directDepartment(this.manager, route.target_id)) return '项目负责部门或权限已变化，请重新核对。';
+      if (item.target_instance_ids || item.missing_department || item.target_instance_id != null && item.target_instance_id !== route.target_id)
+        return '这个项目已指定负责部门，请选择 ' + route.target_id + '。';
+      resolved ??= decisions.slice();
+      resolved[index] = Object.freeze({ ...item, target_instance_id: route.target_id });
+    }
+    if (resolved) execution.arguments = batch ? Object.freeze({ ...args, decisions: Object.freeze(resolved) }) : resolved[0];
   }
   matchesResearchWork(issue, workRef, origin, authorization, releaseSnapshot) {
     if (this.closing || this.closed) return false;
@@ -229,6 +349,29 @@ export class OrganizationGateway {
   }
   rememberConversation(id) { this.db.prepare('INSERT OR IGNORE INTO conversations(id) VALUES (?)').run(id); }
   work(workRef) { return this.db.prepare('SELECT * FROM works WHERE work_ref=?').get(workRef); }
+  authorizeOfflineSourceExports(workRef, files) {
+    const work = this.work(workRef), session = this.binding();
+    if (this.closing || this.closed || !work || work.owner === 'legacy' || session?.status !== 'ready' ||
+        session.conversationId !== work.conversation_id) throw new UserError('请在最初交办任务的对话中确认导出。', 409);
+    const target = this.manager?.workspaceExportOwner?.(work.owner, workRef, work.conversation_id);
+    if (!target || this.operationOwner(target.userMessageId) !== work.owner)
+      throw new UserError('尚未找到正在处理这项任务的工单，请检查任务进度。', 409);
+    const saved = this.db.prepare(`INSERT INTO offline_source_exports(work_ref,command_id,ticket_id,assignment_id,files,updated_at)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(work_ref,ticket_id,assignment_id) DO UPDATE SET files=excluded.files,
+      updated_at=excluded.updated_at WHERE command_id=excluded.command_id`)
+      .run(workRef, target.commandId, target.ticketId, target.assignmentId, JSON.stringify(files), Date.now());
+    if (!saved.changes) throw new UserError('工单已变化，请刷新后重新确认导出文件。', 409);
+    return { ok: true, workRef, offlineSourceExports: files };
+  }
+  offlineSourceExports(instanceId, command, execution) {
+    if (!execution || this.closed || command.operation !== 'new' || command.origin.source !== 'user') return;
+    const work = this.work(command.workRef);
+    if (work?.owner !== instanceId || work.conversation_id !== command.origin.conversationId ||
+        this.operationOwner(command.origin.userMessageId) !== instanceId) return;
+    const row = this.db.prepare(`SELECT files FROM offline_source_exports WHERE work_ref=? AND command_id=?
+      AND ticket_id=? AND assignment_id=?`).get(command.workRef, command.id, execution.ticketId, execution.assignmentId);
+    return row && JSON.parse(row.files);
+  }
   rememberWork(workRef, owner, conversationId, title = '', receivedAt = '', artifacts, inheritedArtifactCount) {
     const old = this.work(workRef);
     if (old && (old.owner !== owner || old.conversation_id !== conversationId)) throw new Error('Task ownership cannot change');
@@ -301,13 +444,21 @@ export class OrganizationGateway {
     if (snapshot) return JSON.parse(snapshot.value);
     return [...this.inheritedArtifactsFor(workRef), ...this.ownArtifactsFor(workRef)];
   }
+  projectedMatterIds(workRef, work) {
+    const store = this.store ?? this.manager?.workspaceRuntime?.store;
+    const binding = this.binding();
+    if (!store?.mattersForWork || binding?.conversationId !== work.conversation_id || binding.status !== 'ready') return {};
+    const matterIds = store.mattersForWork(workRef, work.conversation_id);
+    return matterIds.length ? { matterIds } : {};
+  }
   rememberProjection(owner, projection) {
     if (!projection?.workRef) return projection;
     const old = this.work(projection.workRef);
     if (!old || old.owner !== owner) throw new Error('Task projection has no durable owner');
     this.rememberWork(projection.workRef, owner, old.conversation_id, projection.title ?? '', projection.receivedAt ?? '');
-    const { inheritedArtifactCount, ...visible } = projection;
+    const { inheritedArtifactCount, matterIds: _untrusted, ...visible } = projection;
     if (projection.workerDecisions?.length) this.onWorkerDecisions?.(projection.workRef, old.conversation_id, projection.workerDecisions);
+    Object.assign(visible, this.projectedMatterIds(projection.workRef, old));
     if (projection.artifacts !== undefined) this.rememberArtifacts(projection.workRef, owner, projection.artifacts, inheritedArtifactCount);
     const effectiveArtifacts = this.artifactsFor(projection.workRef);
     if (projection.targetToken) this.db.prepare('INSERT OR IGNORE INTO targets VALUES (?,?)').run(projection.targetToken, projection.workRef);
@@ -320,6 +471,92 @@ export class OrganizationGateway {
   }
   operationOwner(messageId) {
     return this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(messageId)?.owner;
+  }
+  // A lost acknowledgement must rebuild exactly the same owner, predecessor
+  // and project route as a successful submission, even across another restart.
+  rememberSubmission(owner, origin, { workRef, receivedAt, summary, predecessorWorkRef }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (this.operationOwner(origin.userMessageId) !== owner) throw new Error('Task ownership changed');
+      this.rememberWork(workRef, owner, origin.conversationId, this.work(workRef) ? '' : summary, receivedAt);
+      if (predecessorWorkRef && predecessorWorkRef !== workRef) {
+        this.db.prepare('INSERT OR IGNORE INTO predecessors VALUES (?,?)').run(workRef, predecessorWorkRef);
+        const row = this.db.prepare('SELECT predecessor_work_ref FROM predecessors WHERE work_ref=?').get(workRef);
+        if (row?.predecessor_work_ref !== predecessorWorkRef) throw new Error('Task predecessor changed');
+      }
+      this.db.prepare('UPDATE root_project_delegations SET work_ref=? WHERE message_id=? AND work_ref IS NULL')
+        .run(workRef, origin.userMessageId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  // The daily outbox records its intent before we register an owner. Never
+  // repeat a submission to discover which side of that boundary was reached.
+  async resolveMatterSubmission({ sent, binding, workRef }) {
+    const messageId = sent.userMessageId, manager = this.manager;
+    const current = () => {
+      if (this.closed || this.closing || this.submitting.has(messageId) || this.manager !== manager) return false;
+      const actual = this.binding();
+      return actual?.status === 'ready' && actual.conversationId === binding.conversationId &&
+        actual.dshSessionId === binding.sessionId && actual.generation === binding.generation;
+    };
+    if (!current()) return;
+    const selected = this.work(workRef) ?? this.legacy()?.ledger?.work(workRef);
+    if (!selected || (selected.conversation_id ?? selected.conversationId) !== binding.conversationId) return;
+    if (this.db.prepare('SELECT 1 FROM retired_matter_controls WHERE message_id=?').get(messageId))
+      return { status: 'not_submitted' };
+    const owner = this.operationOwner(messageId);
+    if (owner && owner !== 'legacy' && owner !== 'root') return;
+    const identity = owner === 'legacy' ? this.legacy()?.identity : this.rootIdentity;
+    if (!identity) return;
+    const id = commandId(identity, sent);
+    const read = () => {
+      const ledger = owner === 'legacy' ? this.legacy(true)?.ledger : this.directLedger;
+      if (ledger) return ledger.command(id) ?? null;
+      if (owner !== 'root') return;
+      const dir = manager?.instances?.get(owner)?.config?.stateDir;
+      if (!dir) return;
+      const db = new DatabaseSync(join(dir, 'jarvis-gateway.sqlite'), { readOnly: true });
+      try {
+        const principal = db.prepare("SELECT value FROM metadata WHERE key='identity'").get();
+        if (!principal || !isDeepStrictEqual(JSON.parse(principal.value), identity)) return;
+        const row = db.prepare('SELECT value,transport,consumption FROM commands WHERE id=?').get(id);
+        return row ? { command: JSON.parse(row.value), transport: row.transport,
+          ...(row.consumption && { consumption: JSON.parse(row.consumption) }) } : null;
+      } finally { db.close(); }
+    };
+    if (owner) {
+      let stored = read();
+      if (stored === null && owner === 'root') {
+        // This read is sequenced behind an earlier IPC submit. It neither
+        // mints a target token nor wakes a worker. An offline read alone is
+        // insufficient proof that an IPC command was never accepted.
+        const rows = await this.call(owner, { operation: 'workAvailability', workRefs: [workRef] });
+        if (!current() || !Array.isArray(rows) || rows.length !== 1 || rows[0]?.workRef !== workRef ||
+            typeof rows[0].canSubmit !== 'boolean' || this.operationOwner(messageId) !== owner) return;
+        stored = read();
+      }
+      if (stored === undefined) return;
+      if (stored) return { status: 'found', owner, identity, stored };
+    }
+    // A missing registration proves that the command never crossed this
+    // gateway. Fence a late registration before the user can retry. This is
+    // idempotent if the host exits before the daily outbox is retired.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!current() || this.operationOwner(messageId) !== owner) {
+        this.db.exec('ROLLBACK');
+        return;
+      }
+      this.db.prepare('INSERT OR IGNORE INTO retired_matter_controls VALUES (?)').run(messageId);
+      this.db.exec('COMMIT');
+      return { status: 'not_submitted' };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
   async resolveAutonomy(origin) {
     const result = await this.call('root', { operation: 'resolveAutonomy', origin });
@@ -336,7 +573,7 @@ export class OrganizationGateway {
   }
   async submit(raw, origin, issue, snapshot, verify) {
     const id = origin?.userMessageId;
-    if (this.submitting.has(id)) return { status: 'conflict', reason: '当前消息的交办尚在确认，请先等待本次回执。' };
+    if (this.submitting.has(id)) return { status: 'conflict', reason: '这次交办还在确认，请稍后再试。' };
     this.submitting.add(id);
     try { return await this.submitOnce(raw, origin, issue, snapshot, verify); }
     finally { this.submitting.delete(id); }
@@ -373,14 +610,30 @@ export class OrganizationGateway {
     const previousLegacy = legacy?.identity && legacy.ledger?.command(commandId(legacy.identity, origin));
     if (issue && (previousLegacy || (prior && prior !== 'root'))) return conflict();
     if (snapshot && (!issue || !this.removeResearchReader)) return unavailable();
-    let owner;
+    let owner, targetWork;
     if (previousLegacy) owner = 'legacy';
     else if (input.operation === 'new') owner = 'root';
     else {
       const target = this.db.prepare('SELECT work_ref FROM targets WHERE token=?').get(input.targetToken);
-      owner = target ? this.work(target.work_ref)?.owner : this.directLedger?.getTarget(input.targetToken) ? 'root'
-        : legacy?.ledger?.getTarget(input.targetToken) ? 'legacy' : undefined;
+      const direct = !target && this.directLedger?.getTarget(input.targetToken);
+      const historical = !target && !direct && legacy?.ledger?.getTarget(input.targetToken);
+      owner = target ? this.work(target.work_ref)?.owner : direct ? 'root' : historical ? 'legacy' : undefined;
       if (!owner) return conflict();
+      targetWork = target?.work_ref ?? direct?.workRef ?? historical?.workRef;
+    }
+    // Resolve independently even if the sender omitted both fields. The
+    // signed envelopes are host-only and do not belong in worker IPC.
+    const attached = origin.constraintsRequired !== undefined || origin.materialConstraints !== undefined;
+    if (input.operation !== 'stop' && (attached || this.resolveMaterialConstraints)) {
+      const { constraintsRequired, materialConstraints, ...wire } = origin;
+      const workRef = input.operation === 'new' ? 'JW-' + commandId(this.rootIdentity, wire).slice(3, 15) : targetWork;
+      const resolved = this.resolveMaterialConstraints?.({ workRef, conversationId: wire.conversationId, constraintsRequired });
+      if (resolved?.status !== 'none' || attached) {
+        if (owner === 'legacy' || constraintsRequired !== true || resolved?.status !== 'ok' ||
+            !isDeepStrictEqual(resolved.constraints, materialConstraints))
+          return { status: 'denied', reason: '工作或原件要求已变化，请重新核对。' };
+        origin = wire;
+      }
     }
     if (managed && (owner !== 'root' || !verify())) return { status: 'denied', reason: '托管授权已变化。' };
     if (prior && prior !== owner) return { status: 'conflict', reason: '这条用户消息已登记另一项操作，不能在重试中改任务归属。' };
@@ -416,21 +669,53 @@ export class OrganizationGateway {
       if (stored.authorization !== origin.text || stored.snapshot !== encoded) return conflict();
     }
     // Commit the destination before IPC; an uncertain result can never be retried against another engine.
-    this.db.prepare('INSERT OR IGNORE INTO operations VALUES (?,?)').run(origin.userMessageId, owner);
-    this.rememberConversation(origin.conversationId);
+    let fresh;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (this.db.prepare('SELECT 1 FROM retired_matter_controls WHERE message_id=?').get(origin.userMessageId)) {
+        this.db.exec('ROLLBACK');
+        return conflict();
+      }
+      fresh = this.db.prepare('INSERT OR IGNORE INTO operations VALUES (?,?)').run(origin.userMessageId, owner).changes;
+      if (!fresh && this.operationOwner(origin.userMessageId) !== owner) {
+        this.db.exec('ROLLBACK');
+        return conflict();
+      }
+      if (fresh && owner === 'root' && input.operation === 'new' && !issue) {
+        const route = this.routeRootProjectDelegation(origin);
+        if (route) this.db.prepare(`INSERT INTO root_project_delegations
+          (message_id,trigger_id,conversation_id,project_id,target_id,matters,proof) VALUES (?,?,?,?,?,?,?)`)
+          .run(origin.userMessageId, 'jarvis:' + commandId(this.rootIdentity, origin), origin.conversationId,
+            route.projectId, route.targetId, JSON.stringify(route.matters), projectProof(input, origin));
+      }
+      this.rememberConversation(origin.conversationId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      if (error instanceof UserError) return { status: 'unavailable', reason: error.message };
+      throw error;
+    }
     const release = () => {
-      if (!prior && !previousLegacy) this.db.prepare('DELETE FROM operations WHERE message_id=? AND owner=?').run(origin.userMessageId, owner);
+      if (fresh && !previousLegacy) this.db.prepare('DELETE FROM operations WHERE message_id=? AND owner=?').run(origin.userMessageId, owner);
       if (reserved) this.db.prepare('DELETE FROM research_requests WHERE issue=? AND message_id=? AND work_ref IS NULL').run(issue, origin.userMessageId);
     };
     if (owner !== 'legacy' && this.manager?.status && this.manager.status().instances.find(instance => instance.instanceId === owner)?.phase !== 'running') { release(); return unavailable(); }
     let result;
+    const route = this.db.prepare('SELECT * FROM root_project_delegations WHERE message_id=?').get(origin.userMessageId);
+    if (route) {
+      if (route.conversation_id !== origin.conversationId || input.operation !== 'new' || owner !== 'root' ||
+          route.proof !== projectProof(input, origin)) return conflict();
+      const tags = origin.userContext?.tags ?? [];
+      // Attribution only. Never displace a user tag or mint an asset selection.
+      if (tags.length < 10) origin = { ...origin, userContext: { ...origin.userContext, tags: [...tags, {
+        kind: 'project_assignment', name: '项目负责部门', contextText: `项目 ${route.project_id} 的负责部门是 ${route.target_id}。`,
+      }] } };
+    }
     try { result = owner === 'legacy' ? await legacy.submit(input, origin) : await this.call(owner, { operation: 'submit', input, origin }); }
     catch { this.onActivity?.(); return uncertain(); }
     if (owner !== 'legacy' && ['queued', 'replayed'].includes(result?.status)) {
-      if (predecessorWorkRef && predecessorWorkRef !== result.workRef) {
-        this.db.prepare('INSERT OR IGNORE INTO predecessors VALUES (?,?)').run(result.workRef, predecessorWorkRef);
-      }
-      this.rememberWork(result.workRef, owner, origin.conversationId, this.work(result.workRef) ? '' : input.request.summary, result.receivedAt);
+      this.rememberSubmission(owner, origin, { workRef: result.workRef, receivedAt: result.receivedAt,
+        summary: input.request.summary, predecessorWorkRef });
       if (issue) this.db.prepare('UPDATE research_requests SET command_id=?,work_ref=?,received_at=? WHERE issue=? AND message_id=?')
         .run(result.commandId, result.workRef, result.receivedAt, issue, origin.userMessageId);
     } else if (['needs_clarification', 'denied', 'unsupported', 'unavailable'].includes(result?.status)) release();
@@ -444,9 +729,12 @@ export class OrganizationGateway {
     try {
       projection = await this.call(work.owner, { operation: 'query', input: { operation: 'get', workRef } });
     } catch {
-      return { workRef, title: work.title, receivedAt: work.received_at, ...unavailable(), canSubmit: false };
+      return { workRef, title: work.title, receivedAt: work.received_at, ...this.projectedMatterIds(workRef, work),
+        ...unavailable(), canSubmit: false };
     }
     try {
+      if (projection?.workRef && projection.workRef !== workRef ||
+          projection?.conversationId && projection.conversationId !== work.conversation_id) throw new Error('Mismatched projection');
       return this.rememberProjection(work.owner, projection);
     } catch {
       return { workRef, title: work.title, receivedAt: work.received_at, ...invalidProjection(), canSubmit: false };
@@ -683,6 +971,7 @@ export class OrganizationGateway {
   close() {
     this.closing = true;
     this.closeSteps ??= [
+      () => this.removeProjectRouter?.(),
       () => this.removeActivityObserver?.(),
       () => this.removeResearchReader?.(),
       // A failed poll leaves its durable cursor for the next launch.
