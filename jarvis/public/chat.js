@@ -2487,20 +2487,34 @@
     const view = pm?.getState?.();
     if (!view?.loaded || !window.jarvisLayout?.renderMatterAttentionBar) return;
     const items = [];
+    const ghostControlMatters = new Set();
     for (const ghostWork of view.ghostWorks || []) {
       const { reason, workRef, title, matterId, organizationName } = ghostWork;
+      const linked = matterId && pm.getMatter?.(matterId);
+      const matchesControl = linked && ['done', 'cancelled', 'paused'].includes(linked.status) &&
+        ['pending', 'waiting', 'failed'].includes(linked.control?.state) &&
+        linked.control?.workRef === workRef;
+      const ctrl = matchesControl ? pm.controlReason?.(linked.control) : '';
+      const inFlightCtrl = Boolean(ctrl && ['pending', 'waiting'].includes(linked.control?.state));
+      if (ctrl) ghostControlMatters.add(matterId);
       items.push({
         key: `ghost:${matterId}:${workRef}`,
-        message: [organizationName || ghostWork.department, title, workRef, reason || '这项任务仍在进行', '请重新打开事项或停止任务。'].filter(Boolean).join(' · '),
+        message: [organizationName || ghostWork.department, title, workRef, ctrl || reason || '这项任务仍在进行',
+          !inFlightCtrl && '请重新打开事项或停止任务。'].filter(Boolean).join(' · '),
         actions: [['重新打开', 'reopen'], ['立即停止', 'cancel']].map(([label, action]) => ({
-          label, run: () => pm.controlGhostWork(ghostWork, action), disabled: pm.isSaving(),
+          label, run: () => pm.controlGhostWork(ghostWork, action), disabled: pm.isSaving() || inFlightCtrl,
         })),
       });
     }
     for (const m of view.matters) {
+      if (ghostControlMatters.has(m.id)) continue;
       const control = pm.controlReason?.(m.control);
+      const isRadar = typeof pm.isRadarMatter === 'function'
+        ? pm.isRadarMatter(m)
+        : !['plan', 'idea'].includes(m.status);
+      if (!control && (!isRadar || ['done', 'cancelled'].includes(m.status))) continue;
       const blocked = ['blocked', 'failed'].includes(m.status);
-      const grant = pm.needsAutonomyConfirmation?.(m) && !['done', 'cancelled'].includes(m.status);
+      const grant = pm.needsAutonomyConfirmation?.(m) && isRadar && !['done', 'cancelled'].includes(m.status);
       if (!blocked && !control && !grant && m.status !== 'attention') continue;
       const department = m.organizationName || m.department || pm.getLiveProgress?.(m.activeWorkRef)?.department;
       const subText = typeof m.shortSub === 'string' ? m.shortSub : '';

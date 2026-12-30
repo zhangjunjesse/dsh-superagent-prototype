@@ -834,3 +834,11 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
   1. **发布确认防绕过精准收敛**：[matter-control.mjs](../../jarvis/dsh/matter-control.mjs)（`requiresConfirmation` 与 `approvalFor`）与 [projects-matters.js](../../jarvis/public/projects-matters.js)（`controlRequest`）对称引入 `historicalRelease` 剥离已完成历史背景词，在单问澄清分支仅当回复文本或实时问题/原 `needAction` 含主动合并/发布诉求时强制要求核对发布候选版本，同时在 `runCommand` 取回实时问题后按 `info.question?.text` 二次复核PR 编号与动作冲突，不放松任何真发布门禁（无 `confirmedRelease` 或无匹配候选写入 0 条 `release_approvals`）。
   2. **四端 `followup` 待安排视图统一**：[projects-matters.js](../../jarvis/public/projects-matters.js) 结合 `hadWork` 与 `!liveWorkRef(m)` 识别已结束无提问工单为 `'followup'`，通过共享 `followupCopy` 在详情面板与 [project-hub.js](../../jarvis/public/project-hub.js) 抽屉展示「上次任务已结束，待你安排下一步」（去重 `requireVerification` 模板与已含自动推进提示的 `shortSub`，抽屉取消操作带确认与结果复核），并在 [chat.js](../../jarvis/public/chat.js) 同步卡片与顶部提示。
 - **独立复查**：Gemini Pro 三轮独立只读对抗盲审，第 3 轮正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。
+
+## 2026-12-30 · 顶部提示栏范围过滤与已结束事项遗留受阻工单识别防线
+
+- **现象与实单定位**：4318 线上复核发现两类残留问题：1）[chat.js](../../jarvis/public/chat.js) 的 `renderMatterAttentionBar()` 遍历全部 `view.matters`，未排除未启动的 `plan`/`idea` 事项（含带 `autonomyGranted: false` 的计划条目）与无工单外部手动项目事项（`mode === 'external'`），导致工作台顶部长期刷出 `1/13` 误报横幅；2）当已完成事项（如 `done` 状态的 `m-83c9fd53adfb`）关联的后端工单（`JW-4598cecc009f`）在用户答复后进入无活跃提问的 `blocked`/`failed` 非终态时，[matter-control.mjs](../../jarvis/dsh/matter-control.mjs) 的 `ghostWorks()` 仅在非 `paused` 分支检查 `running`/`working`/`executing`/`queued`/`routing`，遗漏 `blocked`/`failed`，导致既不进孤儿提示，正式取消接口又因 `checkedMatter` 拦截与已结束事项校验而无法停止遗留工单。
+- **永久防线**：
+  1. **顶部提示栏边界与控制横幅去重**：[projects-matters.js](../../jarvis/public/projects-matters.js) 导出 `isRadarMatter`，[chat.js](../../jarvis/public/chat.js) 的 `renderMatterAttentionBar()` 仅对雷达事项且非终态（`done`/`cancelled`），或带有活跃 `control` 控制状态的事项生成顶部提示；同时将 `grant` 限定为活跃雷达事项，并按 `linked.control?.workRef === workRef` 精确合并展示控制状态（在途等待态禁用重开/停止按钮）与去重，避免横幅串扰或重复。
+  2. **非暂停态 `blocked`/`failed` 遗留有工单任务纳入 `ghostWorks`**：[matter-control.mjs](../../jarvis/dsh/matter-control.mjs) 在 `!waitingHuman` 的非 `paused` 分支纳入带真实工单标识（`ticketId !== null`）的 `blocked`/`failed` 任务，保持无工单路由异常（`ticketId === null`）、已答复 `waiting` 及暂停保持隔离边界；`matterControlView()` 投影 `workRef` 并按 `(matter_id, workRef)` 过滤在途取消任务的重复孤儿提示，不拦截 `checkedMatter` 授权且停止时保留原事项 `done` 状态与约束/审批基线。
+- **独立复查**：Gemini Pro 三轮独立只读对抗盲审，第 3 轮正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。

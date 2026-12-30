@@ -206,3 +206,64 @@ test('a stop can finish after the unlinked work disappears from the live scan', 
   assert.equal((await controlMatter(runtime, stop)).state, 'done');
   assert.equal(count, 1);
 });
+
+test('a done or unlinked matter with an unended blocked or failed ticket is flagged and stopped safely, while ticketless and paused holds stay ignored', async t => {
+  const { runtime, items, linked, view, calls } = await fixture(t);
+  const { store } = runtime;
+  const { value, revision } = store.setting('projects-matters');
+  Object.assign(value.matters[0], { status: 'done', activeWorkRef: linked, workRefs: [linked], scope: '原有需求范围' });
+  store.save('projects-matters', revision, value);
+  const ruleDigest = 'd'.repeat(64);
+  const ruleValue = JSON.stringify({ digest: ruleDigest, kind: 'must_not_touch', value: 'orig-rule' });
+  store.db.prepare('INSERT INTO matter_constraints(matter_id, created_at, digest, value, signature) VALUES (?,?,?,?,?)')
+    .run('original', value.matters[0].createdAt, ruleDigest, ruleValue, store.constraintSignature(value.matters[0], ruleValue));
+  const constraintsBefore = store.constraintsForMatter('original');
+  const approvalsBefore = store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n;
+
+  const cid = store.sessionBinding().conversationId;
+  items.splice(0, items.length,
+    { workRef: linked, ticketId: 't-blocked', conversationId: cid, status: 'blocked', title: '遗留受阻工单', stage: { stage: 'person', action: 'blocked' }, waitingHuman: false },
+    { workRef: 'JW-failed-done', ticketId: 't-failed', conversationId: cid, status: 'failed', title: '遗留失败工单', stage: { stage: 'person', action: 'failed' }, waitingHuman: false },
+    { workRef: 'JW-unlinked-fail', ticketId: 't-unlinked', conversationId: cid, status: 'failed', title: '无主失败工单', waitingHuman: false },
+    { workRef: 'JW-ticketless-router', ticketId: null, conversationId: cid, status: 'blocked', title: '派工失败无工单', progress: { source: 'router' }, waitingHuman: false },
+    { workRef: 'JW-answered-wait', ticketId: 't-wait', conversationId: cid, status: 'waiting', question: { answeredBy: 'user' } },
+  );
+  // Second matter in paused state owns JW-paused-blocked; activeAfterPause must stay ignored for non-executing blocked/failed.
+  await mutateMatter(store, { action: 'create', revision: revision + 1, id: 'paused-m', title: '暂停事项' });
+  const next = store.setting('projects-matters');
+  Object.assign(next.value.matters.find(m => m.id === 'original'), { workRefs: [linked, 'JW-failed-done'] });
+  Object.assign(next.value.matters.find(m => m.id === 'paused-m'), { status: 'paused', activeWorkRef: 'JW-paused-blocked', workRefs: ['JW-paused-blocked'], conversationId: cid });
+  store.save('projects-matters', next.revision, next.value);
+  items.push({ workRef: 'JW-paused-blocked', ticketId: 't-paused', conversationId: cid, status: 'blocked', waitingHuman: false });
+
+  const ghosts = await scanGhostMatterWorks(runtime);
+  assert.deepEqual(ghosts.map(g => [g.matterId, g.workRef, g.reason]), [
+    ['original', linked, '事项已结束，旧任务仍未关闭'],
+    ['original', 'JW-failed-done', '事项已结束，旧任务仍未关闭'],
+    ['unlinked', 'JW-unlinked-fail', '这项任务仍未关闭'],
+  ]);
+
+  const stopped = await controlMatter(runtime, {
+    action: 'cancel', ghostWork: true, matterId: 'original', workRef: linked,
+    revision: next.revision + 1, requestId: 'stop-blocked-done', reason: '事项已完成，停止遗留工单',
+  });
+  assert.equal(stopped.state, 'done');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].raw.operation, 'stop');
+  const originalAfter = (await view()).matters.find(m => m.id === 'original');
+  assert.equal(originalAfter.status, 'done');
+  assert.equal(originalAfter.scope, '原有需求范围');
+  assert.deepEqual(store.constraintsForMatter('original'), constraintsBefore);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, approvalsBefore);
+
+  // Active waiting cancel in work_control_outbox suppresses duplicate ghostWork in view() for that (matterId, workRef)
+  // while projecting payload workRef onto matter.control and keeping scanGhostMatterWorks available.
+  store.enqueueMatterControl({
+    requestId: 'waiting-stop-failed', matterId: 'original', action: 'cancel',
+    payload: { workRef: 'JW-failed-done', input: { matterId: 'original', action: 'cancel', ghostWork: true, workRef: 'JW-failed-done' } },
+  });
+  assert.deepEqual((await scanGhostMatterWorks(runtime)).map(g => g.workRef), ['JW-failed-done', 'JW-unlinked-fail']);
+  const updatedView = await view();
+  assert.deepEqual(updatedView.ghostWorks.map(g => g.workRef), ['JW-unlinked-fail']);
+  assert.equal(updatedView.matters.find(m => m.id === 'original').control?.workRef, 'JW-failed-done');
+});

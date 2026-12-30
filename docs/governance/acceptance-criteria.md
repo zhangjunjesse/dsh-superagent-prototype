@@ -547,3 +547,12 @@ git diff --cached --quiet
    - 定向 `jarvis/projects-matters-ui.test.mjs` 纯分类与问询/工单边界用例：**11/11 通过**（0 失败、0 跳过）。
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,275` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `e128262f462c18bf0362973272c69bca7723dc2a188acc03082fd77f5bbcb933`）。
 2. **独立盲审签发**：Gemini Pro 三轮独立只读对抗审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
+### 2026-12-30 · 顶部提示栏范围过滤与已结束事项遗留受阻工单识别专项验收（分支 `fix/attention-bar-and-blocked-ghost-works`）
+
+1. **构建与回归实测（最终代码编辑后执行 `task-5258`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `node --test jarvis/v2-projects-matters-ui.test.mjs jarvis/v2-ghost-ticket.test.mjs jarvis/v2-matter-control.test.mjs jarvis/projects-matters.test.mjs jarvis/plain-language-copy.test.mjs`：**321/321 通过**（0 失败、全部通过），覆盖顶部提示栏忽略未启动 `plan`/`idea`、无工单外部手动事项与终态自动推进提示，同时保留活跃雷达/关联工单/在途控制提示并按 `(matterId, workRef)` 精确去重；并验证 `done`/无主事项遗留 `blocked`/`failed` 有工单任务可被 `ghostWorks` 识别并经 `ghostWork: true` 安全停止且保留原 `done` 状态与签名约束/审批基线，无工单路由失败与暂停保持保持隔离。
+   - 定向 `jarvis/projects-matters-ui.test.mjs` 纯分类与问询/工单边界用例：**11/11 通过**（0 失败、全部通过）。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,277` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）；`pnpm exec vitest run --maxWorkers=2 tests/docs.spec.ts tests/class-docs.spec.ts`：**8/8 通过**。
+2. **独立盲审签发**：Gemini Pro 三轮独立只读对抗审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
