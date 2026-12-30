@@ -795,3 +795,10 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 - **原件与禁改约束语法一致性与零静默丢文件防线（`jarvis/store.mjs`）**：针对无逗号对比句（`但是封面.png不能改`）字符类范围排序错误、逗号后 `但` 被未锚定文件名吞并、后置 `<a和b都不能改/都要复用>` 静默丢失首个文件、`files: []` 澄清死锁、未登记中文泛词被 `placedFileList` 兜底误放行、句末 `marks[i + 1]` 空值读取、以及 `prePathLead` 与 `reportedReuse` 漂移导致带主语/无 `没说` 前缀否定反转等缺陷，抽取共享 `reportedStatement`、`preClauseSubject`、`trailingListMiddle` 与 `extractPreVerbalFiles`，并在 `materialSegments` 对句内假言/转述与多文件前置保护/复用统一合拢送检、`directiveHead` 恢复 `marker && index < marker.index` 避免误伤字面文件名（`v2-matter-control` + `v2-host-attested-constraints` 479/479 全绿）。
 - **工作区回收跨 Unicode/NFD 误删防线（`jarvis/workspace-hub/workspace-reclaimer.mjs`）**：引入 NFC 大写确定性 `refKey` / `withRefKey(db)` 覆盖全部 6 张表并在 `PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;` 下实测拦截（`v2-workspace-reclaim` 14/14 通过），消除 `COLLATE NOCASE` 对 `café` / `cafe\u0301` / `straße` 等工单号变体的匹配漏网。
 - **73 项自动化门禁防退化**：通过 [verify-v2-redesign-gate.mjs](../../scripts/verify-v2-redesign-gate.mjs) 锁定全仓 73 项关键修改与 249 项基线条件标记不扩张、无模拟替代，每次改动后强制全跑。
+
+## 2026-12-30 · 旧版升级程序切换到 v2 时启动检查超时并自动退回
+
+- **现象**：在线 4318（PR #60）从网页升级到 v2（`43e52691`）两次，均在「启动新版本」一步失败并自动退回（`failedPhase: starting`，错误「SuperJarvis 仍在启动中」）。数据由冷备还原，任务保留。
+- **根因**：切版由运行中版本的升级程序执行，它用自己的 `startService` 判断新版是否启动成功：25 秒内在 `server.log` 中找到带令牌的登录地址。v2 为防令牌泄露，不再把令牌写进 `server.log`，改走私有通道，旧程序因此一直等不到。打包时的隔离试跑用的是新版自己的启动检查，没有覆盖「旧版升级程序 + 新版本」这个组合。
+- **永久防线**：打包时改用运行中版本自己的 `startService` 启动隔离副本（`startWithRunningUpdater`，加载前核对版本目录和完整性），与正式切版的调用方式一致。启动不了时默认拒绝登记（`RUNNING_UPDATER_INCOMPATIBLE`）；显式加 `--allow-updater-bootstrap` 才登记，并标记 `requiresUpdaterBootstrap`，之后只能在终端用新版的 `scripts/self-update-control.mjs apply` 切换。新版网页对带此标记的版本不显示升级按钮，服务端返回 409 `SELF_UPDATE_NEEDS_BOOTSTRAP`；同一提交更早的登记记录不能覆盖这个标记。
+- **回归测试**：`jarvis/dsh/self-update.test.mjs`（运行中版本启动成功、超时、缺少导出、语法错误、代码被改、链接指向版本目录外、链接目标缺失，以及重复登记时保留标记）、`jarvis/dsh/self-update-api.test.mjs`（网页切换返回 409，不创建切换任务）、`jarvis/self-update-ui.test.mjs`（隐藏按钮并说明原因）。Gemini Pro 独立只读复查两轮：第一轮 3 项 P1，修复后第二轮通过（0 P0 / 0 P1）。

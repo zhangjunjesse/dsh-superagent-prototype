@@ -207,6 +207,17 @@ test('右侧菜单按待确认数量提醒，空闲不轮询，重新显示页�
   assert.match(banner.textContent, /服务已切换到新版本，刷新页面即可使用最新界面/);
 });
 
+test('只能用新版命令切换的版本不显示升级按钮，误点时显示原因而不是笼统提示', async t => {
+  const blocked = { ...candidate, requiresUpdaterBootstrap: true, checks: { ...candidate.checks, runningUpdater: false } };
+  const { entry, dialog, button } = await page(t, { staged: [blocked] });
+  entry.click();
+  await settle();
+  const text = dialog().textContent;
+  assert.match(text, /这个版本无法从网页切换，点升级会在启动这一步失败。请在终端用新版的升级命令完成这次切换。/);
+  assert.equal(button('立即升级并重启'), undefined);
+  assert.equal(button('等当前任务完成后自动升级'), undefined);
+});
+
 test('展示版本、检查结果、修改的文件和截图，按 Escape 先关闭大图再返回菜单', async t => {
   const older = { ...candidate, releaseId: 'rel-2-old', title: '较早的候选版本', stagedAt: '2026-12-25T01:00:00Z',
     checks: { ...candidate.checks, build: false }, screenshots: [] };

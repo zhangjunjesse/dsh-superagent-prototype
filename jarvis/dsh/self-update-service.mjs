@@ -473,6 +473,11 @@ export class SelfUpdateService {
   async launch(action, releaseId, mode, restoreBackup, confirmBusy, lock) {
     const reason = this.writeFreezeReason();
     if (reason) throw Object.assign(new UserError(reason.message, 503), { code: reason.code });
+    // This service's updater could not find the candidate's login address during staging.
+    if (action === 'apply' && this.readState().staged?.find(item => item.releaseId === releaseId)?.requiresUpdaterBootstrap) {
+      throw Object.assign(new UserError('这个版本无法从网页切换，点升级会在启动这一步失败。请在终端用新版的升级命令完成这次切换。', 409),
+        { code: 'SELF_UPDATE_NEEDS_BOOTSTRAP' });
+    }
     let transaction = this.store.createTransaction(this.homePath, { action, targetReleaseId: releaseId,
       fromReleaseId: this.releaseId(), mode, confirmBusy, restoreBackup, packageRoot: this.packageRoot });
     const txId = transactionId(transaction);

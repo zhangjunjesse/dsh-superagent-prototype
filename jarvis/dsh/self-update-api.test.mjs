@@ -339,6 +339,19 @@ test('rollback uses previous release, validates modes, switches to immediate and
   assert.equal(storeApi.probes.length, 1);
 });
 
+test('web apply refuses a release this updater could not start during staging, before any transaction or worker', async t => {
+  const storeApi = storeFixture();
+  storeApi.data.staged = [{ releaseId: 'release-3', requiresUpdaterBootstrap: true }, { releaseId: 'release-4' }];
+  const { post } = await fixture(t, { storeApi });
+  const refused = await post('self-update/apply', { releaseId: 'release-3', mode: 'immediate', confirmBusy: true });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, 'SELF_UPDATE_NEEDS_BOOTSTRAP');
+  assert.equal(storeApi.data.transaction, null);
+  assert.deepEqual(storeApi.spawned, []);
+  assert.equal((await post('self-update/apply', { releaseId: 'release-4', mode: 'immediate', confirmBusy: true })).status, 200);
+  assert.equal(storeApi.spawned.length, 1);
+});
+
 test('one-second probes resume at boot and stop on all terminal phases and close', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const storeApi = storeFixture();
