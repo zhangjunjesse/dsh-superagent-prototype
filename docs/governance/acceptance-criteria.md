@@ -528,3 +528,13 @@ git diff --cached --quiet
    - `node --test jarvis/v2-self-update.test.mjs jarvis/self-update.test.mjs jarvis/plain-language-copy.test.mjs`：**129/129 通过**（0 失败、0 跳过）。
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,270` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `2d77eb9ad700fe2d3445fdb4081125bf61dfbb43927b1136b16b78b3156f9aca`）。
 2. **独立盲审签发**：Gemini Pro 三轮独立只读审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
+### 2026-12-30 · 协调器事件游标跨库互证恢复专项验收（分支 `fix/self-update-native-transport-cursor-rollback`）
+
+1. **构建、定向与全量回归实测（最终编辑后执行 `task-4749`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - 定向游标互证回归（`jarvis/v2-self-update.test.mjs` 正例与 7 项 fail-closed 反例）：**1/1 通过**（0 失败、0 跳过）。
+   - `npm run test:self-update`：**326/326 通过**（0 失败、0 跳过）。
+   - `node --test jarvis/v2-self-update.test.mjs jarvis/self-update.test.mjs jarvis/plain-language-copy.test.mjs`：**130/130 通过**（0 失败、0 跳过）。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,271` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `2d77eb9ad700fe2d3445fdb4081125bf61dfbb43927b1136b16b78b3156f9aca`）。
+2. **独立盲审签发**：Gemini Pro 独立只读审查正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。

@@ -820,3 +820,9 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
   1. `jarvis/dsh/self-update-worker.mjs`：`runUpdateTransaction` 移除硬编码 `verifyTimeoutMs: 60_000`；`verifyService` 未显式传入 `verifyTimeoutMs` 时将默认 `releaseTimeoutMs` 放宽至 `180_000`（显式传入时仍保留 `Math.min(30_000, verifyTimeoutMs)` 上限）。
   2. `jarvis/dsh/self-update.mjs`：`attachStoreReplay` 基于隔离副本 `store-replay.sqlite` 运行 `Store` 复现 `work_matter_links`、`matter_decisions_projection` 与 `worker_decision_events` 的确定性回填并按 `EXCEPT` 比对；`matter_attestation_key` 仅在冷备无此表、库中至多 1 行有效 32 字节密钥且 `attestationDependents` 全空时放行，轮换或关联写入即拒绝；`nativeStartupEvent` 配合单遍顶层及直属 `event` 键去重扫描（`hasUniqueTopLevelKeys`）、`Number.isInteger`/`bigint` 序号校验、`isNativeEvents` 跨表对称守卫与 `inspect` 的 `projected = false` 参数，仅忽略原生宿主启动 `restored` 信封与 `session/title` 事件，继续拦截普通事件、重复键、畸形 JSON 及网关 `events` 跨模式修改。
 - **独立复查**：Gemini Pro 三轮只读盲审，第 3 轮正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。
+
+## 2026-12-30 · 协调器事件游标与同目录宿主启动事件跨库互证防线
+
+- **现象与实单定位**：PR #64 合并至 `main`（`3bc1189f`）后，对在线 `4318`（中断交易 `88fafba3`，冷备 `backup-88fafba3`）执行 `recover` 时，其余 63/64 个库全部核对通过，仅 `root/state/orchestrator.sqlite` 的 `kv['native-transport:events:root']` 因 `NativeTransport.consume` 消费了同目录 `native-host.sqlite` 的 2 条启动事件（`seq 3476` `restored`、`seq 3477` `session/title`）从 `'3475'` 推进至 `'3477'` 而继续触发 `SELF_UPDATE_NEWER_RECORDS`。
+- **永久防线**：在 `jarvis/dsh/self-update.mjs` 新增 `verifyNativeTransportCursor` 并复用模块级 `isNativeEvents` 与 `nativeStartupEvent`：在全函数 `try/catch` fail-closed 保护下，确认 `kv(key, value)` 除单一合法规范安全整数游标推进（`liveCursor > savedCursor`）外所有受过滤行与冷备完全一致，且同目录存在真实、非符号链接的 `native-host.sqlite` 备份与现库（`checkBackupFile` 与 `PRAGMA query_only = ON`），核实冷备不存在未消费事件（`typeof(seq) != 'integer' OR seq > savedCursor`）、现库不存在非整型 `seq` 且 `(savedCursor, liveCursor]` 区间内恰好连续覆盖全部启动事件，同时在 `jarvis/v2-self-update.test.mjs` 补齐正例及 7 项 fail-closed 攻击与退化回归测试。
+- **独立复查**：Gemini Pro 独立只读盲审正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。
