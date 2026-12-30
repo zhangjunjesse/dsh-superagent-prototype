@@ -373,6 +373,9 @@ export function registerStagedRelease(homePath, manifest) {
     if (duplicate) {
       let reusable = duplicate.stagedFromReleaseId === manifest.stagedFromReleaseId &&
         duplicate.dependencyKey === manifest.dependencyKey &&
+        // A copy staged against another updater must not hide that this one cannot switch to it.
+        Boolean(duplicate.requiresUpdaterBootstrap) === Boolean(manifest.requiresUpdaterBootstrap) &&
+        duplicate.checks?.runningUpdater === manifest.checks?.runningUpdater &&
         Object.entries(manifest.checks ?? {}).every(([key, value]) =>
           ![true, 'passed'].includes(value) || duplicate.checks?.[key] === value);
       if (reusable) {

@@ -21,7 +21,9 @@ import {
   recoverInterruptedUpdate, resolveNode24Executable, resolveRuntimePaths, resolveSelfUpdatePaths, restorePrecisionBackup, spawnUpdateWorker,
   updateTransactionMode, UPDATER_PROTECTED_FILES, verifyPrecisionBackup, verifySnapshotIntegrity, waitForRuntimeWriters, writeDrainProbe, writeJsonAtomic,
 } from './self-update.mjs';
-import { assembleSnapshot, chromeLaunchArgs, collectReleaseMetadata, createChromeDiagnostics, stageRelease } from './self-update-stage.mjs';
+import {
+  assembleSnapshot, chromeLaunchArgs, collectReleaseMetadata, createChromeDiagnostics, stageRelease, startWithRunningUpdater,
+} from './self-update-stage.mjs';
 
 function workspace(t) {
   const home = mkdtempSync(join(tmpdir(), 'superjarvis-update-'));
@@ -94,6 +96,49 @@ function installed(t) {
     fromReleaseId: detectRunningRelease(home).releaseId, packageRoot: legacy };
   return { home, legacy, candidate, args, ...resolveSelfUpdatePaths(home) };
 }
+
+// PR #60 waited for a tokenized login line in server.log. The staging copy must be
+// started by the running updater's own startService so such a mismatch is caught
+// while staging, not by a rollback during the real switch.
+test('the running updater starts the staging copy itself, and any failure or tampered code is caught', async t => {
+  const root = workspace(t);
+  const snapshot = (name, code) => {
+    const file = put(root, name + '/snapshot/jarvis/dsh/macos-control.mjs', code);
+    const snapshotPath = dirname(dirname(dirname(file)));
+    return { snapshotPath, integritySha256: computeSnapshotIntegrity(snapshotPath) };
+  };
+  const calls = [];
+  globalThis.__runningUpdaterCalls = calls;
+  t.after(() => { delete globalThis.__runningUpdaterCalls; });
+  const deps = { nodePath: '/node', onSpawn() {}, spawnImpl() {} };
+  const works = snapshot('works', `export async function startService(home, deps) {
+    globalThis.__runningUpdaterCalls.push([home, deps.nodePath]); return { pid: 7 }; }`);
+  assert.deepEqual(await startWithRunningUpdater(works, '/stage', deps), { compatible: true, started: { pid: 7 } });
+  assert.deepEqual(calls, [['/stage', '/node']]);
+  const timeout = snapshot('timeout', `export async function startService() {
+    throw Object.assign(new Error('SuperJarvis 仍在启动中'), { code: 'start-timeout' }); }`);
+  const refused = await startWithRunningUpdater(timeout, '/stage', deps);
+  assert.equal(refused.compatible, false);
+  assert.equal(refused.error.code, 'start-timeout');
+  assert.equal((await startWithRunningUpdater(snapshot('no-export', 'export const other = 1;'), '/stage', deps)).compatible, false);
+  assert.equal((await startWithRunningUpdater(snapshot('broken', 'export const = ;'), '/stage', deps)).compatible, false);
+  assert.deepEqual(await startWithRunningUpdater(null, '/stage', deps), { compatible: 'skipped' });
+  assert.deepEqual(await startWithRunningUpdater({ snapshotPath: join(root, 'absent') }, '/stage', deps), { compatible: 'skipped' });
+  assert.deepEqual(await startWithRunningUpdater({ ...works, isLegacyBaseline: true }, '/stage', deps), { compatible: 'skipped' });
+  // Changed running code or a link out of the running snapshot is never loaded.
+  put(works.snapshotPath, 'jarvis/dsh/macos-control.mjs', 'globalThis.__runningUpdaterCalls.push("loaded");');
+  await assert.rejects(startWithRunningUpdater(works, '/stage', deps));
+  const outside = put(root, 'outside/macos-control.mjs', 'globalThis.__runningUpdaterCalls.push("loaded");');
+  const linked = join(root, 'linked/snapshot');
+  mkdirSync(join(linked, 'jarvis/dsh'), { recursive: true });
+  symlinkSync(outside, join(linked, 'jarvis/dsh/macos-control.mjs'));
+  await assert.rejects(startWithRunningUpdater({ snapshotPath: linked, integritySha256: 'x' }, '/stage', deps), /不在版本目录里/);
+  const dangling = join(root, 'dangling/snapshot');
+  mkdirSync(join(dangling, 'jarvis/dsh'), { recursive: true });
+  symlinkSync(join(root, 'missing-target.mjs'), join(dangling, 'jarvis/dsh/macos-control.mjs'));
+  await assert.rejects(startWithRunningUpdater({ snapshotPath: dangling, integritySha256: 'x' }, '/stage', deps));
+  assert.deepEqual(calls, [['/stage', '/node']]);
+});
 
 test('snapshot hashes are stable, bind names and content, and reject escaping links', t => {
   const home = workspace(t);
@@ -407,6 +452,19 @@ test('duplicate staging reuses a verified copy but replaces one with a different
   assert.equal(identical('replacement').releaseId, 'replacement');
   assert.equal(identical('new-base', args.fromReleaseId).releaseId, 'new-base');
   assert.deepEqual(readSelfUpdateState(home).staged.map(item => item.releaseId), ['new-base']);
+  // A copy staged before the running updater check, or one this updater can start,
+  // must not stand in for a copy that only a newer updater can switch to.
+  const bootstrap = identical('bootstrap', args.fromReleaseId);
+  assert.equal(bootstrap.releaseId, 'new-base');
+  const item = release(home, 'needs-bootstrap');
+  put(item.snapshotPath, 'lib/index.js', candidate.releaseId);
+  Object.assign(item, { integritySha256: computeSnapshotIntegrity(item.snapshotPath), stagedFromReleaseId: args.fromReleaseId,
+    checks: { runningUpdater: false }, requiresUpdaterBootstrap: true });
+  for (const suffix of ['', '-meta']) writeJsonAtomic(join(resolveSelfUpdatePaths(home).releasesDir, 'needs-bootstrap' + suffix, 'release-manifest.json'), item);
+  const registered = registerStagedRelease(home, item);
+  assert.equal(registered.releaseId, 'needs-bootstrap');
+  assert.equal(registered.requiresUpdaterBootstrap, true);
+  assert.deepEqual(readSelfUpdateState(home).staged.map(entry => [entry.releaseId, !!entry.requiresUpdaterBootstrap]), [['needs-bootstrap', true]]);
 });
 
 function stagingSource(t) {

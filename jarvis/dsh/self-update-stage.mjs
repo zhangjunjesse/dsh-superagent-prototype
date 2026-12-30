@@ -7,9 +7,9 @@ import {
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, matchesGlob, resolve } from 'node:path';
+import { basename, dirname, join, matchesGlob, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 import { buildEnv, latestLaunchUrl, readLaunchConfig, redactTokens, startService, stopService } from './macos-control.mjs';
@@ -403,7 +403,32 @@ async function checkWorkbench(home, port, pid, releaseId) {
   return { url, cookie };
 }
 
-async function stagingBoot({ nodePath, dshPackage, releaseId, snapshotPath, metaDir, skipChrome }) {
+// The switch is performed by the running release's updater, not by the candidate.
+// Start the staging copy with that updater's own startService, the exact call a
+// real switch makes, so every readiness condition it has is exercised. A running
+// release without updater code (a legacy install) records the check as skipped.
+// Only verified code inside the running snapshot is loaded.
+export async function startWithRunningUpdater(current, home, deps) {
+  const root = current?.snapshotPath;
+  const control = root && !current.isLegacyBaseline && join(root, 'jarvis/dsh/macos-control.mjs');
+  if (!control || !lstatSync(control, { throwIfNoEntry: false })) return { compatible: 'skipped' };
+  const real = realpathSync(control);
+  if (!real.startsWith(realpathSync(root) + sep)) throw new Error('当前版本的启动程序不在版本目录里，请先核对安装。');
+  verifySnapshotIntegrity(root, current.integritySha256);
+  let running;
+  try { running = await import(pathToFileURL(real).href); }
+  catch (error) { return { compatible: false, error }; }
+  if (typeof running.startService !== 'function') return { compatible: false };
+  try {
+    const started = await running.startService(home, deps);
+    return { compatible: true, started };
+  } catch (error) { return { compatible: false, error }; }
+}
+
+export const RUNNING_UPDATER_INCOMPATIBLE_MESSAGE = '当前运行版本的升级程序启动不了新版本，从网页点升级会在启动这一步失败并自动退回。' +
+  '请加 --allow-updater-bootstrap 重新准备，再在本仓库执行 node scripts/self-update-control.mjs apply --home <工作区目录> --release <版本编号> 完成这次切换。';
+
+async function stagingBoot({ nodePath, dshPackage, releaseId, snapshotPath, metaDir, skipChrome, current, allowUpdaterBootstrap }) {
   const home = mkdtempSync(join(tmpdir(), 'superjarvis-stage-'));
   // Do not inherit model keys, live profile paths, a browser profile or a user's local credential source.
   const env = buildEnv({
@@ -422,10 +447,30 @@ async function stagingBoot({ nodePath, dshPackage, releaseId, snapshotPath, meta
       throw new Error('检查用的配置没有指向新版本。');
     }
     writeJsonAtomic(launchFile, { home, profile: 'jarvis', dshPackage, nodePath, port });
-    started = await startService(home, {
+    const deps = () => ({
       nodePath, onSpawn: spawned => { child = spawned; },
       spawnImpl: (bin, args, options) => spawn(bin, args, { ...options, detached: false, env }),
     });
+    const attempt = await startWithRunningUpdater(current, home, deps());
+    let runningUpdater = attempt.compatible;
+    if (runningUpdater === true) {
+      started = attempt.started;
+      if (!child?.pid || started?.pid !== child.pid) runningUpdater = false;
+    }
+    if (runningUpdater === false) {
+      // Never leave the copy started by the running updater behind before deciding or retrying.
+      try { if (child?.pid) await stopService(home, { graceMs: 30_000, restarting: true }); }
+      catch { /* terminateChild below still ends the exact child */ }
+      await terminateChild(child);
+      child = started = undefined;
+      if (!allowUpdaterBootstrap) {
+        throw Object.assign(new Error(RUNNING_UPDATER_INCOMPATIBLE_MESSAGE +
+          (attempt.error?.message ? '\n启动时的错误：' + redactTokens(attempt.error.message) : '')), {
+          code: 'RUNNING_UPDATER_INCOMPATIBLE', detail: redactTokens(attempt.error?.message ?? ''),
+        });
+      }
+    }
+    started ??= await startService(home, deps());
     if (!child?.pid || started.pid !== child.pid) throw new Error('无法确认检查用的服务身份。');
     const { url, cookie } = await checkWorkbench(home, port, child.pid, releaseId);
     const chrome = !skipChrome && installedChrome();
@@ -433,7 +478,7 @@ async function stagingBoot({ nodePath, dshPackage, releaseId, snapshotPath, meta
       ? await checkChrome(chrome, home, env, url, cookie, join(metaDir, 'screenshots/workbench.png'))
       : { status: skipChrome ? 'skipped' : 'unavailable' };
     if (child.exitCode !== null || child.signalCode !== null) throw new Error('检查用的服务提前退出了。');
-    return browser;
+    return { browser, runningUpdater };
   } finally {
     try {
       if (started && child?.pid === started.pid) await stopService(home, { graceMs: 30_000, restarting: true });
@@ -446,7 +491,7 @@ async function stagingBoot({ nodePath, dshPackage, releaseId, snapshotPath, meta
 
 export async function stageRelease({
   sourceDir = process.cwd(), homePath, title, summary, allowDirty = false, allowUpdaterSelfEdit = false,
-  skipChecks = false, skipStagingBoot = false, skipChrome = false, nodePath, dshPackage,
+  skipChecks = false, skipStagingBoot = false, skipChrome = false, nodePath, dshPackage, allowUpdaterBootstrap = false,
 } = {}) {
   if (!homePath) throw new Error('请指定要更新的工作区目录。');
   homePath = realpathSync(homePath);
@@ -489,8 +534,8 @@ export async function stageRelease({
       if (!dshPackage) throw new Error('没有找到启动服务所需的程序目录，请检查 launch.json。');
       writeJsonAtomic(join(releaseDir, 'release-manifest.json'), { releaseId, staging: true });
     }
-    const browser = skipStagingBoot ? { status: 'skipped' } : await stagingBoot({
-      nodePath, releaseId, snapshotPath, metaDir, skipChrome, dshPackage: resolve(dshPackage),
+    const { browser, runningUpdater } = skipStagingBoot ? { browser: { status: 'skipped' }, runningUpdater: 'skipped' } : await stagingBoot({
+      nodePath, releaseId, snapshotPath, metaDir, skipChrome, dshPackage: resolve(dshPackage), current, allowUpdaterBootstrap,
     });
     verifySnapshotIntegrity(snapshotPath, integritySha256);
     if (current?.releaseId !== detectRunningRelease(homePath)?.releaseId) throw new Error('检查期间运行的版本已切换，请重新准备更新。');
@@ -503,8 +548,9 @@ export async function stageRelease({
       checks: {
         typecheck: skipChecks ? 'skipped' : true, build: skipChecks ? 'skipped' : true,
         plainLanguage: skipChecks ? 'skipped' : true, packageHealth: true,
-        smoke: skipStagingBoot ? 'skipped' : true, chrome: browser.status,
+        smoke: skipStagingBoot ? 'skipped' : true, chrome: browser.status, runningUpdater,
       },
+      requiresUpdaterBootstrap: runningUpdater === false,
       packageHealth: health, browser,
       screenshots: browser.status === 'passed' ? [{ file: 'workbench.png', caption: '工作台' }] : [],
     };

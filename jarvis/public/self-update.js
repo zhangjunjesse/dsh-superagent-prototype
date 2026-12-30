@@ -291,6 +291,8 @@
     if (!confirmRelease && canChangeVersion()) {
       const apply = options => submit('apply', { releaseId: release.releaseId, ...options });
       if (pills.querySelector('.su-bad')) card.append(node('p', 'su-alert', '请等研发部门完成并通过所有检查后再升级。'));
+      else if (release.requiresUpdaterBootstrap) card.append(node('p', 'su-alert',
+        '这个版本无法从网页切换，点升级会在启动这一步失败。请在终端用新版的升级命令完成这次切换。'));
       else card.append(view.busy.hasBlockingWork ? actions(
         button('等当前任务完成后自动升级', () => apply({ mode: 'drain' }), 'su-primary'),
         button('立即暂停并升级', () => apply({ mode: 'immediate', confirmBusy: true }))) :
@@ -607,7 +609,9 @@
     if (submission && !watching) forgetDraft();
     stopReconnect();
     problem = { key: 'error', retry: true, warn: true, local: !watching && !action,
-      text: error.status === 409 ? '升级状态已改变，请重新检查后再操作。' :
+      text: error.status === 409 && error.code === 'SELF_UPDATE_NEEDS_BOOTSTRAP'
+        ? '这个版本无法从网页切换，点升级会在启动这一步失败。请在终端用新版的升级命令完成这次切换。' :
+        error.status === 409 ? '升级状态已改变，请重新检查后再操作。' :
         action ? '还无法确认操作是否成功，请重新检查。' : '暂时无法读取升级信息，请稍后重试。' };
   }
 
