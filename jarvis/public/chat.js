@@ -2230,6 +2230,7 @@
     if (matter.control?.state === 'paused_unknown') return { text: '暂停待核实', cta: '查看事项 →' };
     if (matter.status === 'attention') {
       if (kind === 'accept' || kind === 'manual_accept') return { text: '待你验收', cta: '去验收 →' };
+      if (kind === 'followup') return { text: '待你安排', cta: '去安排 →' };
       if (kind === 'clarify') return { text: '待你澄清', cta: '去澄清 →' };
       if (kind === 'decide') return { text: '待你决定', cta: '去决定 →' };
       return { text: '待你确认', cta: '去确认 →' };
@@ -2502,7 +2503,9 @@
       const grant = pm.needsAutonomyConfirmation?.(m) && !['done', 'cancelled'].includes(m.status);
       if (!blocked && !control && !grant && m.status !== 'attention') continue;
       const department = m.organizationName || m.department || pm.getLiveProgress?.(m.activeWorkRef)?.department;
-      const reason = control || (blocked && pm.blockerReason?.(m)) || (grant && '需要你重新确认自动推进') ||
+      const subText = typeof m.shortSub === 'string' ? m.shortSub : '';
+      const autonomyText = subText.includes('需要你重新确认自动推进') ? subText : [subText, '需要你重新确认自动推进'].filter(Boolean).join(' · ');
+      const reason = control || (blocked && pm.blockerReason?.(m)) || (grant && autonomyText) ||
         m.needAction || pm.attentionPresentation?.(m)?.title;
       const next = m.nextStep || (m.control?.state === 'paused_unknown' ? '继续前会先核实外部结果。'
         : m.control?.state === 'waiting' ? '请等待当前操作结束。'

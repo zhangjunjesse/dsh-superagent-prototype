@@ -339,8 +339,10 @@
     // Render shortSub and needAction verbatim in the list and details.
     const text = m.reviewText ?? `${m.shortSub || ''}\n${m.needAction || ''}`;
     const blocked = futureReview.test(text) || adverseReview.test(text) || m.pendingVerificationWorkRefs?.includes(m.activeWorkRef);
-    if (m.actionType === 'accept') return !m.verification && blocked ? 'clarify' : 'accept';
-    if (m.actionType === 'clarify') return 'clarify';
+    const hadWork = Boolean(m.activeWorkRef || (Array.isArray(m.workRefs) && m.workRefs.length > 0));
+    const isEndedFollowup = !hasOptions && !m.activeQuestionId && hadWork && !liveWorkRef(m);
+    if (m.actionType === 'accept') return !m.verification && blocked ? (isEndedFollowup ? 'followup' : 'clarify') : 'accept';
+    if (m.actionType === 'clarify') return isEndedFollowup ? 'followup' : 'clarify';
     if (m.actionType === 'decide' || hasOptions) return 'decide';
     if (blocked || m.kind === 'inquiry' || !m.activeWorkRef || !Array.isArray(m.workRefs) || !m.workRefs.includes(m.activeWorkRef)) return 'confirm';
     return m.manualAcceptanceWorkRef === m.activeWorkRef || reviewRequest.test(text) ? 'manual_accept' : 'confirm';
@@ -353,6 +355,7 @@
       return { acceptance: true, pill: '待验收', rowCta: '验收 ›', title: `团队报告「${m.targetMilestone || '当前阶段'}」· 待你验收`,
         manualCue: kind === 'manual_accept' || !m.verification ? manualCue : undefined };
     }
+    if (kind === 'followup') return { followup: true, pill: '待安排', rowCta: '去安排 ›', title: '上次任务已结束，待你安排下一步' };
     if (kind === 'clarify') return { pill: '待澄清', rowCta: '澄清 ›', title: '需要你澄清或回复' };
     if (kind === 'decide') return { pill: '待你决定', rowCta: '去决定 ›', title: '需要你决定' };
     return { pill: '待确认', rowCta: '去确认 ›', title: '待你确认' };
@@ -513,9 +516,12 @@
       : matter?.options?.[values.optionIndex];
     const answer = option?.replyText || option?.title || values.answer;
     const continuing = ['resume', 'answer'].includes(target);
-    const expected = releaseAction(values.nextMilestone) || (continuing &&
-      (releaseAction(answer) || releaseAction(option?.title) || releaseAction(matter?.needAction) || releaseAction(matter?.targetMilestone)));
-    if (expected || continuing && (matter?.requiresReleaseConfirmation || option?.requiresReleaseConfirmation)) {
+    const clarification = target === 'answer' && !option && Boolean(matter?.activeQuestionId) && !matter?.options?.length;
+    const direct = continuing && (releaseAction(answer) || releaseAction(option?.title));
+    const expected = releaseAction(values.nextMilestone) || direct || (continuing && (clarification
+      ? promptReleaseAction(matter?.needAction)
+      : (releaseAction(matter?.needAction) || releaseAction(matter?.targetMilestone))));
+    if (expected || continuing && (option?.requiresReleaseConfirmation || (!clarification && matter?.requiresReleaseConfirmation))) {
       const summary = [values.nextMilestone || matter?.targetMilestone, matter?.needAction, answer].filter(Boolean).join(' · ');
       const versions = renderReleaseMergeConfirm(matter, summary, expected);
       if (!versions) return null;
@@ -738,6 +744,12 @@
     })[control?.state];
   }
 
+  const historicalRelease = /已(?:经)?(?:在?生产)?(?:合并|更新生产|发布到?生产|部署到?生产|上线)/gu;
+
+  function promptReleaseAction(text) {
+    return typeof text === 'string' && text ? releaseAction(text.replace(historicalRelease, '')) : undefined;
+  }
+
   function releaseAction(text) {
     const merge = /合并|\bmerge\b|gh_pr_merge/i.test(text);
     const deploy = /更新生产|发布到?生产|部署到?生产|上线|prod_deploy|\bdeploy\b/i.test(text);
@@ -861,7 +873,7 @@
   async function confirmOptionOnMatter(m, idx) {
     const options = m.options || [];
     const opt = options[idx];
-    if (attentionPresentation(m)?.acceptance || (!opt && (options.length || m.activeQuestionId || m.actionType === 'clarify'))) return;
+    if (attentionPresentation(m)?.acceptance || (!opt && (options.length || m.activeQuestionId || m.actionType === 'clarify' || attentionPresentation(m)?.followup))) return;
     const answer = opt?.replyText || opt?.title || '确认继续推进';
     const res = await sendMatterControl(m, 'answer', {
       ...(opt ? { optionId: opt.id } : { answer }),
@@ -1775,75 +1787,95 @@
       if (shortcut) hRow.append(shortcutHint(shortcut));
       actionCol.append(hRow);
 
-      if (m.needAction) actionCol.append(el('p', 'pm-decision-prompt', m.needAction));
-
-      if (options.length > 0) {
-        const list = el('div', 'pm-options-list');
-        options.forEach((opt, idx) => {
-          const selected = state.selectedOptionId === opt.id;
-          const row = el('div', `pm-option-row${selected ? ' is-selected' : ''}`);
-          row.setAttribute('data-option-idx', String(idx));
-          row.addEventListener('click', () => selectMatterOption(m, idx));
-
-          const left = el('div', 'pm-opt-left');
-          left.append(el('span', 'pm-opt-num', String(idx + 1)));
-          const txt = el('div', 'pm-opt-text');
-          const tLine = el('div', 'pm-opt-title', opt.title);
-          if (opt.recommended) tLine.append(el('span', 'pm-rec-badge', '推荐'));
-          txt.append(tLine);
-          if (opt.desc) txt.append(el('div', 'pm-opt-desc', opt.desc));
-          left.append(txt);
-
-          const quickBtn = el('button', 'pm-opt-confirm-btn', '选这个方案');
-          quickBtn.type = 'button';
-          quickBtn.disabled = state.saving;
-          quickBtn.dataset.optionId = opt.id;
-          quickBtn.setAttribute('data-quick-confirm-idx', String(idx));
-          quickBtn.addEventListener('click', ev => {
-            ev.stopPropagation();
-            confirmOptionOnMatter(m, idx);
-          });
-
-          row.append(left, quickBtn);
-          list.append(row);
-        });
-        actionCol.append(list);
-
+      if (attention.followup && options.length === 0) {
+        const { prompt, note } = followupCopy(m);
+        actionCol.append(el('p', 'pm-decision-prompt', prompt));
+        if (note) actionCol.append(el('div', 'pm-audit-note', note));
         const foot = el('div', 'pm-action-footer');
-        const discussBtn = el('button', 'pm-btn-ghost', '在对话中聊');
-        discussBtn.type = 'button';
-        discussBtn.id = 'pm-discuss-btn';
-        discussBtn.addEventListener('click', () => openInMainChatWithTag(m));
-        foot.append(discussBtn);
-
-        const recIdx = options.findIndex(opt => opt.recommended === true);
-        if (m.involvement === 'auto' && recIdx >= 0) {
-          const autoBtn = el('button', 'pm-btn-ghost primary-tint', '采用推荐方案');
-          autoBtn.type = 'button';
-          autoBtn.id = 'pm-auto-resolve-btn';
-          autoBtn.disabled = state.saving;
-          autoBtn.addEventListener('click', () => confirmOptionOnMatter(m, recIdx));
-          foot.append(autoBtn);
-        }
-        actionCol.append(foot);
-      } else {
-        const foot = el('div', 'pm-action-footer');
-        if (m.activeQuestionId) actionCol.append(renderResponseForm(m, false));
-        const replyBtn = el('button', 'pm-btn-ghost', '去对话回复 →');
+        const replyBtn = el('button', 'pm-btn-ghost', '去对话继续安排 →');
         replyBtn.type = 'button';
         replyBtn.id = 'pm-reply-in-chat-btn';
-        replyBtn.addEventListener('click', () => openInMainChatWithTag(m, '', { bindWork: true }));
+        replyBtn.addEventListener('click', () => openInMainChatWithTag(m));
         foot.append(replyBtn);
 
-        if (!m.activeQuestionId && m.actionType !== 'clarify') {
-          const resolvedBtn = el('button', 'pm-btn-ghost', '转入推进中');
-          resolvedBtn.type = 'button';
-          resolvedBtn.id = 'pm-mark-resolved-btn';
-          resolvedBtn.disabled = state.saving;
-          resolvedBtn.addEventListener('click', () => confirmOptionOnMatter(m, 0));
-          foot.append(resolvedBtn);
-        }
+        const cancelBtn = el('button', 'pm-btn-ghost', '取消事项');
+        cancelBtn.type = 'button';
+        cancelBtn.id = 'pm-cancel-btn';
+        cancelBtn.disabled = state.saving;
+        cancelBtn.addEventListener('click', () => showMatterAction(m, 'cancel'));
+        foot.append(cancelBtn);
         actionCol.append(foot);
+      } else {
+        if (m.needAction) actionCol.append(el('p', 'pm-decision-prompt', m.needAction));
+
+        if (options.length > 0) {
+          const list = el('div', 'pm-options-list');
+          options.forEach((opt, idx) => {
+            const selected = state.selectedOptionId === opt.id;
+            const row = el('div', `pm-option-row${selected ? ' is-selected' : ''}`);
+            row.setAttribute('data-option-idx', String(idx));
+            row.addEventListener('click', () => selectMatterOption(m, idx));
+
+            const left = el('div', 'pm-opt-left');
+            left.append(el('span', 'pm-opt-num', String(idx + 1)));
+            const txt = el('div', 'pm-opt-text');
+            const tLine = el('div', 'pm-opt-title', opt.title);
+            if (opt.recommended) tLine.append(el('span', 'pm-rec-badge', '推荐'));
+            txt.append(tLine);
+            if (opt.desc) txt.append(el('div', 'pm-opt-desc', opt.desc));
+            left.append(txt);
+
+            const quickBtn = el('button', 'pm-opt-confirm-btn', '选这个方案');
+            quickBtn.type = 'button';
+            quickBtn.disabled = state.saving;
+            quickBtn.dataset.optionId = opt.id;
+            quickBtn.setAttribute('data-quick-confirm-idx', String(idx));
+            quickBtn.addEventListener('click', ev => {
+              ev.stopPropagation();
+              confirmOptionOnMatter(m, idx);
+            });
+
+            row.append(left, quickBtn);
+            list.append(row);
+          });
+          actionCol.append(list);
+
+          const foot = el('div', 'pm-action-footer');
+          const discussBtn = el('button', 'pm-btn-ghost', '在对话中聊');
+          discussBtn.type = 'button';
+          discussBtn.id = 'pm-discuss-btn';
+          discussBtn.addEventListener('click', () => openInMainChatWithTag(m));
+          foot.append(discussBtn);
+
+          const recIdx = options.findIndex(opt => opt.recommended === true);
+          if (m.involvement === 'auto' && recIdx >= 0) {
+            const autoBtn = el('button', 'pm-btn-ghost primary-tint', '采用推荐方案');
+            autoBtn.type = 'button';
+            autoBtn.id = 'pm-auto-resolve-btn';
+            autoBtn.disabled = state.saving;
+            autoBtn.addEventListener('click', () => confirmOptionOnMatter(m, recIdx));
+            foot.append(autoBtn);
+          }
+          actionCol.append(foot);
+        } else {
+          const foot = el('div', 'pm-action-footer');
+          if (m.activeQuestionId) actionCol.append(renderResponseForm(m, false));
+          const replyBtn = el('button', 'pm-btn-ghost', '去对话回复 →');
+          replyBtn.type = 'button';
+          replyBtn.id = 'pm-reply-in-chat-btn';
+          replyBtn.addEventListener('click', () => openInMainChatWithTag(m, '', { bindWork: true }));
+          foot.append(replyBtn);
+
+          if (!m.activeQuestionId && m.actionType !== 'clarify') {
+            const resolvedBtn = el('button', 'pm-btn-ghost', '转入推进中');
+            resolvedBtn.type = 'button';
+            resolvedBtn.id = 'pm-mark-resolved-btn';
+            resolvedBtn.disabled = state.saving;
+            resolvedBtn.addEventListener('click', () => confirmOptionOnMatter(m, 0));
+            foot.append(resolvedBtn);
+          }
+          actionCol.append(foot);
+        }
       }
     } else {
       const hero = el('div', 'pm-status-hero');
@@ -2091,7 +2123,10 @@
     if (m.pinned) top.append(el('span', 'pm-mini-badge pin', '置顶'));
     if (m.status === 'blocked' || m.status === 'failed') top.append(el('span', 'pm-mini-badge warn', '受阻'));
     main.append(top);
-    const sub = controlReason(m.control) || (needsAutonomyConfirmation(m) ? '需要你重新确认自动推进' : m.shortSub);
+    const showAutonomyNote = needsAutonomyConfirmation(m) && !ENDED_STATUSES.includes(m.status);
+    const subText = typeof m.shortSub === 'string' ? m.shortSub : '';
+    const sub = controlReason(m.control) || (!showAutonomyNote ? subText
+      : subText.includes('需要你重新确认自动推进') ? subText : [subText, '需要你重新确认自动推进'].filter(Boolean).join(' · '));
     if (sub) main.append(el('span', 'pm-row-sub', sub));
 
     const right = el('div', 'pm-row-right');
@@ -3455,9 +3490,20 @@
     ];
   }
 
+  function followupCopy(m) {
+    const sub = typeof m?.shortSub === 'string' ? m.shortSub.trim() : '';
+    const prompt = sub
+      ? `${sub}。当前没有需要你回答的问题，你可以在对话里让团队重新处理，或者直接暂停、取消这件事。`
+      : '上次任务已结束，当前没有需要你回答的问题。你可以在对话里让团队重新处理，或者直接暂停、取消这件事。';
+    const raw = typeof m?.needAction === 'string' ? m.needAction.trim() : '';
+    const duplicate = !raw || raw === sub || (sub && raw.startsWith(sub + '，暂时还不能验收'));
+    return { prompt, note: duplicate ? '' : `上次记录：${raw}` };
+  }
+
   window.jarvisProjectsMatters = {
     attentionKind,
     attentionPresentation,
+    followupCopy,
     acceptanceReport,
     refresh,
     openMatter,

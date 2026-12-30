@@ -538,3 +538,12 @@ git diff --cached --quiet
    - `node --test jarvis/v2-self-update.test.mjs jarvis/self-update.test.mjs jarvis/plain-language-copy.test.mjs`：**130/130 通过**（0 失败、0 跳过）。
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,271` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `2d77eb9ad700fe2d3445fdb4081125bf61dfbb43927b1136b16b78b3156f9aca`）。
 2. **独立盲审签发**：Gemini Pro 独立只读审查正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
+### 2026-12-30 · 澄清答复放行边界与已结束工单四端提示统一专项验收（分支 `fix/matter-clarify-answer-and-ended-attention-ui`）
+
+1. **构建与回归实测（最终代码编辑后执行 `task-5013`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `node --test jarvis/v2-matter-control.test.mjs jarvis/v2-projects-matters-ui.test.mjs jarvis/projects-matters.test.mjs jarvis/plain-language-copy.test.mjs`：**310/310 通过**（0 失败、0 跳过），覆盖普通澄清答复放行、主动合并/发布提示（含无候选版本及 `info.question.text` 实时编号/动作冲突）fail-closed 拦截、`followup` 待安排四端呈现、无工单 `clarify` 边界、`shortSub` 与「需要你重新确认自动推进」保留与去重及项目抽屉取消确认。
+   - 定向 `jarvis/projects-matters-ui.test.mjs` 纯分类与问询/工单边界用例：**11/11 通过**（0 失败、0 跳过）。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,275` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `e128262f462c18bf0362973272c69bca7723dc2a188acc03082fd77f5bbcb933`）。
+2. **独立盲审签发**：Gemini Pro 三轮独立只读对抗审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。

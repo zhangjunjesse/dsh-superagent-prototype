@@ -733,28 +733,40 @@ function checkedMatter(runtime, command) {
   }
   return found;
 }
-function requiresConfirmation(input, matter, text) {
+const historicalRelease = /已(?:经)?(?:在?生产)?(?:合并|更新生产|发布到?生产|部署到?生产|上线)/gu;
+
+function requiresConfirmation(input, matter, text, { questionText } = {}) {
   if (input.decision === 'accept_advance' && !input.nextMilestone)
     throw new UserError('请先选择下一步要交付的成果。');
   const action = value => {
+    if (typeof value !== 'string' || !value) return undefined;
     const merge = /合并|\bmerge\b|gh_pr_merge/iu.test(value);
     const deploy = /更新生产|发布到?生产|部署到?生产|上线|prod_deploy|\bdeploy\b/iu.test(value);
     if (merge && deploy) conflict('请分别确认合并和上线，每次只确认一项操作。');
     return merge ? 'merge' : deploy ? 'deploy' : undefined;
   };
+  const promptAction = value => (typeof value === 'string' && value) ? action(value.replace(historicalRelease, '')) : undefined;
   const option = input.optionId ? matter?.options?.find(row => row.id === input.optionId) : matter?.options?.[input.optionIndex];
-  return action(input.nextMilestone) || (['answer', 'resume'].includes(input.action) &&
-    (action(text) || action(option?.title) || action(matter?.needAction) || action(matter?.targetMilestone)));
+  if (input.nextMilestone) {
+    const milestoneAction = action(input.nextMilestone);
+    if (milestoneAction) return milestoneAction;
+  }
+  if (!['answer', 'resume'].includes(input.action)) return;
+  const direct = action(text) || action(option?.title);
+  if (direct) return direct;
+  const clarification = input.action === 'answer' && !option && Boolean(matter?.activeQuestionId) && !matter?.options?.length;
+  if (clarification) return promptAction([questionText, matter?.needAction].filter(Boolean).join(' '));
+  return action(matter?.needAction) || action(matter?.targetMilestone);
 }
 
-function approvalFor(runtime, command, matter, text) {
+function approvalFor(runtime, command, matter, text, options) {
   const { input, binding, workRef } = command;
-  const expected = requiresConfirmation(input, matter, text);
+  const expected = requiresConfirmation(input, matter, text, options);
   if (!expected && !input.confirmedRelease && input.releaseCandidate === undefined && input.releaseCandidates === undefined) return;
   if (!expected || input.confirmedRelease !== true) conflict('请先确认要合并或发布的版本。');
-  const { pending: observed, settled = [] } = currentReleaseCandidates(runtime, matter) ?? {};
+  const { pending: observed, settled = [] } = (matter ? currentReleaseCandidates(runtime, matter) : undefined) ?? {};
   const listed = input.releaseCandidates === undefined ? [input.releaseCandidate] : input.releaseCandidates;
-  const summary = [text, matter.needAction].join(' ');
+  const summary = [text, matter.needAction, options?.questionText].filter(Boolean).join(' ');
   const numbers = [...summary.matchAll(/(?:\bPR|合并请求)\s*#?\s*([1-9]\d*)/giu)].map(match => Number(match[1]));
   const known = new Set([...(observed ?? []), ...settled].map(candidate => candidate.prNumber));
   if (!observed || !Array.isArray(listed) || observed.length !== listed.length ||
@@ -2727,6 +2739,7 @@ async function runCommand(runtime, command, checkAccess, turn) {
     const text = controlText(command, matter);
     if (!command.receipt && input.action === 'answer' && (!text || (matter.activeQuestionId ?? undefined) !== input.questionId ||
         info.question?.id !== input.questionId)) conflict('请重新核对当前问题。');
+    if (!command.receipt && input.action === 'answer') approvalFor(runtime, command, matter, text, { questionText: info.question?.text });
     if (!command.receipt && input.decision === 'accept_done' && !ended.has(info.status)) {
       if (!['review', 'ready'].includes(info.status?.action ?? info.result?.state)) conflict('团队还在处理，暂时不能验收。');
     }

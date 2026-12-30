@@ -688,7 +688,7 @@ function requireVerification(matter, reason) {
   matter.acceptanceChecks = [];
   matter.actionType = 'clarify';
   matter.shortSub = reason;
-  matter.needAction = '请核对当前工单的原验收标准、实测版本和未完成项，由团队补齐证据后重新送验。';
+  matter.needAction = `${reason}，暂时还不能验收。你可以去对话让团队补齐实测证据后重新提交，或者先暂停、取消这件事。`;
 }
 
 function deferManualReview(matter) {
