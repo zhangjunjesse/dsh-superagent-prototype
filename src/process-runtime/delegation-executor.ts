@@ -2695,11 +2695,23 @@ export class DelegationExecutor {
     })
     return [...new Map(paths.map(path => [fingerprint(path), path])).values()]
   }
-  artifacts(ticketId: string, releasedOnly = false): VerifiedArtifact[] {
+  private static isInactiveConsumerGrantError(error: unknown) {
+    const code = (error as { code?: unknown } | undefined)?.code
+    return code === 'MATERIAL_DENIED' || code === 'TICKET_STOP_FENCED'
+  }
+  artifacts(ticketId: string, releasedOnly = false, onGrantUnavailable?: () => void): VerifiedArtifact[] {
     const artifacts = new Map<string, VerifiedArtifact>()
     const ticket = this.config.materialGrants && this.store.tickets.get(ticketId)
     if (this.config.materialGrants && !ticket) return []
-    const finalized = ticket && this.listFinalizedArtifacts(ticket)
+    let finalized: ReturnType<DelegationExecutor['listFinalizedArtifacts']> | undefined
+    if (ticket) {
+      try { finalized = this.listFinalizedArtifacts(ticket) }
+      catch (error) {
+        if (!onGrantUnavailable || !DelegationExecutor.isInactiveConsumerGrantError(error)) throw error
+        onGrantUnavailable()
+        finalized = []
+      }
+    }
     for (const { row } of bindingEntriesFor(this.store, ticketId, 'rowid')) {
       const snapshot = row.snapshot
       if (row.supply || !snapshot) continue

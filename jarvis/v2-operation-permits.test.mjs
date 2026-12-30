@@ -6,7 +6,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { LaunchLock } from './process-runtime/operation-changes.mjs';
+import { LaunchLock, StopFences } from './process-runtime/operation-changes.mjs';
 import { OperationPermits } from './process-runtime/operation-permits.mjs';
 import { NativeHost, productionCommand } from './process-runtime/native-host.mjs';
 import { RepoRegistry } from './workspace-hub/repo-registry.mjs';
@@ -402,4 +402,141 @@ test('supply rejects scope substitution, malformed paths, links, wrong HEAD, and
   const pending = permits.executeSupplyAction(action);
   writer.pause(scope);
   await assert.rejects(pending, /授权已变更/);
+});
+
+test('scoped router stop candidate opens a permit under target stop fence and ticket pause while rejecting invalid or revoked instance state', async t => {
+  const { dir, item, writer, manager, permits } = fixture(t);
+  manager.operationStops = new StopFences(dir);
+  const gate = permits.gate(item, 1);
+  const sessionId = 'router/root/JW-stop/e2', signal = new AbortController().signal;
+  const basePolicy = {
+    sessionId, role: 'orchestrator', cwd: dir, skillDirectory: dir, prompt: 'stop', promptRevision: 1, complete: true,
+    skills: [], tools: [], allowedTools: ['read'], environment: '',
+    routerRequestSeq: 2, routerRequestId: 'req-2', routerNativeRequestId: 'nreq-2',
+    attribution: { ticketId: 'task', assignmentId: 'assignment' },
+  };
+  const host = Object.assign(Object.create(NativeHost.prototype), {
+    bindings: new Map(), operationGate: gate, isCurrent: () => true, workspaceRoots: {},
+    uncertainBackground: () => [], gated: () => false,
+    owner: async (method, input) => {
+      if (method === 'policy') return currentPolicy;
+      if (method === 'authorize') return { id: input.operationId };
+      throw new Error('Unexpected owner call: ' + method);
+    },
+    policy: async id => NativeHost.prototype.policy.call(host, id),
+    verifyInvocation: NativeHost.prototype.verifyInvocation,
+    admitted: async () => {}, capabilityAdmission: () => {},
+  });
+
+  // Policy validator rejects forged routerStopCandidate flags.
+  let currentPolicy = { ...basePolicy, role: 'worker', complete: false, ticketId: 'task', assignmentId: 'assignment', routerRequestSeq: undefined, routerStopCandidate: true };
+  await assert.rejects(host.policy(sessionId), /Invalid original Session policy/);
+  currentPolicy = { ...basePolicy, role: 'worker', complete: false, ticketId: 'task', assignmentId: 'assignment', routerStopCandidate: true };
+  await assert.rejects(host.policy(sessionId), /无法确认当前分派请求/);
+  currentPolicy = { ...basePolicy, routerRequestSeq: undefined, routerStopCandidate: true };
+  await assert.rejects(host.policy(sessionId), /Invalid original Session policy/);
+  currentPolicy = { ...basePolicy, routerStopCandidate: false };
+  await assert.rejects(host.policy(sessionId), /Invalid original Session policy/);
+
+  // Non-stop scoped Router turns remain blocked when the attributed ticket is fenced or paused.
+  manager.operationStops.change('root', { operationId: 'jc_' + 'a'.repeat(32), ticketId: 'task', decisionId: 'dec-stop', phase: 'pending' },
+    ticketId => permits.revoke(item, ticketId));
+  currentPolicy = { ...basePolicy };
+  const binding = { id: sessionId, role: 'orchestrator', assignmentId: 'router-request:2', policy: currentPolicy };
+  host.bindings.set(sessionId, binding);
+  await assert.rejects(host.authorizeRequest(binding, signal), /正在撤销/);
+
+  // Scoped Router stop candidate succeeds even while operationStops is pending and ticket is paused, keeping attribution intact.
+  currentPolicy = { ...basePolicy, routerStopCandidate: true };
+  binding.policy = currentPolicy;
+  writer.pause(scope);
+  const authorized = await host.authorizeRequest(binding, signal);
+  assert.deepEqual(binding.policy.attribution, { ticketId: 'task', assignmentId: 'assignment' });
+  let dispatched = 0;
+  authorized.permit.consumePermit(() => { dispatched++; });
+  authorized.permit.finish();
+  assert.equal(dispatched, 1);
+
+  // Instance-level topology changes still invalidate even a stop-candidate permit before dispatch.
+  const invalidated = await host.authorizeRequest(binding, signal);
+  writer.bumpRevision('topologyRevision', { instanceId: 'root' });
+  assert.throws(() => invalidated.permit.consumePermit(() => { dispatched++; }), /授权已变更/);
+  invalidated.permit.finish();
+  assert.equal(dispatched, 1);
+});
+
+test('authorizeRequest rejects malformed routerStopCandidate invariants and honors instance-wide pause', async t => {
+  const { dir, permits, item, writer } = fixture(t);
+  const stops = new StopFences(dir);
+  const op = { operationId: 'jc_' + 'c'.repeat(32), ticketId: 'task', decisionId: 'dec-stop' };
+  stops.change('root', { ...op, phase: 'pending' }, () => {});
+  assert.throws(() => stops.check('root', 'task'), { code: 'TICKET_STOP_FENCED', message: /正在撤销/ });
+
+  const gate = permits.gate(item, item.generation);
+  const host = Object.assign(Object.create(NativeHost.prototype), {
+    capabilityAdmission() {},
+    operationGate: gate,
+    bindings: new Map(),
+  });
+  const validStopPolicy = {
+    sessionId: 'router/root/stop/e1',
+    role: 'orchestrator',
+    complete: true,
+    ticketId: 'task',
+    assignmentId: 'router-request:1',
+    routerRequestSeq: 1,
+    routerRequestId: 'req-stop',
+    routerNativeRequestId: 'native-stop',
+    routerStopCandidate: true,
+    attribution: { kind: 'stop', ticketId: 'task' },
+  };
+  for (const [role, policyPatch] of [
+    ['worker', { role: 'worker', complete: false }],
+    ['orchestrator', { routerStopCandidate: false }],
+    ['orchestrator', { routerRequestSeq: undefined }],
+    ['orchestrator', { routerRequestSeq: 0 }],
+    ['orchestrator', { routerRequestSeq: -1 }],
+    ['orchestrator', { routerRequestSeq: 1.5 }],
+    ['orchestrator', { routerRequestSeq: '1' }],
+    ['orchestrator', { routerRequestId: '' }],
+    ['orchestrator', { routerRequestId: undefined }],
+    ['orchestrator', { routerNativeRequestId: '' }],
+    ['orchestrator', { routerNativeRequestId: undefined }],
+  ]) {
+    const binding = {
+      id: 'router/root/stop/e1',
+      role,
+      assignmentId: validStopPolicy.assignmentId,
+      policy: { ...validStopPolicy, ...policyPatch },
+    };
+    host.bindings.set(binding.id, binding);
+    await assert.rejects(() => host.authorizeRequest(binding), /无法确认本次模型请求的授权/);
+  }
+
+  // Instance-wide LaunchLock pause blocks even scoped router stop candidates before and after openRequest.
+  writer.pause({ instanceId: 'root', ticketId: 'task' });
+  writer.pause({ instanceId: 'root' });
+  assert.throws(() => {
+    const p = gate.openRequest({ sessionId: 'router/root/stop/e1', ticketId: undefined, assignmentId: undefined, role: 'orchestrator' });
+    p.accept({ id: p.id });
+    p.consumePermit(() => { throw new Error('must not run while paused'); });
+  }, /授权已变更/);
+
+  writer.resume({ instanceId: 'root' });
+  const inFlight = gate.openRequest({ sessionId: 'router/root/stop/e1', ticketId: undefined, assignmentId: undefined, role: 'orchestrator' });
+  inFlight.accept({ id: inFlight.id });
+  writer.pause({ instanceId: 'root' });
+  assert.throws(() => inFlight.consumePermit(() => { throw new Error('must not run after instance pause'); }), /授权已变更/);
+
+  writer.resume({ instanceId: 'root' });
+  let dispatched = 0;
+  const admitted = gate.openRequest({ sessionId: 'router/root/stop/e1', ticketId: undefined, assignmentId: undefined, role: 'orchestrator' });
+  admitted.accept({ id: admitted.id });
+  admitted.consumePermit(() => { dispatched++; });
+  assert.equal(dispatched, 1);
+  assert.throws(() => {
+    const blocked = gate.openRequest({ sessionId: 'router/root/other/e1', ticketId: 'task', assignmentId: 'router-request:2', role: 'orchestrator' });
+    blocked.accept({ id: blocked.id });
+    blocked.consumePermit(() => { throw new Error('must not run when ticket is paused'); });
+  }, /正在撤销|授权已变更/);
 });

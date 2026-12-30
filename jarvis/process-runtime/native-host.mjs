@@ -700,6 +700,9 @@ export class NativeHost {
         typeof policy.routerRequestId !== 'string' || !policy.routerRequestId ||
         typeof policy.routerNativeRequestId !== 'string' || !policy.routerNativeRequestId))
       throw new Error('无法确认当前分派请求，请刷新后重试。');
+    if (policy.routerStopCandidate !== undefined &&
+        (policy.routerStopCandidate !== true || policy.role !== 'orchestrator' || policy.routerRequestSeq === undefined))
+      throw new Error('Invalid original Session policy');
     const prepared = { ...policy, tools: tools.sort(byName), ...await sessionSkills(this, policy),
       environment: workspaceGitEnvironment({ ...this.workspaceRoots, cwd: policy.cwd }, decodeEnvironment(policy.environment)) };
     // The compatibility callback carries a Router invocation token in the
@@ -1010,8 +1013,16 @@ export class NativeHost {
   async authorizeRequest(binding, signal) {
     this.capabilityAdmission();
     const gate = this.operationGate, policy = binding.policy, assignment = binding.assignmentId;
-    const ticketId = policy.ticketId ?? policy.attribution?.ticketId;
-    const assignmentId = assignment ?? policy.attribution?.assignmentId;
+    if (policy.routerStopCandidate !== undefined &&
+        (policy.routerStopCandidate !== true || binding.role !== 'orchestrator' ||
+          !Number.isSafeInteger(policy.routerRequestSeq) || policy.routerRequestSeq < 1 ||
+          typeof policy.routerRequestId !== 'string' || !policy.routerRequestId ||
+          typeof policy.routerNativeRequestId !== 'string' || !policy.routerNativeRequestId))
+      throw new Error('无法确认本次模型请求的授权。');
+    const stopCandidate = binding.role === 'orchestrator' && policy.routerStopCandidate === true;
+    // A scoped Router stop candidate still records attribution on logs/tools, but must not bind the target ticket's stop fence as its own model-request lock.
+    const ticketId = stopCandidate ? undefined : (policy.ticketId ?? policy.attribution?.ticketId);
+    const assignmentId = stopCandidate ? undefined : (assignment ?? policy.attribution?.assignmentId);
     const sessionId = binding.parent ?? binding.id;
     const check = () => {
       this.capabilityAdmission();

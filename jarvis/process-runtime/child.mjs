@@ -54,7 +54,11 @@ function policyChannel() {
       close();
       throw new Error('无法核实这次工作的权限，请重新打开。');
     }
-    if (reply.error) throw new Error(reply.error);
+    if (reply.error) {
+      const err = new Error(reply.error);
+      if (reply.code === 'MATERIAL_DENIED' || reply.code === 'TICKET_STOP_FENCED') err.code = reply.code;
+      throw err;
+    }
     return reply.value;
   };
 }
