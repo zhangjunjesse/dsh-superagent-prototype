@@ -5,7 +5,15 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { Context } from '@deepseek-ai/cordis'
+import { Effects } from '../src/app/effects.ts'
+import { Prompts } from '../src/app/prompts.ts'
+import { Sessions } from '../src/app/sessions.ts'
+import { ScopedRouter, pendingRouterRequests } from '../src/app/scoped-router.ts'
+import { mainTools, type MainToolsHost } from '../src/app/tools/main.ts'
 import { Store } from '../src/app/store.ts'
+import { HealthBoard } from '../src/infra/health.ts'
+import { controlledNative } from './fixtures/native-ports.ts'
 import { RouterTurn } from '../src/app/router-turn.ts'
 import { messageId } from '../src/app/delivery.ts'
 import { Engine, key, latestAssignment, type Policy, type Trigger } from '../src/core/index.ts'
@@ -165,6 +173,141 @@ async function fixture(count = 2, published?: () => ArtifactReference[], require
   return { calls, relays, engine, store, current, assignment, restart, qa, dev: children.get('dev')!, resolve, advance,
     inbound, answer, get proxy() { return proxy } }
 }
+
+it.each(['reentrant', 'overlapping read', 'restart', 'startup', 'paused', 'quarantined', 'retry', 'incomplete history'] as const)('records one scoped help decision before the next pass (%s)', async mode => {
+  const h = await fixture(), { store, engine } = h
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  const id = h.relays[0]!, card = engine.router.help!.card(id)!
+  const args = { request_id: id, action: 'source', summary: '请核对原版资料。', source: '原始清单' } as const
+  const workRef = 'JW-help', directory = opened.find(row => row.store === store)!.directory
+  const states: string[] = [], committed = Promise.withResolvers<void>()
+  const resource = 'decision/' + h.current().decisionId
+  const native = controlledNative(async turn => {
+    if (mode !== 'overlapping read') return
+    // The host authorizes a parallel read first. Its invocation reaches the owner after the help decision.
+    const read = async () => {
+      await turn.authorize('orchestrator_read')
+      await committed.promise
+      return native.api().tool(turn.sessionId, 'orchestrator_read', { resource }, new AbortController().signal, turn.policy.assignmentId)
+    }
+    const [decision, result] = await Promise.all([read(), turn.tool('orchestrator_resolve_help', args).finally(committed.resolve)])
+    expect(result).toMatchObject({ request_id: id })
+    expect(states).toEqual(['decided'])
+    expect(decision).toMatchObject({ ticket_id: h.current().id })
+    await expect(turn.tool('orchestrator_read', { resource })).resolves.toEqual(decision)
+    await expect(turn.tool('orchestrator_resolve_help', args)).rejects.toThrow('这次请求已失效。')
+    await expect(native.api().tool(turn.sessionId, 'orchestrator_read', { resource }, new AbortController().signal,
+      'router-request:0')).rejects.toThrow('之前的请求')
+    native.emit({ kind: 'event', sessionId: turn.sessionId, event: { type: 'turn/end', seq: SessionSeq(5), time: Date.now(),
+      data: { turn: 1, reason: { kind: 'completed' } } } })
+    await expect(turn.authorize('orchestrator_read')).rejects.toThrow('这次请求已失效。')
+  })
+  function open() {
+    const lifetime = new AbortController(), board = new HealthBoard(), router = new ScopedRouter(store, 'parent', engine.router)
+    const context = new Context(), prompts = new Prompts(store, () => 100_000, () => [], () => false)
+    const effects = new Effects(store, board)
+    const sessions: Sessions = new Sessions({ context, store, prompts, effects, masterDirectory: directory,
+      native: native.native.sessions, masterId: 'router', health: board.claim('models'), lifetime: lifetime.signal, closing: () => false,
+      scoped: { store, router, work: () => ({ workRef, task: { text: 'Verify the candidate' } }),
+        candidate: trigger => engine.candidate(trigger), delivered: evalId => engine.candidateDelivered(evalId) },
+      retryReview: vi.fn(), router: () => engine.router, environment: () => [],
+      tools: agent => mainTools({ store, sessions, engine, context, prompts, resources: { store },
+        resolveHelp: async (input: typeof args) => {
+          const result = await h.proxy.resolveHelp(input)
+          if (mode === 'overlapping read') {
+            // The owner has saved its answer, but only resolve_help may commit the scoped decision.
+            await expect(native.deliveries[0]!.tool('orchestrator_read', { resource })).resolves.toMatchObject({ ticket_id: h.current().id })
+            expect(router.lookup(id)?.state).toBe('active')
+          }
+          sessions.resumeRouter() // An unrelated business pass before the tool returns.
+          return result
+        },
+        requestPass: () => {
+          states.push(router.lookup(id)!.state)
+          sessions.resumeRouter()
+          committed.resolve()
+        },
+      } as unknown as MainToolsHost, agent) })
+    sessions.install()
+    return { sessions, router, effects, close: async () => { lifetime.abort(); await sessions.drainRouter(); sessions.dispose() } }
+  }
+  let app = open()
+  try {
+    await app.sessions.prompt('router', id, card, 'steer')
+    await native.idle()
+    const turn = native.deliveries[0]!
+    expect(native.errors).toEqual([])
+    expect(app.router.lookup(id)?.state).toBe(mode === 'overlapping read' ? 'decided' : 'active')
+    if (mode === 'retry' || mode === 'incomplete history') {
+      await app.close()
+      const row = app.router.lookup(id)!, time = Date.now() - 60_000
+      const failure = { sessionId: row.sessionId, routerRequestSeq: row.routerRequestSeq, requestId: id, turn: 1,
+        code: 'PROVIDER' as const, at: new Date(time).toISOString(), model: 'available' }
+      expect(engine.router.failed(failure, check => check === id)).toBe(1)
+      const saved = store.get('router:envelope:' + id) as { work: Parameters<ScopedRouter['failed']>[0] }
+      app.router.failed(saved.work, row, failure.code)
+      h.restart()
+      const history: SessionEvent[] = [
+        { type: 'turn/start', seq: SessionSeq(1), time, data: { turn: 1 } },
+        { type: 'user/message', seq: SessionSeq(2), time, surfaceOp: 'append', data: { id: messageId(turn.requestId),
+          role: 'user', source: { kind: 'dsh-superagent', form: 'relay' }, content: [] } },
+      ]
+      if (mode === 'retry') history.push({ type: 'turn/end', seq: SessionSeq(3), time, data: { turn: 1,
+        reason: { kind: 'error', error: { code: 'PROVIDER', message: 'Unavailable' } } } })
+      native.native.sessions.inspect = async sessionId => sessionId === row.sessionId ? history : []
+      app = open()
+      expect(engine.router.eligible(engine.router.pending()[0]!.target, 'available')).toBe(true)
+      await app.sessions.ensureRouters(directory)
+      app.sessions.resumeRouter()
+      const relay = 'router-retry:' + id + ':1:request:' + row.routerRequestSeq
+      expect(app.effects.pending('help', relay)).toBe(mode === 'retry')
+      await expect(async () => native.api().authorize(turn.sessionId, 'request')).rejects.toThrow('这次请求已失效。')
+      expect(native.deliveries).toHaveLength(1)
+      return
+    }
+    if (mode === 'overlapping read') {
+      await expect(turn.authorize('orchestrator_read')).rejects.toThrow('这次请求已失效。')
+      await expect(native.api().tool(turn.sessionId, 'orchestrator_read', { resource }, new AbortController().signal,
+        turn.policy.assignmentId)).rejects.toThrow('这次请求已失效。')
+    } else if (mode !== 'reentrant') {
+      await app.close()
+      // A crash between the help owner's durable decision and the scoped receipt.
+      if (mode === 'quarantined') app.router.quarantine(app.router.lookup(id)!)
+      else await h.proxy.resolveHelp(args)
+      h.restart()
+      if (mode === 'paused') store.saveSettings({ ...store.settings(), paused: true })
+      app = open()
+      if (mode !== 'restart') await app.sessions.ensureRouters(directory)
+      if (mode === 'paused') {
+        await expect(async () => native.api().authorize(turn.sessionId, 'request')).rejects.toThrow('任务已暂停')
+        store.saveSettings({ ...store.settings(), paused: false })
+      }
+      if (mode === 'quarantined') {
+        expect(app.router.lookup(id)?.state).toBe('quarantined')
+        await expect(async () => native.api().authorize(turn.sessionId, 'request')).rejects.toThrow('这次请求已失效。')
+        await expect(async () => { await native.api().policy(turn.sessionId, false) }).rejects.toThrow('这次请求已失效。')
+        expect(native.deliveries).toHaveLength(1)
+        return
+      }
+    } else {
+      await expect(turn.tool('orchestrator_resolve_help', args)).resolves.toMatchObject({ request_id: id })
+      expect(states).toEqual(['decided'])
+    }
+    app.sessions.resumeRouter()
+    app.sessions.resumeRouter()
+    expect(app.router.lookup(id)).toMatchObject({ state: 'decided', decision: { summary: args.summary, outcome: 'deferred' } })
+    expect(pendingRouterRequests(store)).toEqual([])
+    expect(app.router.decisionLedger.forWork(workRef)).toHaveLength(1)
+    expect(native.deliveries).toHaveLength(1)
+    expect(await native.api().policy(turn.sessionId, false)).toMatchObject({ sessionId: turn.sessionId })
+    await native.api().authorize(turn.sessionId, 'request')
+    await expect(turn.tool('orchestrator_resolve_help', args)).rejects.toThrow('这次请求已失效。')
+    expect(engine.router.help!.pending()).toEqual([])
+    expect(h.proxy.committedHelp(args)?.request_id).toBe(id)
+    expect(native.errors).toEqual([])
+  } finally { await app.close() }
+})
 
 const delegatedFixture = () => fixture(2, undefined, undefined, true)
 async function forwardedHelp() {

@@ -2104,33 +2104,39 @@ class ProjectRepositories {
   key(...ids) { return this.store.projectKey(activityHash(ids)); }
   accountKey(orgId, slug) { return JSON.stringify([orgId, slug.toLowerCase()]); }
   accountFor(orgId, slug, repoId) {
+    return this.#accountSelection(orgId, slug, repoId)?.credentialId;
+  }
+  #accountSelection(orgId, slug, repoId) {
     const key = this.accountKey(orgId, slug);
-    if (this.accounts.has(key) || orgId == null) return this.accounts.get(key);
+    if (this.accounts.has(key) || orgId == null) return { credentialId: this.accounts.get(key) };
     if (this.connections.has(key) && !this.unbound.has(key)) return;
     const owners = new Map(this.owners.map(owner => [owner.instanceId, owner]));
     if (owners.get(orgId)?.parent) {
       const tree = this.owners.map(({ instanceId: id, parent }) => ({ id, parent }));
       const accessible = this.registry.resolveEffectiveOrgRepos(orgId, tree)
         .filter(repo => repo.slug.toLowerCase() === slug.toLowerCase() && (!repoId || repo.repoId === repoId));
-      // Only a reader of the same repository may borrow the nearest direct
-      // ancestor's account. Never fall through a failed account selection.
-      if (accessible.length === 1 && accessible[0].repoAccessRole === 'read-verify') {
+      // A writable checkout may borrow read access to this exact repository.
+      // Never persist that choice as a shared writer or bypass a failed login.
+      if (accessible.length === 1 && (accessible[0].repoAccessRole === 'read-verify' ||
+          repoId && accessible[0].repoAccessRole === 'branch-write')) {
         const target = accessible[0].repoId;
         for (let parent = owners.get(orgId).parent; parent; parent = owners.get(parent)?.parent) {
           if (!this.registry.resolveEffectiveOrgRepos(parent, tree).some(repo => repo.repoId === target)) return;
           const ancestor = this.accountKey(parent, slug);
           if (this.accounts.has(ancestor) || this.connections.has(ancestor) && !this.unbound.has(ancestor))
-            return this.accounts.get(ancestor);
+            return { credentialId: this.accounts.get(ancestor), inherited: true };
         }
       }
     }
-    if (!this.connections.has(key)) return this.accounts.get(this.accountKey(null, slug));
+    if (!this.connections.has(key)) return { credentialId: this.accounts.get(this.accountKey(null, slug)) };
   }
   registryFor(orgId) {
     const registry = this.registry;
     const select = repo => {
       if (!repo || !this.stamp(this.key('repository', repo.repoId))) return repo;
-      return { ...repo, credentialId: this.accountFor(orgId, repo.slug, repo.repoId) ?? null };
+      const account = this.#accountSelection(orgId, repo.slug, repo.repoId);
+      return { ...repo, credentialId: account?.credentialId ?? null,
+        ...(account?.inherited && { repoAccessRole: 'read-verify' }) };
     };
     return Object.assign(Object.create(registry), {
       getProjectRepository: id => select(registry.getProjectRepository(id)),

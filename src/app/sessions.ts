@@ -7,14 +7,14 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { dirname } from 'node:path'
 import { z } from 'zod'
-import { key, latestAssignment, liveTicket, reasonText, type Engine, type Ticket, type Trigger } from '../core/index.ts'
+import { key, latestAssignment, liveTicket, reasonText, type Engine, type Reply, type Ticket, type Trigger } from '../core/index.ts'
 import { assignmentRequestId, mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import { Later, type Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { modelName, RouterTurn, runScopedRouterTurn, type RouterTurnHost } from './router-turn.ts'
-import { pendingRouterRequests, type RouterDecision, type RouterWork, type ScopedRouter, type ScopedRouterRequest } from './scoped-router.ts'
+import { departmentEvidence, pendingRouterRequests, type RouterDecision, type RouterWork, type ScopedRouter, type ScopedRouterRequest } from './scoped-router.ts'
 import { legacyBlockedRelayId } from './notices.ts'
 import { retryRelay, type RouterRecovery, type RouterRetry, type RouterTurnFailure } from '../core/router-recovery.ts'
 import { RetryHealth } from './retry-health.ts'
@@ -73,6 +73,10 @@ interface RouterBinding {
   envelope: RouterEnvelope
   request: ScopedRouterRequest
 }
+interface RouterCommand extends RouterBinding {
+  tool: string
+  requestPass?: () => void
+}
 interface RouterRun extends RouterBinding {
   mode: 'run' | 'watch'
   finish: (result: Awaited<ReturnType<RouterTurnHost['run']>>) => void
@@ -83,6 +87,8 @@ interface RouterSession {
   id: string
   tracker: RouterTurn
   inbox: RouterInbox
+  /** Only a prompt bound before the decision can continue in this native turn. */
+  boundRevision?: number
   failure?: RouterTurnFailure['code']
 }
 // The effect is acknowledged on transport acceptance. Keep its exact bytes for crash recovery
@@ -365,7 +371,7 @@ export class Sessions {
   private readonly routerRuns = new Map<string, RouterRun>()
   private readonly routerSessions = new Map<number, RouterSession>()
   private readonly routerDrives = new Map<string, { delivery: Promise<void>; done: Promise<void> }>()
-  private readonly routerCommand = new AsyncLocalStorage<RouterBinding & { tool: string }>()
+  private readonly routerCommand = new AsyncLocalStorage<RouterCommand>()
   private readonly agentDelivery?: AgentDelivery
   private nativeDispose?: () => void
   private streamDispose?: () => void
@@ -461,7 +467,7 @@ export class Sessions {
         policy: (id, bind, queueRequestId) => this.nativePolicy(id, bind, queueRequestId),
         operationPolicy: id => this.nativeAuthority(id, this.ticketForId(id)),
         authorize: (id, operation, tool, file, invocationAssignment) => {
-          this.authorizeNative(id, operation, tool)
+          this.authorizeNative(id, operation, tool, invocationAssignment)
           if (operation === 'tool' && tool && !file && WORK_TOOLS.includes(tool)) {
             const ticket = this.ticketForId(id)
             if (ticket) return this.host.checkWorkerOperation?.(ticket, tool, invocationAssignment)
@@ -555,23 +561,57 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
-  /** Attach pending turns and failed relays to their actual event journals before the first business pass. */
+  /** Reconcile durable decisions before asking the native host to authorize journal attachment. */
   async ensureRouters(cwd: string): Promise<void> {
     const { scoped, masterId, native } = this.host
+    this.resumeScopedRouter('restore')
     const ids = new Set(this.activeRouterSessions())
+    const failed = new Map<string, number>()
     let master = !!native?.recoverRouterDelivery || !!native?.current(masterId)
     if (scoped) {
       for (const { failure, target } of this.host.router().pending()) {
         const id = 'sessionId' in failure && typeof failure.sessionId === 'string' ? failure.sessionId
           : target.kind === 'department' && scoped.router.lookup(target.id)?.sessionId
-        if (id && this.routerBinding(id)?.request.routerRequestSeq === this.retrySequence(target)) ids.add(id)
-        else master = true
+        const seq = this.retrySequence(target)
+        if (id && seq !== undefined && this.routerBinding(id)?.request.routerRequestSeq === seq) {
+          ids.add(id)
+          failed.set(id, target.turn)
+        } else master = true
       }
     }
     if (master || !ids.size) await this.ensure(masterId, cwd, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of ids) {
-      if (this.routerBinding(id)) await this.ensure(id, cwd, '任务分派', 'orchestrator')
+      const binding = this.routerBinding(id)
+      if (!binding || !scoped) continue
+      if (scoped.router.isActive(binding.request)) {
+        if (!this.routerPaused()) await this.ensure(id, cwd, '任务分派', 'orchestrator')
+      } else if (failed.has(id) && scoped.router.lookup(binding.request.requestId)?.state === 'failed') {
+        await this.restoreFailedRouter(binding, failed.get(id)!)
+      }
     }
+  }
+  /** A failed request cannot authorize ensure(). Only replay a fully consumed, idle journal for retry accounting. */
+  private async restoreFailedRouter(binding: RouterBinding, turn: number) {
+    const { sessionId, routerRequestSeq, nativeRequestId } = binding.request, { native } = this.host
+    if (!native || native.current(sessionId)?.status !== 'idle' || this.routerSessions.has(routerRequestSeq)) return
+    const events = await native.inspect(sessionId)
+    // Never replace a newer live observation with the result of the asynchronous read.
+    if (this.routerSessions.has(routerRequestSeq) || native.current(sessionId)?.status !== 'idle' ||
+      this.routerBinding(sessionId)?.request.routerRequestSeq !== routerRequestSeq || this.host.lifetime.aborted) return
+    const inbox = new RestoredRouterInbox([], false)
+    let consumed = false, current: number | undefined, seq = -1
+    for (const event of events) {
+      if (!Number.isSafeInteger(event.seq) || event.seq <= seq) return
+      seq = event.seq
+      inbox.observe(event)
+      if (event.type === 'turn/start') { current = event.data.turn; consumed = false }
+      if (event.type === 'turn/end') current = undefined
+      if (event.type === 'user/message' && current === turn && event.data.id === messageId(nativeRequestId) &&
+        event.data.role === 'user' && event.data.source.kind === 'dsh-superagent' && event.data.source.form === 'relay') consumed = true
+    }
+    if (!consumed || !inbox.drained) return
+    this.scopedSession(binding).inbox = 'clear'
+    this.restoreScopedSession(binding, events, true)
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent | NativeSession> {
@@ -617,6 +657,10 @@ export class Sessions {
       const ids = new Set([this.host.masterId, ...Array.from(this.routerSessions.values(), session => session.id)])
       for (const sessionId of ids) {
         if (!this.host.native.current(sessionId)) continue
+        if (sessionId !== this.host.masterId) {
+          const binding = this.routerBinding(sessionId)
+          if (!binding || !this.host.scoped?.router.isActive(binding.request) || this.routerPaused()) continue
+        }
         await this.host.native.ensure({ sessionId, cwd: this.host.masterDirectory ?? '',
           title: sessionId === this.host.masterId ? 'dsh-superagent orchestrator' : '任务分派', role: 'orchestrator', model })
       }
@@ -856,6 +900,7 @@ export class Sessions {
     if (!basis) return
     const assignment = ticket && latestAssignment(ticket)
     const review = (kind === 'review' || kind === 'department') && assignment?.resultReviews?.find(item => item.id === card.review_id)
+    if (kind === 'review' && review && assignment && departmentEvidence(assignment, review)) return null
     const planStep = review && ticket && assignment ? scoped.router.planStep(basis.workRef, ticket, assignment, review) : undefined
     if (planStep) text = JSON.stringify({ ...card, nextStage: planStep.stage, planEvidenceId: planStep.planEvidenceId,
       planAuthors: planStep.authors, reviewerInstanceId: planStep.reviewerInstanceId, reviewDecisionId: planStep.reviewDecisionId,
@@ -895,20 +940,40 @@ export class Sessions {
     await Promise.allSettled([...this.routerDrives.values()].map(run => run.done))
   }
 
-  private authorizeRouter(envelope: RouterEnvelope, request?: ScopedRouterRequest, tool?: string): void {
+  private routerPaused() {
+    const { scoped } = this.host
+    return this.host.closing() || this.host.lifetime.aborted || this.host.executionHeld?.() || scoped?.active?.() === false ||
+      scoped?.store.settings().paused
+  }
+  /** Only a continuation for the accepted result may reuse the original turn's prompt revision. */
+  private authorizeRouter(envelope: RouterEnvelope, request?: ScopedRouterRequest,
+    access?: 'read' | 'bind' | { tool: string }): number | undefined {
     const scoped = this.host.scoped!, { triggerId, kind, ownerId, work } = envelope
-    if (this.host.closing() || this.host.lifetime.aborted || this.host.executionHeld?.() || scoped.active?.() === false ||
-      scoped.store.settings().paused) throw new Later('任务已暂停，请稍后再试。')
+    if (this.routerPaused()) throw new Later('任务已暂停，请稍后再试。')
     const trigger = scoped.store.triggers.get(triggerId)
     const ticket = work.ticketId ? this.host.store.tickets.get(work.ticketId) : undefined
     if (!trigger || scoped.work(trigger, ticket)?.workRef !== work.workRef) throw new Error('请求与原任务不符。')
+    const tool = typeof access === 'object' ? access.tool : undefined
+    const session = request && this.routerSessions.get(request.routerRequestSeq)
+    const running = session?.boundRevision !== undefined && session.id === request?.sessionId &&
+      this.host.native?.current(session.id)?.status === 'running'
     if (request && !scoped.router.isActive(request)) {
-      // A continuation can already have created another assignment. The Engine reads the original
-      // review by its exact triple and compares the decision before considering any new dispatch.
-      const saved = scoped.router.currentDecision(request)
-      if (kind === 'review' && ticket?.origin.triggerId === trigger.id && saved?.kind === 'review' &&
-        saved.id === this.routerDecision({ envelope, request })?.id &&
-        (tool === 'orchestrator_result_review' || tool === 'orchestrator_reply' && saved.outcome === 'accepted')) return
+      const row = scoped.router.decidedRequest(request), saved = row?.decision
+      if (!saved) throw new Error('这次请求已失效。')
+      if (access === 'read') return
+      if (tool === 'orchestrator_read' && running) return
+      if (kind !== 'review' || ticket?.origin.triggerId !== trigger.id || saved.kind !== 'review')
+        throw new Error('这次请求已失效。')
+      const proof = this.routerDecision({ envelope, request })
+      if (!proof || saved.id !== proof.id || saved.outcome !== proof.outcome || saved.evidenceRef !== proof.evidenceRef)
+        throw new Error('这次请求已失效。')
+      // Replaying an exact judgement is a read, even if the continuation already created a new assignment.
+      if (tool === 'orchestrator_result_review') return
+      if (running && saved.outcome === 'accepted' && !row.resultReplyId && !ticket.cancellation &&
+        latestAssignment(ticket)?.id === work.assignmentId && (trigger.channel || ticket.channels.length)) {
+        if (tool === 'orchestrator_reply') return
+        if (access === 'bind') return session.boundRevision
+      }
       throw new Error('这次请求已失效。')
     }
     if (kind === 'candidate') {
@@ -924,21 +989,41 @@ export class Sessions {
     const router = this.host.router()
     if (kind === 'review') {
       const review = assignment.resultReviews?.at(-1)
-      if (!review || review.id !== ownerId || review.decision || !router.matchesReview(ticket, assignment, review))
+      if (!review || review.id !== ownerId || review.decision || departmentEvidence(assignment, review) ||
+        !router.matchesReview(ticket, assignment, review))
         throw new Error('核对结果已经变化，请重新查看。')
-    } else if (!router[kind]?.pending().some(item => item.id === ownerId && item.ticketId === ticket.id && item.assignmentId === assignment.id))
+    } else if (!router[kind]?.pending().some(item => item.id === ownerId && item.ticketId === ticket.id && item.assignmentId === assignment.id)) {
+      // ParentHelp persists before the resolving tool returns. A parallel read can land in this gap.
+      if (kind === 'help' && request && running && tool === 'orchestrator_read' && this.routerDecision({ envelope, request })) return
       throw new Error('这次协助请求已经结束。')
+    }
   }
 
   /** Recheck the bound request after asynchronous target selection, before the Engine writes anything. */
   checkRouterCommand(): void {
     const binding = this.routerCommand.getStore()
-    if (binding) this.authorizeRouter(binding.envelope, binding.request, binding.tool)
+    if (binding) this.authorizeRouter(binding.envelope, binding.request, binding)
+  }
+  /** Help commits in its own transaction. Schedule the pass only after this command's scoped decision. */
+  requestPassAfterDecision(requestPass: () => void): void {
+    const command = this.routerCommand.getStore()
+    if (command) command.requestPass = requestPass
+    else this.host.store.afterCommit(requestPass)
+  }
+  /** The original reply command queues synchronously. Sending still happens outside the transaction. */
+  queueRouterReply(enqueue: () => Reply): Reply {
+    const command = this.routerCommand.getStore()
+    if (!command || command.envelope.kind !== 'review' || this.host.scoped!.router.isActive(command.request)) return enqueue()
+    this.checkRouterCommand()
+    return this.host.scoped!.router.queueResultReply(command.request, enqueue)
   }
   applyRouterCommand<T>(apply: () => T): T {
     const binding = this.routerCommand.getStore()
     if (!binding) return apply()
     const { store, router } = this.host.scoped!
+    // Several stops for one follow-up share the outer synchronous dispatch and its authorization.
+    if (binding.tool === 'orchestrator_route' && router.ownsDispatch(binding.envelope.work.workRef, binding.envelope.ownerId) &&
+      router.isActive(binding.request)) return apply()
     return store.atomic(() => {
       this.checkRouterCommand()
       const value = binding.envelope.kind === 'candidate'
@@ -958,7 +1043,7 @@ export class Sessions {
       if (run?.request.routerRequestSeq === request.routerRequestSeq) run.finish({ state: 'decided', decision: saved })
     })
   }
-  /** Only a persisted Engine command for this exact evaluation or review is proof of success. */
+  /** Only the original owner's persisted decision is proof of success. */
   private routerDecision({ request, envelope }: RouterBinding): RouterDecision | undefined {
     const scoped = this.host.scoped!
     const { kind, ownerId, work, reviewId, triggerId } = envelope
@@ -975,7 +1060,13 @@ export class Sessions {
     }
     const ticket = work.ticketId && scoped.store.tickets.get(work.ticketId)
     const assignment = ticket ? ticket.assignments.find(item => item.id === work.assignmentId) : undefined
-    const review = assignment?.resultReviews?.find(item => item.id === reviewId)
+    if (!ticket || ticket.origin.triggerId !== triggerId || !assignment) return
+    if (kind === 'help') {
+      const { retry } = envelope
+      if (retry ? retry.kind !== 'help' || retry.id !== ownerId || work.requestId !== retryId(retry) : work.requestId !== ownerId) return
+      return scoped.router.helpDecision(work, ownerId)
+    }
+    const review = assignment.resultReviews?.find(item => item.id === reviewId)
     const decision = review?.decision
     if (!decision) return
     const targets = decision.kind === 'continue' ? decision.targetInstanceIds ?? (decision.targetInstanceId ? [decision.targetInstanceId] : undefined) : undefined
@@ -1016,12 +1107,19 @@ export class Sessions {
   private supersedeDepartmentOffer({ kind, work, ownerId, reviewId }: RouterEnvelope): void {
     if (kind !== 'department') return
     const { router, store } = this.host.scoped!
-    const current = this.host.router().department?.pending().find(todo => todo.id === ownerId)
-    const old = current?.previousId && router.lookup(current.previousId)
+    const offers = this.host.router().department?.pending()
+    const current = offers?.find(todo => todo.id === ownerId && todo.ticketId === work.ticketId && todo.assignmentId === work.assignmentId)
+    if (!current) return
+    // A catalog change gives the replacement offer a new signature. Only retire the idle, obsolete
+    // offer for this same assignment and review, never another pending decision or a recovery relay.
+    const pending = pendingRouterRequests(store).find(row => row.instanceId === router.instanceId && row.workRef === work.workRef)
+    if (!pending || pending.requestId === work.requestId) return
+    const old = router.lookup(pending.requestId)
     if (!old || old.state !== 'active' || old.workRef !== work.workRef || old.ticketId !== work.ticketId ||
       old.assignmentId !== work.assignmentId || !this.canReofferDepartment(old.requestId)) return
     const previous = store.get(routerEnvelopes(old.requestId))
-    if (previous?.kind !== 'department' || previous.reviewId !== reviewId) return
+    if (previous?.kind !== 'department' || previous.reviewId !== reviewId || previous.retry ||
+      offers?.some(todo => todo.id === previous.ownerId)) return
     store.atomic(() => {
       router.failed(previous.work, old, 'INTERRUPTED')
       store.afterCommit(() => {
@@ -1185,9 +1283,9 @@ export class Sessions {
     return delivery.promise
   }
 
-  private resumeScopedRouter(): void {
+  private resumeScopedRouter(mode: 'restore' | 'resume' = 'resume'): void {
     const scoped = this.host.scoped
-    if (!scoped || this.host.closing() || this.host.executionHeld?.() || scoped.active?.() === false || scoped.store.settings().paused) return
+    if (!scoped || this.routerPaused()) return
     const requests = pendingRouterRequests(scoped.store)
     // A completed turn need not retain its full card and message history in memory. Keep its
     // durable binding for tool replays and retain the model and inbox for any unresolved failure.
@@ -1197,12 +1295,25 @@ export class Sessions {
         const sequence = this.retrySequence(target)
         if (sequence !== undefined) retain.add(sequence)
       }
-      for (const seq of this.routerSessions.keys()) if (!retain.has(seq)) this.routerSessions.delete(seq)
+      for (const [seq, session] of this.routerSessions) {
+        if (!retain.has(seq) && (session.boundRevision === undefined || this.host.native?.current(session.id)?.status !== 'running'))
+          this.routerSessions.delete(seq)
+      }
     }
     for (const item of requests) {
-      if (item.instanceId !== scoped.router.instanceId) continue
+      if (item.instanceId !== scoped.router.instanceId || this.routerDrives.has(item.requestId) ||
+        this.routerCommand.getStore()?.request.requestId === item.requestId) continue
       const envelope = scoped.store.get(routerEnvelopes(item.requestId))
-      if (!envelope || envelope.work.workRef !== item.workRef) continue
+      if (!envelope || envelope.work.workRef !== item.workRef || envelope.work.requestId !== item.requestId) continue
+      // After a restart the owner may already have committed, so its pending predicate no longer applies.
+      const row = scoped.router.lookup(item.requestId)
+      if (!row || row.sessionId !== item.sessionId || row.routerRequestSeq !== item.routerRequestSeq) continue
+      const request = scoped.router.request(envelope.work, row)
+      const decision = this.routerDecision({ envelope, request })
+      if (decision) {
+        if (scoped.router.begin(envelope.work).state === 'reconcile') scoped.router.reconciled(request, decision)
+        continue
+      }
       // A later Engine transition (for example an expired evaluation) fences the old request permanently.
       try { this.authorizeRouter(envelope) } catch (error) {
         if (!(error instanceof Later)) scoped.store.atomic(() => {
@@ -1212,7 +1323,7 @@ export class Sessions {
         })
         continue
       }
-      if (this.routerDrives.has(item.requestId)) continue
+      if (mode === 'restore') continue
       void this.driveRouter(envelope).catch(error => {
         if (!(error instanceof Later) && !this.host.lifetime.aborted) this.ctx.logger.warn('Router recovery: %s', String(error))
       })
@@ -1226,9 +1337,9 @@ export class Sessions {
     const scoped = this.host.scoped!
     if (assignmentId !== 'router-request:' + request.routerRequestSeq)
       throw new Error('该回复属于之前的请求。')
-    this.authorizeRouter(envelope, request, name)
+    this.authorizeRouter(envelope, request, { tool: name })
     const input = args as Record<string, unknown>
-    if (!scoped.router.isActive(request) && (input?.ticket_id !== work.ticketId ||
+    if (name !== 'orchestrator_read' && !scoped.router.isActive(request) && (input?.ticket_id !== work.ticketId ||
       (name === 'orchestrator_reply' ? input.purpose !== 'result' : input.assignment_id !== work.assignmentId || input.review_id !== reviewId)))
       throw new Error('只能核对这次任务的原决定。')
     const items = Array.isArray(input?.decisions) ? input.decisions : [input]
@@ -1272,17 +1383,20 @@ export class Sessions {
     }
     const run = this.routerRuns.get(request.sessionId)
     if (run?.request.routerRequestSeq === request.routerRequestSeq && scoped.router.isActive(request)) run.touch?.()
-    const result = await this.routerCommand.run({ ...binding, tool: name }, execute)
+    const command: RouterCommand = { ...binding, tool: name }
+    const result = await this.routerCommand.run(command, execute)
     if (scoped.router.isActive(request)) {
       if (run?.request.routerRequestSeq === request.routerRequestSeq) run.touch?.()
+      if (name === 'orchestrator_read') return result
       const decision = this.routerDecision(binding)
       if (decision) this.commitRouterDecision(binding, decision)
-      else if (['orchestrator_resolve_help', 'orchestrator_department_wait', 'orchestrator_department_defer'].includes(name)) {
+      else if (name === 'orchestrator_department_wait' || name === 'orchestrator_department_defer') {
         // These original command handlers return only after their own durable owner has committed the receipt.
         this.commitRouterDecision(binding, { id: key('router-receipt', work.requestId), kind: 'review', outcome: 'deferred',
           summary: typeof input.summary === 'string' && input.summary.trim() || '已记录协助请求的处理结果。' })
       }
     }
+    if (command.requestPass && scoped.router.currentDecision(request)) scoped.store.afterCommit(command.requestPass)
     return result
   }
   private ticketOf(agent: Agent): Ticket | undefined {
@@ -1295,12 +1409,20 @@ export class Sessions {
   private designOnly(ticket: Ticket): boolean {
     return ticket.mandate.basis.via !== 'delegation' && !!this.host.scoped?.router.awaitingDesign(ticket)
   }
-  private authorizeNative(sessionId: string, operation: 'request' | 'tool' | 'delivery', toolName?: string): void {
+  private authorizeNative(sessionId: string, operation: 'request' | 'tool' | 'delivery' | 'bind', toolName?: string,
+    invocationAssignment?: string): number | undefined {
     if (operation !== 'tool' && this.host.executionHeld?.()) throw new Later('Task execution is frozen for a pending Worker capability change')
     if (this.host.closing() || this.host.lifetime.aborted) throw new Error('Superagent is stopping')
     if (sessionId === this.host.masterId) return
     const binding = this.routerBinding(sessionId)
-    if (binding) return this.authorizeRouter(binding.envelope, binding.request, operation === 'tool' ? toolName : undefined)
+    if (binding) {
+      if (invocationAssignment !== undefined && invocationAssignment !== 'router-request:' + binding.request.routerRequestSeq)
+        throw new Error('这次请求已失效。')
+      const access = operation === 'bind' ? 'bind' : operation === 'request' && toolName === undefined ? 'read'
+        : operation === 'tool' && toolName ? { tool: toolName } : undefined
+      return this.authorizeRouter(binding.envelope, binding.request, access)
+    }
+    if (sessionId.startsWith('router/')) throw new Error('这次请求已失效。')
     const ticket = this.ticketForId(sessionId)
     if (!ticket) throw new Error('Session does not belong to this application')
     if (this.host.localTicket?.(ticket) === false) throw new Error('Ticket execution belongs to a child instance')
@@ -1344,18 +1466,21 @@ export class Sessions {
   }
   /** Uses the same original composition, skill text and version binding as the local DSH path. */
   nativePolicy(sessionId: string, bind: boolean, queueRequestId?: string): NativeSessionPolicy & { skillContext: SessionSkillContext } {
+    // The result reply reuses the existing prompt. It cannot bind a new revision or start a delivery.
+    const revision = bind ? this.authorizeNative(sessionId, 'bind') : undefined
+    const resultReply = revision !== undefined
+    if (!bind && sessionId.startsWith('router/')) this.authorizeNative(sessionId, 'request')
     const ticket = this.ticketForId(sessionId), authority = this.nativeAuthority(sessionId, ticket)
     const master = authority.role === 'orchestrator'
-    // Preview/recovery reads never admit work. Binding a real request still requires the current live owner.
-    if (bind) this.authorizeNative(sessionId, 'request')
-    const version = this.versionFor(sessionId, bind), settings = this.host.store.settings()
+    const version = revision === undefined ? this.versionFor(sessionId, bind) : this.host.prompts.version(revision)
+    const settings = this.host.store.settings()
     const selectedSkills = ticket && this.host.workerSkills ? [...this.host.workerSkills(ticket)].sort() : undefined
     const promptContext = this.promptContext(sessionId, version, ticket, selectedSkills)
     const composed = this.host.prompts.compose(version.config, authority.role, ticket ? this.host.environment(ticket) : undefined, promptContext)
     const prompt = bindRoleInstructions(composed, version.config, authority.role)
     const hideReply = master && this.host.routerCanReply?.() === false
     const tools = this.host.tools({ id: sessionId as SessionId }, ticket)
-      .filter(tool => !hideReply || tool.name !== 'orchestrator_reply').sort(byName)
+      .filter(tool => tool.name === 'orchestrator_reply' ? !hideReply : !resultReply).sort(byName)
     const skills = this.skillsFor(version, promptContext)
     const { roleSkill, repoRole, projectProfile } = promptContext
     const skillContext = { roleSkill, repoRole, ...(projectProfile && { projectId: projectProfile.projectId, repoId: projectProfile.repoId,
@@ -1375,11 +1500,13 @@ export class Sessions {
     const { instructions } = surface
     const assignment = ticket && latestAssignment(ticket)
     const launch = ticket && assignment && key(assignmentRequestId(ticket, assignment))
-    const request = bind && this.routerBinding(sessionId)?.request
+    const binding = bind && this.routerBinding(sessionId)
+    const request = binding && binding.request
+    if (binding && !resultReply) this.scopedSession(binding).boundRevision = version.revision
     const ticketEnv = ticket
       ? Object.fromEntries(this.host.environment(ticket).filter(v => v.owner === 'executor').map(v => [v.key, v.value]))
       : {}
-    return { ...authority, skillContext,
+    return { ...authority, skillContext, ...(resultReply && { allowedTools: [] }),
       // The original transport carries tool identity in assignmentId. The host separates it from Worker ownership.
       ...(request && { assignmentId: 'router-request:' + request.routerRequestSeq }),
       ...(ticket && assignment && {
@@ -1615,6 +1742,9 @@ export class Sessions {
       const binding = this.routerBinding(event.sessionId)
       if (!binding) return
       const session = this.scopedSession(binding), { tracker } = session
+      // The host may deliver turn/start after binding the prompt. Only a turn boundary that ends ownership expires it.
+      if (event.kind === 'disposed' || event.kind === 'restored' || event.kind === 'status' && (event.cancelled || event.status === 'idle') ||
+        event.kind === 'event' && event.event.type === 'turn/end') delete session.boundRevision
       if (event.kind === 'restored') {
         session.inbox = this.restoredRouterInbox(event)
         if (binding.envelope.kind === 'department') this.restoreDepartmentOffer(event, binding)

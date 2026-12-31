@@ -49,6 +49,11 @@ function roleSet(config) {
 }
 const hasRole = (config, role) => roleSet(config).includes(role);
 
+function policyMatters(store) {
+  const row = store?.settingReadOnly ? store.settingReadOnly('projects-matters') : store?.setting?.('projects-matters');
+  return row?.value?.matters;
+}
+
 function candidateBinding({ repoId, baseRef, baseSha, headSha, candidateTreeSha, acceptanceSpecDigest }) {
   return { repoId, baseRef, baseSha, headSha, candidateTreeSha, acceptanceSpecDigest };
 }
@@ -2214,8 +2219,9 @@ export class ProcessManager {
     if (method === 'resolveMatterProject') {
       const matterId = input?.matterId;
       if (typeof matterId !== 'string' || !matterId.trim()) return null;
-      const matters = this.workspaceRuntime?.store?.setting?.('projects-matters')?.value?.matters;
-      const matter = matters?.find(row => row.id === matterId) ?? await this.#management?.resolveMatterProject?.(matterId);
+      const store = this.workspaceRuntime?.store;
+      const selected = store?.matterRecord ? store.matterRecord(matterId) : policyMatters(store)?.find(row => row.id === matterId);
+      const matter = selected ?? await this.#management?.resolveMatterProject?.(matterId);
       const projectId = typeof matter === 'string' ? matter : matter?.projectId;
       return typeof projectId === 'string' && projectId && !projectId.startsWith('work:') ? { projectId } : null;
     }
@@ -2416,7 +2422,7 @@ export class ProcessManager {
     const material = hub?.materialScope?.(workRef);
     if (material?.projectKey && !material.projectKey.startsWith('work:')) projects.add(material.projectKey);
     if (matterIds.size) {
-      const matters = this.workspaceRuntime?.store?.setting?.('projects-matters')?.value?.matters;
+      const matters = policyMatters(this.workspaceRuntime?.store);
       for (const matterId of matterIds) {
         if (!matters && material?.matterId === matterId) continue;
         const matter = matters?.find(row => row.id === matterId);

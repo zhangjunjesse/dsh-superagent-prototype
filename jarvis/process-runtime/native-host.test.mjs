@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { available, nativeFixture } from './native-host-fixture.mjs';
 
 // Create fixtures under the physical temp directory on macOS. A /var alias in the
@@ -22,6 +23,58 @@ async function persistedInbox(f, id) {
   }
   return inbox;
 }
+
+test('native workspace prompts distinguish writable local slots from inherited read-only Git access', { skip: !available, timeout: 30000 }, async t => {
+  const f = await nativeFixture(t);
+  const { registerPromptWorkspace } = await import(pathToFileURL(join(f.modules, 'jarvis/process-runtime/native-host.mjs')));
+  const { WorkspaceAllocator } = await import('./slot-workspace-mount.mjs');
+  const { SharedTaskStore, RepoRegistry, ensureBareHub, gitRun, syncLocalRepo } = await import('../workspace-hub/index.mjs');
+  const hub = new SharedTaskStore({ dataRoot: join(f.directory, 'hub'), tmutil: false });
+  f.beforeClose(() => hub.close());
+  const allocator = new WorkspaceAllocator({ store: hub });
+  f.host.workspaceAllocator = allocator;
+  f.beforeClose(() => allocator.close());
+  const { instanceId, workspace } = f.config, projectId = 'superjarvis', repoId = 'code', parent = 'management';
+  const registry = new RepoRegistry(hub.db);
+  hub.repoRegistry = registry;
+  registry.upsertProjectRepository({ projectId, repoId, alias: repoId, slug: 'example/code' });
+  const policy = (orgId, repoAccessRole) => registry.setOrgRepoPolicy({ orgId, projectId, repoAccessRole });
+  policy(parent, 'branch-write');
+  policy(instanceId, 'branch-write');
+  // An inherited account narrows the remote view even when both departments allow local edits.
+  hub.repositories = { registryFor: () => ({
+    resolveEffectiveOrgRepos: (id, nodes) => registry.resolveEffectiveOrgRepos(id, nodes)
+      .map(repo => ({ ...repo, credentialId: 'parent-account', repoAccessRole: 'read-verify' })),
+  }) };
+  const config = Object.assign(f.config, { allowedParents: [parent], workerTools: ['read', 'edit'] });
+  f.beforeClose(registerPromptWorkspace({ ctx: f.ctx, workspaceAllocator: allocator, instances: new Map([
+    [parent, { config: { instanceId: parent, allowedParents: [] } }], [instanceId, { config, native: f.host }],
+  ]) }));
+  const userLocalPath = join(f.directory, 'upstream');
+  mkdirSync(userLocalPath);
+  await gitRun(userLocalPath, ['init', '-q', '-b', 'main']);
+  await gitRun(userLocalPath, ['-c', 'user.name=Tester', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'Initial']);
+  const hubDir = await ensureBareHub(hub.dataRoot, repoId);
+  const { headSha: commitSha } = await syncLocalRepo(hubDir, userLocalPath);
+  const prepare = (ticketId, writable) => f.host.dispatch('prepareTicketWorkspace', {
+    instanceId, ticketId, assignmentId: ticketId, ticketDir: join(workspace, ticketId), workRef: ticketId,
+    repositories: [{ repoId, alias: repoId, hubDir, commitSha, userLocalPath, writable, skipInstall: true,
+      remoteRole: 'read-verify', userOriginGrant: 'read-verify', birthRepoGrant: 'read-verify' }],
+  }, AbortSignal.timeout(15000));
+  const readOnly = [{ projectId, repoId, repoRole: 'read-verify' }];
+  assert.deepEqual((await prepare('review', false)).repoScopes, readOnly);
+  assert.deepEqual((await prepare('develop', true)).repoScopes, [{ projectId, repoId, repoRole: 'branch-write' }]);
+  assert.deepEqual(hub.workRepoGrant('develop', repoId, 'develop'),
+    { role: 'read-verify', allowPush: false, allowedActions: [], draftOnly: false });
+  config.workerTools = ['read'];
+  assert.deepEqual((await prepare('develop', true)).repoScopes, readOnly);
+  config.workerTools = ['read', 'write'];
+  policy(parent, 'read-verify');
+  assert.deepEqual((await prepare('develop', true)).repoScopes, readOnly);
+  policy(parent, 'branch-write');
+  policy(instanceId, 'read-verify');
+  assert.deepEqual((await prepare('develop', true)).repoScopes, readOnly);
+});
 
 test('stopping a native lifecycle fences execution immediately while cancellation, history and flush remain usable', { skip: !available, timeout: 12000 }, async t => {
   const f = await nativeFixture(t); await f.ensure();
@@ -1195,12 +1248,224 @@ test('a resumed Worker keeps the current instruction but drops stale updates eve
   assert.doesNotMatch(messages, /OLD_HOST_RULES|MISSING_HOST_FILE/);
 });
 
+const reviewIds = { ticket_id: 'ticket', assignment_id: 'assignment', review_id: 'review' };
+const reviewReceipt = { reply_channel: true, ticket: { ticket_id: 'ticket', reply_channel: true } };
+const acceptReview = ['orchestrator_result_review', { ...reviewIds, decision: { kind: 'accept', summary: '已核对' } }, reviewReceipt];
+const resultReply = ['orchestrator_reply', { ticket_id: 'ticket', purpose: 'result', text: '已完成' }, { status: 'sent' }];
+const help = ['orchestrator_resolve_help', { request_id: 'help', action: 'unavailable', summary: '缺少资料' },
+  { request_id: 'help', action: 'unavailable', failure: '缺少资料' }];
+const ignore = { trigger_id: 'trigger', kind: 'ignore', reason: '重复消息' };
+const route = ['orchestrator_route', { decisions: [ignore] }, { results: [{ ...ignore, decision: 'ignore' }] }];
+
+// Drive the installed DSH loop, including the native delivery and tool IPC.
+// The owner permits reads after a decision, but rejects a new prompt binding.
+async function routerTurns(t, sessionId = 'router/native-fixture/work/e1') {
+  let sequence = 0, committed, expired, responses, commitCall, slowCall, release, replaceRequest;
+  const f = await nativeFixture(t, { role: 'orchestrator', local: [], inherited: [], allowedTools: [],
+    businessTool: async (id, name, args, _signal, assignment) => {
+      const call = slowCall ? responses.splice(responses.findIndex(item => item[0] === name), 1)[0] : responses.shift();
+      assert.equal(id, sessionId);
+      assert.equal(name, call[0]);
+      assert.deepEqual(args, call[1]);
+      if (sessionId.startsWith('router/')) assert.equal(assignment, 'router-request:' + sequence);
+      if (name === slowCall) await release.promise;
+      if (call[2] instanceof Error) throw call[2];
+      if (replaceRequest) Object.assign(f.host.binding(id).policy, replaceRequest);
+      if (call === commitCall) committed = true;
+      return call[2];
+    } });
+  const policy = f.transport.callbacks.policy;
+  f.transport.callbacks.policy = (id, bind, ...rest) => {
+    if (bind && committed) {
+      expired++;
+      throw new Error('这次请求已失效。');
+    }
+    return policy(id, bind, ...rest);
+  };
+  return async (steps, terminal, { blockResult, commit, slow, replace } = {}) => {
+    const requestId = 'native-' + ++sequence;
+    const calls = steps.flat(), label = calls.map(([name]) => name).join(' → ');
+    responses = [...calls];
+    replaceRequest = replace;
+    commitCall = terminal ? commit ?? calls.at(-1) : undefined;
+    committed = false;
+    expired = 0;
+    const tools = [...new Set(calls.map(([name]) => name))].map(name => ({
+      name, description: name, parameters: { type: 'object', additionalProperties: true },
+    }));
+    f.setPolicy({ sessionId, tools, ...(sessionId.startsWith('router/') && {
+      routerRequestSeq: sequence, routerRequestId: 'request-' + sequence, routerNativeRequestId: requestId,
+    }) });
+    if (sequence === 1) await f.ensure();
+    const agent = f.ctx.agents.get(sessionId);
+    const before = f.modelCalls.length, start = agent.session.snapshotEvents().length;
+    f.setResponder(async function* () {
+      const batch = steps[f.modelCalls.length - before - 1];
+      if (!batch) {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: 'Done' };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done' } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      for (const [index, [name, args]] of batch.entries()) {
+        const id = crypto.randomUUID(), raw = JSON.stringify(args);
+        yield { type: 'block-start', index, blockType: 'tool-call' };
+        yield { type: 'tool-call-delta', index, id, name, argumentsDelta: raw };
+        yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: raw } };
+      }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+    });
+    // A native post-execution check can still refuse a successful owner result.
+    const unblock = blockResult && agent.ctx.on('tools/post-execute', async (execution, _result, next) =>
+      execution.name === blockResult ? { kind: 'block', feedback: [{ type: 'text', text: '拒绝返回结果' }] } : next());
+    // Business tools normally run exclusively. Exercise the real parallel pool
+    // too, with one owner call held until the other tool body has finished.
+    slowCall = slow;
+    let mode, observe;
+    if (slow) {
+      release = Promise.withResolvers();
+      mode = t.mock.method(f.toolsModule.ToolRuntime.prototype, 'executionMode', () => ({ kind: 'parallel' }));
+      observe = agent.ctx.on('tools/execute', async (execution, next) => {
+        const result = await next();
+        if (execution.name !== slow) release.resolve();
+        return result;
+      });
+    }
+    try {
+      await f.transport.sessions.deliver({ sessionId, requestId, text: label, mode: 'steer' });
+      await agent.whenIdle();
+    } finally { unblock?.(); observe?.(); mode?.mock.restore(); }
+    const events = agent.session.snapshotEvents().slice(start);
+    assert.equal(expired, 0, label + ' attempted a post-commit prompt');
+    assert.deepEqual(f.errors, [], label);
+    assert.deepEqual(responses, [], label);
+    assert.deepEqual(events.filter(e => e.type === 'tool/result').map(e => e.data.message.isError),
+      calls.map(call => blockResult === call[0] || call[2] instanceof Error), label);
+    assert.ok(events.findLastIndex(e => e.type === 'tool/result') < events.findLastIndex(e => e.type === 'turn/end'), label);
+    assert.equal(events.findLast(e => e.type === 'turn/end')?.data.reason.kind, 'completed', label);
+    assert.equal(f.modelCalls.length - before, steps.length + (terminal ? 0 : 1), label);
+  };
+}
+
+test('native router ends committed decisions without another preStep or expired request', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  const wait = { id: 'wait', ticketId: 'ticket', assignmentId: 'assignment', reviewId: 'review' };
+  for (const call of [help, route,
+    ['orchestrator_resolve_help', { request_id: 'help', action: 'delegate', target_instance_id: 'dev', summary: '补充资料' },
+      { request_id: 'help', action: 'source', command_id: 'material-policy' }],
+    ['orchestrator_route', { decisions: [{ trigger_id: 'trigger', kind: 'attach', ticket_id: 'ticket' }] },
+      { results: [{ trigger_id: 'trigger', kind: 'attach', reason: 'Attached', ticket: { ticket_id: 'ticket' } }] }],
+    ['orchestrator_eval_decide', { trigger_id: 'trigger' }, { decision: 'ignore', reason: 'Observe mode' }],
+    ['orchestrator_department_wait', reviewIds, wait],
+    ['orchestrator_department_defer', { ...reviewIds, ready_attempt_id: 'attempt' }, wait],
+    ['orchestrator_department_resume', { ...reviewIds, target_instance_id: 'dev' }, { id: 'ticket' }],
+    ['orchestrator_result_review', { ...reviewIds, decision: { kind: 'continue', instructions: '请补测' } }, reviewReceipt],
+  ]) await run([[call]], true);
+});
+
+test('native router drains both orders of help and read before ending the turn', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  const read = ['orchestrator_read', {}, {}];
+  for (const calls of [[help, read], [read, help]]) {
+    await run([calls], true, { commit: help });
+    for (const slow of [help[0], read[0]]) await run([calls], true, { commit: help, slow });
+    await run([calls], false, { blockResult: help[0] });
+  }
+  await run([[help, [read[0], {}, new Error('expired read')]]], true, { commit: help });
+  await run([[read]], false);
+});
+
+test('native router ends an internal acceptance without a reply channel', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  const [name, args] = acceptReview;
+  const ticket = { ticket_id: args.ticket_id, state: 'completed' };
+  await run([[[name, args, { ticket, reply_channel: false }]]], true);
+  await run([[[name, args, { ticket }]]], true);
+  await run([[[name, args, { ticket: { ...ticket, ticket_id: 'other' } }]]], false);
+});
+
+test('a late router receipt cannot conclude a replacement request in the same session', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  for (const replace of [{ routerRequestSeq: 100 }, { routerRequestId: 'replacement' }, { routerNativeRequestId: 'later' }])
+    await run([[help]], false, { replace });
+  await run([[help]], true);
+});
+
+test('native router follows the committed rework decision but keeps an uncommitted confirmation open', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  const [name, args] = acceptReview;
+  const ticket = { ticket_id: args.ticket_id, state: 'working' };
+  const rework = { ticket, reason: '需要补测', dynamicReviewRequest: { dynamicCases: ['case'] } };
+  await run([[[name, args, rework]]], true);
+  await run([[[name, args, { ...rework, reply_channel: true }]]], true);
+  await run([[[name, args, { ...rework, isError: true }]]], false);
+  await run([[[name, args, { ticket_id: args.ticket_id, status: 'verified_waiting_user_confirm', reason: '等待确认' }]]], false);
+});
+
+test('native router ends a partially committed route and retries only an undecided batch', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  const second = { ...ignore, trigger_id: 'second' };
+  const batch = results => [route[0], { decisions: [ignore, second] }, { results }];
+  const refused = { ...second, refused: 'Decided in this call with trigger, whose Decision took its batch' };
+  const first = route[2].results[0];
+  await run([[batch([first, refused])]], true);
+  await run([[batch([{ ...ignore, refused: 'retry' }, { ...second, decision: 'ignore' }])]], true);
+  await run([[batch([{ ...ignore, refused: 'retry' }, { ...second, refused: 'retry' }])], [route]], true);
+  await run([[batch([{ ...first, trigger_id: 'other' }, refused])]], false);
+  await run([[batch([{ ...first, isError: true }, refused])]], false);
+});
+
+test('native router preserves review acceptance until its result reply succeeds', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  await run([[acceptReview]], false);
+  await run([[acceptReview, resultReply]], true);
+  // A subsequent step also works if the owner authorizes a new prompt.
+  await run([[acceptReview], [resultReply]], true);
+  await run([[acceptReview, [resultReply[0], resultReply[1], { status: 'dropped' }]]], false);
+  await run([[acceptReview, [resultReply[0], { ...resultReply[1], ticket_id: 'other' }, resultReply[2]]]], false);
+  await run([[acceptReview, [resultReply[0], resultReply[1], new Error('not ready')]]], false);
+  await run([[resultReply]], false);
+  await run([[['orchestrator_reply', { purpose: 'attention', ticket_id: 'ticket' }, { status: 'sent' }]]], false);
+});
+
+test('native router ends on a pending result reply only after accepting the same ticket this turn', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  const [name, args] = resultReply;
+  const pending = [name, args, { status: 'pending' }];
+  await run([[acceptReview, pending]], true);
+  await run([[acceptReview], [pending]], true);
+  await run([[pending]], false);
+  await run([[acceptReview, [name, { ...args, ticket_id: 'other' }, pending[2]]]], false);
+});
+
+test('native router keeps failed or errored result replies open after acceptance', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  const [name, args] = resultReply;
+  await run([[acceptReview, [name, args, { status: 'failed' }]]], false);
+  await run([[acceptReview], [[name, args, { status: 'pending', isError: true }]]], false);
+});
+
+test('native router keeps failed, refused, mismatched and nonterminal calls open for correction', { skip: !available, timeout: 20000 }, async t => {
+  const run = await routerTurns(t);
+  for (const receipt of [new Error('not ready'), { ...help[2], isError: true }, { ...help[2], request_id: 'old' },
+    { ...help[2], action: 'unknown' }, {}])
+    await run([[[help[0], help[1], receipt]]], false);
+  await run([[help]], false, { blockResult: help[0] });
+  const refused = [route[0], route[1], { results: [{ ...ignore, refused: 'retry' }] }];
+  await run([[refused], [route]], true);
+  await run([[[route[0], route[1], { results: [] }]]], false);
+  await run([[['orchestrator_eval', { trigger_id: 'trigger' }, { decision: 'ignore' }]]], false);
+  const master = await routerTurns(t, 'main');
+  await master([[route]], false);
+});
+
 test('only a verified terminal report concludes the native Worker turn', { skip: !available, timeout: 20000 }, async t => {
   let scenario, reports = 0;
   const reasons = { review: 'review_required', thread: 'non_terminal', waiting: 'non_terminal', failed: 'non_terminal',
     cancelled: 'cancelled', 'other ticket': 'assignment_mismatch', obsolete: 'assignment_mismatch', job: 'active_background_job',
     'disposed child job': 'active_background_job', 'pending input': 'pending_messages', 'later call': 'pending_same_batch',
-    attention: 'attention_required', department: 'department_wait' };
+    attention: 'attention_required', department: 'department_wait', 'reported error': 'not_reported' };
   const f = await nativeFixture(t, { local: [], inherited: [], allowedTools: [], businessTool: async (_id, name) => {
     if (name !== 'orchestrator_report') return {};
     reports++;
@@ -1213,6 +1478,7 @@ test('only a verified terminal report concludes the native Worker turn', { skip:
     if (scenario === 'review') return { reported: true, notification: 'orchestrator', concludeSkippedReason: 'review_required' };
     if (scenario === 'attention') return { reported: true, attention: {} };
     if (scenario === 'department') return { reported: true, department_wait: {} };
+    if (scenario === 'reported error') return { reported: true, terminal_completion: terminal, isError: true };
     if (['thread', 'waiting', 'failed'].includes(scenario)) return { reported: true, notification: 'orchestrator' };
     return { reported: true, terminal_completion: terminal };
   } });

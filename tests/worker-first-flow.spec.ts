@@ -76,7 +76,8 @@ it.each([[2, 'source'], [8, 'source'], [2, 'delegate']] as const)('starts %i ind
           const args = { request_id: card.request_id, action, summary: 'Use the approved version',
             ...(action === 'source' ? { source: 'verified-base-location' } : { target_instance_id: 'producer' }) }
           const reply = await turn.tool('orchestrator_resolve_help', args)
-          expect(await turn.tool('orchestrator_resolve_help', args)).toEqual(reply)
+          expect(reply).toMatchObject({ request_id: card.request_id })
+          await expect(turn.tool('orchestrator_resolve_help', args)).rejects.toThrow('这次请求已失效。')
           return
         }
         if (card.kind !== 'result_review') return

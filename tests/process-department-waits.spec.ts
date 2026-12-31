@@ -4,10 +4,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { messageId } from '../src/app/delivery.ts'
 import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { Capability } from '../src/process-runtime/delegation-contract.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
+
+async function afterDecision(native: ReturnType<typeof controlledNative>, turn: NativeTurn) {
+  const api = native.api()
+  const { routerRequestSeq } = JSON.parse(turn.text)
+  expect(routerRequestSeq).toBeGreaterThan(0)
+  expect(await api.policy(turn.sessionId, false)).toMatchObject({ routerRequestSeq })
+  await api.authorize(turn.sessionId, 'request')
+  await expect(async () => api.policy(turn.sessionId, true)).rejects.toThrow('这次请求已失效。')
+}
 
 const directories: string[] = [], owners: ProcessRuntime[] = []
 afterEach(async () => {
@@ -76,6 +87,7 @@ it('retains a department refusal when the owner reorders its grants, and recheck
       if (card.kind === 'department_ready') {
         await turn.tool('orchestrator_department_defer', { ticket_id: card.ticket_id, assignment_id: card.assignment_id,
           review_id: card.review_id, ready_attempt_id: card.ready_attempt_id, summary: 'Billing cannot certify measurements.' })
+        await afterDecision(native, turn)
         notices.push(card.ticket_id)
       }
     })
@@ -126,6 +138,7 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
   let failCleanup = false, failedResume = false, completedResumes = 0, observedOffline = false
   const interruptedTurn = Promise.withResolvers<void>()
   let deferredAttempt = ''
+  let cancelled: { turn: NativeTurn; history: Promise<readonly SessionEvent[]> } | undefined
   let root: ProcessRuntime
   function open(input: ProcessRuntimeConfig) {
     const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async request => {
@@ -187,9 +200,10 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
           if (mode === 'interrupted-ready') await expect(turn.tool('orchestrator_department_defer', {
             ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
             ready_attempt_id: deferredAttempt, summary: 'Late decision about the previous candidate.'
-          })).rejects.toThrow('current')
+          })).rejects.toThrow('只能处理本次分派的任务。')
           await turn.tool('orchestrator_department_resume', args)
-          await turn.tool('orchestrator_department_resume', args)
+          await afterDecision(native, turn)
+          await expect(turn.tool('orchestrator_department_resume', args)).rejects.toThrow('这次请求已失效。')
           completedResumes++
           return
         }
@@ -200,7 +214,28 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
       expect(input.instanceId).toBe('certifier')
       writeFileSync(join(turn.policy.cwd, 'certificate.txt'), 'tested_version=marker-v1\npassed=true\n')
       await turn.tool('orchestrator_report', { state: 'ready', summary: 'Validation passed for marker-v1.', artifacts: [{ path: 'certificate.txt', title: 'Versioned certificate' }] })
-    }, { cancel: () => { if (failedResume) interruptedTurn.resolve() } })
+    }, { cancel: sessionId => {
+      const current = readyCards.at(-1)
+      if (failedResume && current?.sessionId === sessionId) {
+        cancelled = { turn: current, history: native.native.sessions.inspect(sessionId) }
+        interruptedTurn.resolve()
+      }
+    } })
+    // A new controlled host has no journal of the previous process. Restore the actual cancelled
+    // card only after the prior host observed its delivery and confirmed cancellation.
+    if (input.instanceId === 'root' && cancelled) {
+      const previous = cancelled
+      const ensure = native.native.sessions.ensure
+      native.native.sessions.ensure = async input => {
+        const session = await ensure(input)
+        if (session.id === previous.turn.sessionId && session.status === 'idle') {
+          const events = await previous.history
+          expect(events.some(event => event.type === 'user/message' && event.data.id === messageId(previous.turn.requestId))).toBe(true)
+          native.emit({ kind: 'restored', sessionId: session.id, status: session.status, inboxEmpty: true, events })
+        }
+        return session
+      }
+    }
     native.native.executor.stopBackground = async () => { if (failCleanup) { failCleanup = false; throw new Error('transient native cleanup failure') } }
     nativeErrors.push(native.errors)
     const owner = createProcessRuntime(input, host, { native: native.native }); owners.push(owner); nodes.set(input.instanceId, owner)
@@ -247,7 +282,10 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
     expect(submitted).toEqual([])
     open(certifier)
   }
-  await vi.waitFor(async () => expect((await root.state()).tickets[0]?.ended?.outcome).toBe('completed'), { timeout: 6000 })
+  await vi.waitFor(async () => {
+    expect(nativeErrors.flat()).toEqual([])
+    expect((await root.state()).tickets[0]?.ended?.outcome).toBe('completed')
+  }, { timeout: 6000 })
   const completed = (await root.state()).tickets[0]!
   expect(completed.id).toBe(original.id); expect(completed.decisionId).toBe(original.decisionId); expect(completed.mandate).toEqual(original.mandate)
   expect(completed.assignments).toHaveLength(2)
@@ -298,7 +336,10 @@ it('forwards a partial-result department wait up the immutable delegation path a
           expect(await originalText(turn, card.original_request)).toContain('independently certify the exact delivered version')
           const args = { ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
             target_instance_id: 'lab', summary: 'The ready laboratory certifies the delivered version within every original permission.' }
-          await turn.tool('orchestrator_department_resume', args); await turn.tool('orchestrator_department_resume', args); return
+          await turn.tool('orchestrator_department_resume', args)
+          await afterDecision(native, turn)
+          await expect(turn.tool('orchestrator_department_resume', args)).rejects.toThrow('这次请求已失效。')
+          return
         }
         if (card.kind === 'result_review' && card.summary.includes('Certified sha256')) await acceptOriginalReview(turn)
         return

@@ -1,4 +1,5 @@
 /** Main Session tools for routing triggers, assessing candidates, sending replies, and updating settings and prompts. */
+import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
@@ -36,9 +37,9 @@ export interface MainToolsHost {
   routerRequest?(sessionId: string, owner: RouterOwner): RouterBinding
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'resolveResultReview'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'read' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'decisions' | 'read' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'requestPassAfterDecision' | 'queueRouterReply' | 'applyRouterCommand'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
@@ -74,7 +75,9 @@ function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: 
   return { ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
     ...(ticket ? { ticket: withReplySources(host.store.triggers, () => ticketCard(ticket)) } : {}) }
 }
-const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason: reasonText(decision.reason), ticketId: decision.ticketId })
+const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason: reasonText(decision.reason), ticketId: decision.ticketId, batch: decision })
+const alreadyAccepted = (ticketId: string) => ({ decision: 'accept' as const, ticketId,
+  reason: `Already accepted as ${ticketId}; title and acknowledgement unchanged` })
 /**
  * One routing decision of `orchestrator_route`. The schema holds only its shape: each kind's fields are checked as its item
  * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
@@ -136,7 +139,31 @@ function invalid(item: RouteItem): string | undefined {
   }
   return undefined
 }
-type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
+type StopResult = { decision: Decision } | { error: unknown }
+type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; batch?: Decision; stops?: Map<RouteItem, StopResult> }
+type BatchDecision = { item: RouteItem; decision: Decision; stops?: Map<RouteItem, StopResult> }
+const routeTarget = (item: RouteItem) => item.target_instance_ids ?? item.target_instance_id ?? undefined
+
+/** A decision covers its entire trigger batch. Return the original ticket without reopening the request or selecting another owner. */
+function settledRoute(host: MainToolsHost, item: RouteItem, prior: BatchDecision): Routed | { refused: string } {
+  const { item: first, decision } = prior
+  const stop = prior.stops?.get(item)
+  if (stop) {
+    if ('error' in stop) throw stop.error
+    return fromDecision(stop.decision)
+  }
+  if (first.kind === 'attach' && item.trigger_id !== first.trigger_id)
+    return { refused: '这条消息已重新排队，请等下一次分派。' }
+  if (item.kind !== 'accept' || decision.kind !== 'accept' || !decision.ticketId)
+    return { refused: `Decided in this call with ${first.trigger_id}, whose Decision took its batch` }
+  const ticket = host.store.tickets.get(decision.ticketId)
+  const { acceptanceSpec } = dispatchAcceptance(item.acceptanceSpec, host.store.triggers.get(item.trigger_id)?.dispatch?.acceptanceSpec)
+  if (host.store.triggers.disposition(item.trigger_id)?.decisionId !== decision.id || ticket?.decisionId !== decision.id ||
+      !isDeepStrictEqual(routeTarget(item), routeTarget(first)) || !isDeepStrictEqual(item.missing_department, first.missing_department) ||
+      acceptanceSpec && ticket.acceptanceSpec?.acceptanceSpecDigest !== acceptanceSpec.acceptanceSpecDigest)
+    throw new UserError('commandConflict')
+  return alreadyAccepted(ticket.id)
+}
 
 /** Pin the exact request before a target refresh. The synchronous commit rolls back the Engine command
  * and its queued effects if the request, participant budget or stage is no longer valid. */
@@ -162,20 +189,33 @@ function routerCommit(host: MainToolsHost, sessionId: string, owner: RouterOwner
   }
 }
 
-/**
- * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
- * call's earlier items decided, with their batches.
- */
-function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>,
-  commit: ReturnType<typeof routerCommit>, inspected?: InspectedTools): Routed | { refused: string } {
+/** One explicit follow-up can stop several tickets. Commit the scoped decision after the
+ * synchronous group. Each target still passes Engine admission and has its own savepoint. */
+function stopTargets(host: MainToolsHost, first: RouteItem, remaining: RouteItem[], commit: ReturnType<typeof routerCommit>) {
+  const stops = new Map<RouteItem, StopResult>()
+  const stop = (item: RouteItem) => host.engine.decide(item.trigger_id,
+    { kind: 'stop', ticketId: item.ticket_id!, reason: item.reason || { code: 'humanStop' } })
+  const decision = commit(() => host.sessions.applyRouterCommand(() => {
+    const original = stop(first)
+    const targets = new Set([first.ticket_id!])
+    if (original.kind === 'stop') for (const item of remaining) {
+      if (item.kind !== 'stop' || item.trigger_id !== first.trigger_id || invalid(item) || targets.has(item.ticket_id!)) continue
+      targets.add(item.ticket_id!)
+      try { stops.set(item, { decision: stop(item) }) }
+      catch (error) { stops.set(item, { error }) }
+    }
+    return original
+  }), saved => ({ kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
+  return { ...fromDecision(decision), stops }
+}
+
+/** Carry out one new routing decision in a transaction of its own. */
+function route(host: MainToolsHost, item: RouteItem, commit: ReturnType<typeof routerCommit>,
+  inspected: InspectedTools | undefined, remaining: RouteItem[]): Routed | { refused: string; batch?: Decision } {
   const note = item.note ? { note: item.note } : {}
-  // A Trigger an earlier item decided went with that item's Decision, also as a member of its batch.
-  // A stop of it for another ticket is the Engine's to judge.
-  const earlier = decided.get(item.trigger_id)
-  if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
   switch (item.kind) {
     case 'accept': {
-      const target = item.target_instance_ids ?? item.target_instance_id ?? undefined
+      const target = routeTarget(item)
       if (item.missing_department && (target || !host.waitForDepartment)) return { refused: 'A missing department requires a supported wait without an execution target' }
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       if (target && !host.selectTarget) return { refused: 'This application has no delegated execution targets' }
@@ -204,25 +244,23 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
         return accepted
       })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
-      if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
-      if (decision.id === before) {
-        return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
-      }
-      return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}`, batch: decision }
+      return decision.id === before ? { ...alreadyAccepted(decision.ticketId), batch: decision } : fromDecision(decision)
     }
     case 'attach': {
+      const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const ticket = commit(() => host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined)),
         saved => ({ kind: 'dispatch', outcome: 'deferred', ticketId: saved.id, summary: saved.title }))
-      return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id }
+      const id = host.store.triggers.disposition(item.trigger_id)?.decisionId
+      return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id,
+        batch: id && id !== before ? host.store.decisions.get(id) : undefined }
     }
     // Through `engine.decide`, so only a person's message the gate admits with explicit strength stops a ticket.
-    case 'stop':
+    case 'stop': return stopTargets(host, item, remaining, commit)
     case 'ignore': {
-      const decision = commit(() => host.engine.decide(item.trigger_id, item.kind === 'stop'
-        ? { kind: 'stop', ticketId: item.ticket_id!, reason: item.reason || { code: 'humanStop' } }
-        : { kind: 'ignore', reason: item.reason! }),
-      saved => ({ kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
-      return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      const decision = commit(() => host.engine.decide(item.trigger_id, { kind: 'ignore', reason: item.reason! }),
+        saved => ({ kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
+      return fromDecision(decision)
     }
   }
 }
@@ -236,21 +274,32 @@ function routeTool(host: MainToolsHost, sessionId: string): Tool {
     description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }, signal) => {
-      const decided = new Map<string, string>()
+      // The ordinary main Session may interleave stops and unrelated candidates in any order.
+      const scoped = !!host.scopedRouter || sessionId.startsWith('router/')
+      const decided = new Map<string, BatchDecision>()
       const results = []
-      for (const item of decisions) {
+      for (const [index, item] of decisions.entries()) {
         signal.throwIfAborted()
         const head = { trigger_id: item.trigger_id, kind: item.kind }
         const problem = invalid(item)
         if (problem) { results.push({ ...head, refused: problem }); continue }
         try {
-          const commit = routerCommit(host, sessionId, { triggerId: item.trigger_id })
-          const inspected = item.kind === 'accept' && host.prepareTarget
-            ? await host.prepareTarget(item.trigger_id, item.target_instance_ids ?? item.target_instance_id ?? undefined) : undefined
-          signal.throwIfAborted()
-          const result = route(host, item, decided, commit, inspected || undefined)
-          if ('refused' in result) { results.push({ ...head, ...result }); continue }
-          for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
+          const prior = !scoped && item.kind === 'stop' ? undefined : decided.get(item.trigger_id)
+          let result = prior && settledRoute(host, item, prior)
+          if (!result) {
+            const commit = routerCommit(host, sessionId, { triggerId: item.trigger_id })
+            const inspected = item.kind === 'accept' && host.prepareTarget
+              ? await host.prepareTarget(item.trigger_id, routeTarget(item)) : undefined
+            signal.throwIfAborted()
+            const remaining = scoped && item.kind === 'stop' ? decisions.slice(index + 1) : []
+            const routed = route(host, item, commit, inspected || undefined, remaining)
+            if (routed.batch) {
+              const batch = { item, decision: routed.batch, stops: 'stops' in routed ? routed.stops : undefined }
+              for (const id of batch.decision.triggerIds) if (!decided.has(id)) decided.set(id, batch)
+            }
+            result = routed
+          }
+          if ('refused' in result) { results.push({ ...head, refused: result.refused }); continue }
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
           results.push({ ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
             ...(ticket ? { ticket: withReplySources(host.store.triggers, () => ticketCard(ticket)) } : {}) })
@@ -316,7 +365,7 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
       schema: ResolveHelpSchema,
       execute: async args => {
         const receipt = await host.resolveHelp!(args)
-        host.requestPass()
+        host.sessions.requestPassAfterDecision(() => host.requestPass())
         return receipt
       },
     })] : [],
@@ -504,8 +553,9 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
         text: z.string().min(1).max(20000),
       }).strict(),
       execute: async args => {
-        const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
-          ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
+        const reply = host.sessions.queueRouterReply(() => host.engine.reply({ purpose: args.purpose, text: args.text,
+          ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
+          ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) }))
         await host.sendReplies()
         return { status: host.store.replyStatus(reply.id) ?? reply.status }
       },

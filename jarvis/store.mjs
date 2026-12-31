@@ -1262,19 +1262,112 @@ function originalWork(sources, instanceId, ticket) {
 // The change counters are local to one open connection. A replacement can start
 // with the very same counts, and a rollback does not undo total_changes().
 const stateReaders = new WeakMap();
+const stateColumns = `total_changes(), (SELECT data_version FROM pragma_data_version),
+  (SELECT schema_version FROM pragma_schema_version)`;
+function stateReader(db) {
+  let reader = stateReaders.get(db);
+  if (!reader) {
+    reader = { id: randomUUID(), rows: new Map() };
+    stateReaders.set(db, reader);
+  }
+  return reader;
+}
+function stateQuery(db, sql) {
+  const statement = db.prepare(sql);
+  statement.setReturnArrays(true);
+  return statement;
+}
+function stateKey(reader, [changes, dataVersion, schemaVersion]) {
+  if (![changes, dataVersion, schemaVersion].every(value => Number.isSafeInteger(value) && value >= 0)) return null;
+  return `${reader.id}:${changes}:${dataVersion}:${schemaVersion}`;
+}
 export function sqliteStateVersion(db) {
   try {
     if (db?.isTransaction !== false) return null;
-    let reader = stateReaders.get(db);
-    if (!reader) {
-      reader = { id: randomUUID(), statement: db.prepare(`SELECT total_changes() AS changes, data_version, schema_version
-        FROM pragma_data_version, pragma_schema_version`) };
-      stateReaders.set(db, reader);
-    }
-    const { changes, data_version, schema_version } = reader.statement.get();
-    if (![changes, data_version, schema_version].every(value => Number.isSafeInteger(value) && value >= 0)) return null;
-    return `${reader.id}:${changes}:${data_version}:${schema_version}`;
+    const reader = stateReader(db);
+    reader.statement ??= stateQuery(db, `SELECT ${stateColumns}`);
+    return stateKey(reader, reader.statement.get());
   } catch { return null; }
+}
+
+// A held runtime opens Store.prototype on a read-only connection without
+// running the constructor. Keep statements and snapshots local to that handle.
+function settingEntry(store, id) {
+  const { db } = store;
+  const reader = stateReader(db);
+  // Grants, bindings, work links and turnEndScopes can all change without
+  // advancing the settings revision. A savepoint can read a matching committed
+  // snapshot (material checks nest these), but must never publish its own view.
+  const committed = db.isTransaction === false;
+  const previous = reader.rows.get(id);
+  let version;
+  if (committed || previous) {
+    reader.revision ??= stateQuery(db, `SELECT ${stateColumns}, revision FROM settings WHERE id = ?`);
+    const current = reader.revision.get(id);
+    version = current && stateKey(reader, current);
+    if (version && previous?.version === version && previous.row.revision === current[3]) return previous;
+  }
+  const read = () => {
+    reader.row ??= db.prepare('SELECT revision, value FROM settings WHERE id = ?');
+    const row = reader.row.get(id);
+    const value = JSON.parse(row.value);
+    // Standalone settings can be opened without a conversation. Once bound,
+    // only authenticated grants survive, including on older imported profiles.
+    if (id === projectsId && store.sessionBinding() && Array.isArray(value?.matters)) {
+      const grants = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='autonomy_grants'").get()
+        && db.prepare(`SELECT 1 FROM autonomy_grants WHERE grant_id=? AND matter_id=? AND created_at=?
+          AND scope_hash=? AND revoked=0 AND user_message_id IS NOT NULL`);
+      for (const matter of value.matters) {
+        const grant = matter?.autonomyGrant;
+        if (grant && (!validText(grant.id, 200) || !validText(grant.scopeHash, 64) ||
+            !grants?.get(grant.id, matter.id, matter.createdAt || '', grant.scopeHash))) delete matter.autonomyGrant;
+      }
+    }
+    return { revision: row.revision, value };
+  };
+  // Use one SQLite snapshot for the document and its grant checks. A commit
+  // racing this load can only invalidate the pre-read version on the next call.
+  const row = id === projectsId && committed ? store.atomic(read) : read();
+  const entry = { version, row };
+  if (committed && version) reader.rows.set(id, entry);
+  return entry;
+}
+
+function freezeJson(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeJson(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+// Ignore legacy placeholders in lookups without rewriting the document.
+function isProjectRecord(row) {
+  return row !== null && typeof row === 'object' && !Array.isArray(row);
+}
+
+// Writes and revision-pinned operations must look up the caller's own snapshot.
+function recordInSnapshot(rows, id) {
+  return rows?.find(row => isProjectRecord(row) && row.id === id);
+}
+
+function recordsById(rows, duplicateMessage) {
+  const records = new Map();
+  for (const row of rows) {
+    if (!isProjectRecord(row)) continue;
+    if (duplicateMessage && records.has(row.id)) throw new UserError(duplicateMessage, 409);
+    records.set(row.id, row);
+  }
+  return records;
+}
+
+function projectsIndex(store) {
+  const entry = settingEntry(store, projectsId);
+  if (entry.index) return entry.index;
+  const { matters, projects } = freezeJson(entry.row).value;
+  const byMatterId = recordsById(matters, '有重复的事项编号，请检查事项。');
+  const byProjectId = recordsById(projects ?? [], '有重复的项目编号，请检查项目。');
+  return entry.index = { byMatterId, byProjectId, byWorkRef: new Map(), version: entry.version };
 }
 
 // Optional for older clients; new clients pin a submission to its conversation and attempt.
@@ -1547,23 +1640,13 @@ export class Store {
     for (const turn of this.turns()) if (turn.status === 'streaming') this.updateTurn({ ...turn, status: 'interrupted', error: '服务已重启，此次回复未完成' });
   }
   stateVersion() { return sqliteStateVersion(this.db); }
-  setting(id) {
-    const row = this.db.prepare('SELECT * FROM settings WHERE id = ?').get(id);
-    const value = JSON.parse(row.value);
-    // Standalone settings can be opened without a conversation. As soon as
-    // a session is bound, the authenticated grant table is authoritative,
-    // including during import of settings created by a previous release.
-    if (id === projectsId && this.sessionBinding() && Array.isArray(value?.matters)) {
-      const grants = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='autonomy_grants'").get()
-        && this.db.prepare(`SELECT 1 FROM autonomy_grants WHERE grant_id=? AND matter_id=? AND created_at=?
-          AND scope_hash=? AND revoked=0 AND user_message_id IS NOT NULL`);
-      for (const matter of value.matters) {
-        const grant = matter?.autonomyGrant;
-        if (grant && (!validText(grant.id, 200) || !validText(grant.scopeHash, 64) ||
-            !grants?.get(grant.id, matter.id, matter.createdAt || '', grant.scopeHash))) delete matter.autonomyGrant;
-      }
-    }
-    return { revision: row.revision, value };
+  setting(id) { return structuredClone(settingEntry(this, id).row); }
+  settingReadOnly(id) { return freezeJson(settingEntry(this, id).row); }
+  matterRecord(id) { return projectsIndex(this).byMatterId.get(id); }
+  projectAndMatter(projectId, matterId) {
+    const { byProjectId, byMatterId } = projectsIndex(this);
+    const matter = byMatterId.get(matterId);
+    return { project: byProjectId.get(projectId), matter: matter?.projectId === projectId ? matter : undefined };
   }
   save(id, revision, value) {
     if (id === projectsId) return this.atomic(() => {
@@ -1597,7 +1680,7 @@ export class Store {
     }
     // A real Worker report may already have been projected into the previous
     // bounded list. Only producer-bound rows qualify, never model summaries.
-    const prior = new Map((previous?.matters ?? []).map(matter => [matter.id, matter]));
+    const prior = recordsById(previous?.matters ?? []);
     const seen = new Set();
     for (const matter of state.matters ?? []) {
       if (!matter?.conversationId || !Array.isArray(matter.decisions)) continue;
@@ -1615,12 +1698,30 @@ export class Store {
     }
   }
   mattersForWork(workRef, conversationId) {
-    return this.db.prepare(`SELECT DISTINCT l.matter_id FROM work_matter_links l
-      JOIN settings s ON s.id=? JOIN json_each(s.value,'$.matters') m
-      ON json_extract(m.value,'$.id')=l.matter_id AND coalesce(json_extract(m.value,'$.createdAt'),'')=l.created_at
-      AND coalesce(json_extract(m.value,'$.conversationId'),'')=l.conversation_id
-      WHERE l.work_ref=? AND (? IS NULL OR l.conversation_id=?) ORDER BY l.matter_id`)
-      .all(projectsId, workRef, conversationId ?? null, conversationId ?? null).map(row => row.matter_id);
+    return this.matterRecordsForWork(workRef, conversationId).map(matter => matter.id);
+  }
+  matterRecordsForWork(workRef, conversationId) {
+    const { byMatterId, byWorkRef, version } = projectsIndex(this);
+    let owners = byWorkRef.get(workRef);
+    if (!owners) {
+      // workRefs is bounded. Consult the durable history by primary key, even
+      // when a reference has fallen off the list or its link has been removed.
+      const reader = stateReader(this.db);
+      reader.links ??= this.db.prepare(`SELECT matter_id,created_at,conversation_id FROM work_matter_links
+        WHERE work_ref=? ORDER BY matter_id`);
+      const links = reader.links.all(workRef);
+      const committed = this.db.isTransaction === false;
+      if (committed && version && version !== sqliteStateVersion(this.db))
+        return this.atomic(() => this.matterRecordsForWork(workRef, conversationId));
+      owners = [];
+      for (const link of links) {
+        const matter = byMatterId.get(link.matter_id);
+        if (matter && (matter.createdAt ?? '') === link.created_at &&
+            (matter.conversationId ?? '') === link.conversation_id) owners.push(matter);
+      }
+      if (committed && owners.length) byWorkRef.set(workRef, owners);
+    }
+    return owners.filter(matter => conversationId == null || (matter.conversationId ?? '') === conversationId);
   }
   projectMatterDecisions(workRef, conversationId, entries) {
     if (!isWorkRef(workRef) || !conversationId || !Array.isArray(entries)) return 0;
@@ -1645,8 +1746,8 @@ export class Store {
       return count;
     });
   }
-  matterDecisions(matterId, value = this.setting(projectsId).value) {
-    const matter = value.matters.find(item => item.id === matterId);
+  matterDecisions(matterId, value = this.settingReadOnly(projectsId).value) {
+    const matter = recordInSnapshot(value.matters, matterId);
     if (!matter?.conversationId) return [];
     return this.db.prepare(`SELECT value FROM matter_decisions_projection
       WHERE matter_id=? AND created_at=? AND conversation_id=? ORDER BY json_extract(value,'$.at') DESC,decision_id`)
@@ -1722,10 +1823,11 @@ export class Store {
   // The legacy settings document may contain a generated grant on reopening,
   // answering or advancing a milestone. None of those actions signs a new grant.
   syncAutonomy(previous, next) {
-    const old = new Map((previous.value.matters ?? []).map(m => [m.id, m]));
+    const old = recordsById(previous.value.matters ?? []);
     const bound = this.sessionBinding();
     const find = this.db.prepare('SELECT * FROM autonomy_grants WHERE grant_id=? AND matter_id=? AND created_at=?');
     for (const matter of next.matters ?? []) {
+      if (!isProjectRecord(matter)) continue;
       const prior = old.get(matter.id);
       if (prior?.autonomyGrant && matter.involvement !== 'auto') {
         this.db.prepare('UPDATE autonomy_grants SET revoked=1 WHERE grant_id=?').run(prior.autonomyGrant.id);
@@ -1762,20 +1864,20 @@ export class Store {
           this.db.prepare('INSERT OR IGNORE INTO autonomy_charges VALUES (?,?)').run(commandId, id);
         }
       }
-      if (!hasAutonomyGrant(matter, next.projects?.find(item => item.id === matter.projectId))) {
+      if (!hasAutonomyGrant(matter, recordInSnapshot(next.projects, matter.projectId))) {
         this.db.prepare('UPDATE autonomy_grants SET revoked=1 WHERE grant_id=?').run(id);
       }
     }
   }
-  autonomyGrant(matterId, value = this.setting(projectsId).value) {
-    const matter = value.matters.find(item => item.id === matterId);
+  autonomyGrant(matterId, value = this.settingReadOnly(projectsId).value) {
+    const matter = recordInSnapshot(value.matters, matterId);
     if (matter?.involvement !== 'auto') return;
     const grantId = matter.autonomyGrant?.id;
     const row = grantId && this.db.prepare('SELECT * FROM autonomy_grants WHERE grant_id=? AND matter_id=? AND created_at=?')
       .get(grantId, matterId, matter.createdAt || '');
     const remaining = row?.remaining ?? 0;
     const valid = remaining > 0 && !row.revoked && row.scope_hash === matter.autonomyGrant.scopeHash &&
-      hasAutonomyGrant(matter, value.projects?.find(item => item.id === matter.projectId));
+      hasAutonomyGrant(matter, recordInSnapshot(value.projects, matter.projectId));
     return { grantId, remaining, valid };
   }
   // Selecting an existing work can identify a unique original. It is never
@@ -1799,8 +1901,8 @@ export class Store {
     const ids = (turn.contextTagIds ?? []).filter(tag => typeof tag === 'string' && tag.startsWith('matter:')).map(tag => tag.slice(7));
     if (!ids.length && material && turn.selectedWorkRef) ids.push(this.materialMatterForWork(turn));
     if (!ids.length && !split || ids.length > (material ? LIMITS.maxBatchIds : 1) || new Set(ids).size !== ids.length) invalid();
-    const { matters } = this.setting(projectsId).value;
-    const selected = ids.map(id => matters.find(item => item.id === id));
+    const { byMatterId } = projectsIndex(this);
+    const selected = ids.map(id => byMatterId.get(id));
     for (const matter of selected) {
       if (!matter?.createdAt || matter.conversationId && matter.conversationId !== turn.conversationId ||
           turn.selectedWorkRef && !matter.workRefs?.includes(turn.selectedWorkRef) ||
@@ -1817,7 +1919,7 @@ export class Store {
   grantAutonomy({ matterId, userMessageId }) {
     return this.atomic(() => {
       const { revision, value } = this.setting(projectsId);
-      const matter = value.matters.find(item => item.id === matterId);
+      const matter = recordInSnapshot(value.matters, matterId);
       const turn = this.humanMatterTurn(matter, userMessageId);
       if (detectExplicitInvolvementIntent(turn.user) !== 'auto' || turn.status !== 'complete') {
         throw new UserError('需要你重新确认自动推进。', 403);
@@ -1827,7 +1929,7 @@ export class Store {
         if (used.grant_id === matter.autonomyGrant?.id) return this.autonomyGrant(matterId);
         throw new UserError('这条消息已用于之前的授权，请重新确认。', 409);
       }
-      const project = value.projects.find(item => item.id === matter.projectId);
+      const project = recordInSnapshot(value.projects, matter.projectId);
       if (matter.projectId && !project || this.db.prepare('SELECT 1 FROM autonomy_pending WHERE matter_id=?').get(matterId)) {
         throw new UserError('尚未核实上一次自动推进的结果，请稍后再确认。', 409);
       }
@@ -1857,7 +1959,7 @@ export class Store {
       if (charged) return charged.grant_id === grantId;
       const row = this.db.prepare('SELECT matter_id FROM autonomy_grants WHERE grant_id=?').get(grantId);
       const { revision, value } = this.setting(projectsId);
-      const matter = row && value.matters.find(item => item.id === row.matter_id);
+      const matter = row && recordInSnapshot(value.matters, row.matter_id);
       const grant = matter && this.autonomyGrant(matter.id, value);
       if (!grant?.valid || grant.grantId !== grantId || !['active', 'blocked', 'attention'].includes(matter.status) ||
           ['accept', 'decide'].includes(matter.actionType)) return false;
@@ -1880,7 +1982,7 @@ export class Store {
     return this.atomic(() => {
       const binding = this.sessionBinding();
       const { userId, requestId, matterId } = first;
-      const matter = this.setting(projectsId).value.matters.find(row => row.id === matterId);
+      const matter = this.matterRecord(matterId);
       const workRef = first.workRef ?? matter?.activeWorkRef ?? '';
       if (!validText(requestId, 160) || !validText(userId, 200) || !matter?.createdAt || binding?.status !== 'ready' ||
           matter.conversationId && matter.conversationId !== binding.conversationId ||
@@ -1954,7 +2056,7 @@ export class Store {
   }
   attestHostAttestedConstraints({ matterId, userMessageId, must_reuse = [], must_not_touch = [], assets }) {
     return this.atomic(() => {
-      const matter = this.setting(projectsId).value.matters.find(item => item.id === matterId);
+      const matter = this.matterRecord(matterId);
       const turn = this.humanMatterTurn(matter, userMessageId, { material: true });
       let candidates;
       const catalog = () => candidates ??= this.materialSources?.(matter, { bind: true }) ?? [];
@@ -2042,7 +2144,7 @@ export class Store {
         turn.contextTagIds?.some(id => id.startsWith('proj:') && id.slice(5) !== input.projectId))
       throw new UserError('请在原对话中核对项目和事项。', 403);
     for (const id of matterIds) {
-      const matter = snapshot.value.matters.find(item => item.id === id);
+      const matter = recordInSnapshot(snapshot.value.matters, id);
       if (matter?.projectId !== input.projectId || matter.conversationId && matter.conversationId !== turn.conversationId ||
           !(Date.parse(matter.createdAt) >= Date.parse(turn.createdAt)))
         throw new UserError('无法核实新事项的来源。', 409);
@@ -2295,7 +2397,7 @@ export class Store {
         throw new UserError('请在原对话中核对这次要求。', 403);
       for (const matter of selected) targets.set(matter.id, matter);
     }
-    const { matters } = this.setting(projectsId).value;
+    const { byMatterId } = projectsIndex(this);
     const scope = new Set([...ids, ...targets.keys()]);
     // A follow-up can contain no material verbs at all. Its saved selection
     // still identifies the matters whose drafts must be checked.
@@ -2306,7 +2408,7 @@ export class Store {
         for (const id of this.mattersForWork(persisted.selectedWorkRef, origin.conversationId)) scope.add(id);
     }
     const issues = this.atomic(() => [...scope].map(id => {
-      const matter = targets.get(id) ?? matters.find(m => m.id === id);
+      const matter = targets.get(id) ?? byMatterId.get(id);
       return this.#syncMaterialTurns(matter, targets.has(id) ? { turn: persisted, parsed }
         : { userTurn: persisted?.conversationId === origin.conversationId ? persisted : undefined });
     }));
@@ -2316,7 +2418,7 @@ export class Store {
     if ([...targets.keys()].some(id => !ids.has(id))) rejectMaterialIssue('unrecorded');
   }
   constraintsForMatter(matterId) {
-    const matter = this.setting(projectsId).value.matters.find(item => item.id === matterId);
+    const matter = this.matterRecord(matterId);
     if (!matter) throw new UserError('找不到要核对的事项。', 404);
     return this.db.prepare(`SELECT digest,value,signature FROM matter_constraints
       WHERE matter_id=? AND created_at=? AND superseded_by_message_id IS NULL ORDER BY rowid`)
@@ -2331,14 +2433,14 @@ export class Store {
       });
   }
   assertOriginalsBound(matterId) {
-    const matter = this.setting(projectsId).value.matters.find(m => m.id === matterId);
+    const matter = this.matterRecord(matterId);
     rejectMaterialIssue(this.atomic(() => this.#syncMaterialTurns(matter)));
     if (pendingReuseRules(this.constraintsForMatter(matterId)).length) requireOriginal();
   }
   reuseChoices(matterId, { bind = false, summary = false } = {}) {
     const pending = pendingReuseRules(this.constraintsForMatter(matterId));
     if (!pending.length) return [];
-    const matter = this.setting(projectsId).value.matters.find(item => item.id === matterId);
+    const matter = this.matterRecord(matterId);
     const session = this.sessionBinding();
     if (session?.status !== 'ready' || matter.conversationId && matter.conversationId !== session.conversationId) return [];
     if (summary) return pending.map(rule => ({ ruleDigest: rule.digest, reason: clarification.reason }));
@@ -2357,7 +2459,7 @@ export class Store {
   bindMatterConstraintAssets({ matterId, revision, ruleDigest, assetIds }) {
     return this.atomic(() => {
       const snapshot = this.setting(projectsId);
-      const matter = snapshot.value.matters.find(item => item.id === matterId);
+      const matter = recordInSnapshot(snapshot.value.matters, matterId);
       if (!matter || revision !== snapshot.revision) throw new UserError('事项已变化，请刷新后重新确认。', 409);
       if (!Array.isArray(assetIds) || !assetIds.length || new Set(assetIds).size !== assetIds.length ||
           assetIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) requireOriginal();
@@ -2394,9 +2496,9 @@ export class Store {
   inheritConstraints(fromMatterId, toMatterId = fromMatterId) {
     return this.atomic(() => {
       if (fromMatterId === toMatterId) return this.constraintsForMatter(fromMatterId);
-      const { matters } = this.setting(projectsId).value;
-      const source = matters.find(item => item.id === fromMatterId);
-      const target = matters.find(item => item.id === toMatterId);
+      const { byMatterId } = projectsIndex(this);
+      const source = byMatterId.get(fromMatterId);
+      const target = byMatterId.get(toMatterId);
       if (!source?.createdAt || !target?.createdAt || target.projectId !== source.projectId ||
           target.conversationId && source.conversationId && target.conversationId !== source.conversationId) {
         throw new UserError('只能给同一项目、同一对话的事项沿用原要求。', 409);
@@ -2428,7 +2530,7 @@ export class Store {
     const fail = () => { throw new UserError('无法核对原件和修改要求，请先核对事项。', 409); };
     this.assertOriginalsBound(matterId);
     return this.atomic(() => {
-      const matter = this.setting(projectsId).value.matters.find(m => m.id === matterId);
+      const matter = this.matterRecord(matterId);
       const binding = this.sessionBinding();
       if (!isWorkRef(workRef) || !matter?.projectId || !matter.createdAt || binding?.status !== 'ready' ||
           binding.conversationId !== conversationId || matter.conversationId && matter.conversationId !== conversationId ||
@@ -2576,7 +2678,7 @@ export class Store {
         return { ...clarification, choices };
       };
       if (query.matterId && !ids.includes(query.matterId)) {
-        const matter = this.setting(projectsId).value.matters.find(m => m.id === query.matterId);
+        const matter = this.matterRecord(query.matterId);
         if (matter && (!matter.conversationId || matter.conversationId === binding.conversationId) &&
             pendingReuseRules(this.constraintsForMatter(matter.id)).length) return askOwner(matter.id);
       }
@@ -2588,9 +2690,12 @@ export class Store {
           [workRef, conversation_id, matter_id, created_at, project_key, digests]) !== signature) return unreadable;
         ids.push(matter_id);
       }
-      const { matters } = this.setting(projectsId).value;
-      const linked = matters.filter(m => ids.includes(m.id) || m.workRefs?.includes(workRef) &&
-        (!m.conversationId || m.conversationId === binding.conversationId));
+      const { byMatterId } = projectsIndex(this);
+      const linked = [];
+      for (const matter of byMatterId.values()) {
+        if (ids.includes(matter.id) || matter.workRefs?.includes(workRef) &&
+            (!matter.conversationId || matter.conversationId === binding.conversationId)) linked.push(matter);
+      }
       for (const matter of linked) {
         const code = this.atomic(() => this.#syncMaterialTurns(matter, {
           recheck: !query.instanceId || query.stage === 'dispatch',
@@ -2604,7 +2709,7 @@ export class Store {
           !this.#coversDispatchPins(pinned, linked[0], rules))) return unreadable;
       if (!rules.length) {
         if (query.constraintsRequired || query.matterId && !linked.some(m => m.id === query.matterId) &&
-            matters.some(m => m.id === query.matterId && this.constraintsForMatter(m.id).length)) return unreadable;
+            byMatterId.has(query.matterId) && this.constraintsForMatter(query.matterId).length) return unreadable;
         return { status: 'none' };
       }
       const pending = linked.find(m => pendingReuseRules(rules.filter(item => item.matter === m).map(item => item.rule)).length);
@@ -2655,7 +2760,7 @@ export class Store {
     const { signHostAttestedConstraints } = await import('./workspace-hub/material-grant-store.mjs');
     const entries = this.constraintsForMatter(matterId).filter(rule => rule.kind === 'must_reuse');
     if (!entries.length) return null;
-    const matter = this.setting(projectsId).value.matters.find(item => item.id === matterId);
+    const matter = this.matterRecord(matterId);
     if (pendingReuseRules(entries).length) requireOriginal();
     if (!matter.projectId || !matter.workRefs.includes(workRef))
       throw new UserError('无法核实要复用的原件，工作已暂停。请核对原件和来源。', 409);
@@ -2695,8 +2800,7 @@ export class Store {
       }
       if (enable && selected.length === 1) {
         const [matter] = selected;
-        const { value } = this.setting(projectsId);
-        const project = value.projects.find(item => item.id === matter.projectId);
+        const project = projectsIndex(this).byProjectId.get(matter.projectId);
         this.db.prepare('INSERT INTO matter_authorizations VALUES (?,?,?,?,?)')
           .run(turn.id, messageDigest(turn), matter.id, matter.createdAt, scopeDigest(matter, project));
       }

@@ -825,6 +825,9 @@ export class HostRepoBroker {
       : this.registry.getOrgRepoPolicy(orgId, projectId) ?? lease.orgRepoPolicy;
     if (!policy) throw denied();
     const chain = [policy.parentChainGrant].filter(role => role != null);
+    // An inherited login is read-only even with a prior write lease and a
+    // registry using the project policy fallback without a live org tree.
+    if (currentRepo.repoAccessRole != null) chain.push(currentRepo.repoAccessRole);
     if (lease.parentChainGrant != null) chain.push(...[lease.parentChainGrant].flat());
     if (policy.parentChainGrant == null && lease.parentChainGrant == null) throw denied();
     if (lease.orgRepoPolicy) chain.push(lease.orgRepoPolicy);

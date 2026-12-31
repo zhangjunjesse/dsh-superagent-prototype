@@ -26,6 +26,7 @@ function configuration(id: string): ProcessRuntimeConfig {
 }
 type Context = { runtime: ProcessRuntime; call(name: string, args: unknown): Promise<any> }
 function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentWorker?: (request: ProcessRun, context: Context) => Promise<void>; beforeReview?: () => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider;
+  acceptedReview?: (turn: NativeTurn, native: ReturnType<typeof controlledNative>) => Promise<void>
   materialGrants?: ProcessHost['materialGrants']; blockedRouter?: (turn: NativeTurn) => Promise<void> } = {}) {
   const configs = { parent: configuration('parent'), child: configuration('child') }
   if (options.holdPreparation) configs.child.deterministicPreparation = false
@@ -87,9 +88,16 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
       if (turn.policy.role === 'orchestrator') {
         if (id === 'parent' && input.kind === 'result_review') {
           if (options.deferReview) return
+          // The host's journal can deliver turn/start after the first prompt has already bound.
+          if (options.acceptedReview) native.emit({ kind: 'event', sessionId: turn.sessionId,
+            event: { type: 'turn/start', seq: SessionSeq(1), time: Date.now(), data: { turn: 1 } } })
           await options.beforeReview?.()
         }
-        await routeOriginal(turn, 'Read delegated bounded files', id === 'parent' && !String(input.text).includes('local-only') ? 'child' : undefined)
+        const result = await routeOriginal(turn, 'Read delegated bounded files', id === 'parent' && !String(input.text).includes('local-only') ? 'child' : undefined)
+        if (id === 'parent' && input.kind === 'result_review' && options.acceptedReview) {
+          expect(result).toMatchObject({ reply_channel: true, ticket: { ticket_id: input.ticket_id } })
+          await options.acceptedReview(turn, native)
+        }
         return
       }
       // A retry can reuse the same Worker session after verified cleanup of its previous assignment.
@@ -125,6 +133,102 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
   }
   return { nodes, calls, transport, stops, waits, configs, open, until, control, nativePorts, catalogReads, nativeErrors, nativePolicies }
 }
+
+it('resumes only the accepted review for a result reply in the next native step', async () => {
+  let finished: ReturnType<typeof controlledNative> | undefined
+  const h = pair({ acceptedReview: async (turn, native) => {
+    const { sessionId, policy } = turn, api = native.api()
+    const { ticket_id, assignment_id, review_id, routerRequestSeq } = JSON.parse(turn.text)
+    // A newer team prompt must not grant this completed request a fresh binding.
+    const { prompts, store } = h.nodes.parent['original'].runtime
+    const current = prompts.current()
+    const updated = prompts.save({ ...current.config, scope: '后续请求使用新的任务范围。' }, current.revision, 'panel')
+    expect(updated.revision).toBeGreaterThan(policy.promptRevision)
+    // DSH assembles a prompt with a signal before validating the next model request.
+    const next = await api.policy(sessionId, true)
+    expect(next).toMatchObject({ routerRequestId: review_id, routerRequestSeq, assignmentId: policy.assignmentId,
+      promptRevision: policy.promptRevision, allowedTools: [] })
+    expect(next.tools.map(tool => tool.name)).toEqual(['orchestrator_reply'])
+    expect(await api.policy(sessionId, false)).toMatchObject({ routerRequestSeq })
+    await api.authorize(sessionId, 'request')
+    await expect(async () => api.authorize(sessionId, 'tool', 'orchestrator_reply', undefined,
+      'router-request:' + (routerRequestSeq + 1))).rejects.toThrow('这次请求已失效。')
+    await expect(async () => api.authorize(sessionId, 'delivery')).rejects.toThrow('这次请求已失效。')
+    await expect(turn.authorize('orchestrator_route')).rejects.toThrow('这次请求已失效。')
+    const args = { ticket_id, purpose: 'result', text: '已核对原始资料。' }
+    await expect(turn.tool('orchestrator_reply', { ...args, ticket_id: 'other' })).rejects.toThrow('只能核对这次任务的原决定。')
+    await expect(turn.tool('orchestrator_reply', { ...args, purpose: 'attention' })).rejects.toThrow('只能核对这次任务的原决定。')
+    // Two invocations can both be authorized before either command reaches the owner.
+    const reply = (text: string) => api.tool(sessionId, 'orchestrator_reply', { ...args, text },
+      new AbortController().signal, policy.assignmentId)
+    await Promise.all([turn.authorize('orchestrator_reply'), turn.authorize('orchestrator_reply')])
+    const duplicate = '不能再次发出这份结果。'
+    const [first, second] = await Promise.allSettled([reply(args.text), reply(duplicate)])
+    expect(first).toMatchObject({ status: 'fulfilled', value: { status: expect.stringMatching(/^(pending|sent)$/) } })
+    expect(second).toMatchObject({ status: 'rejected', reason: new Error('这次请求已失效。') })
+    const receipt = store.receipts.get(key('reply', ticket_id, args.text))!
+    expect(receipt).toMatchObject({ ticketId: ticket_id, text: args.text, context: { purpose: 'result', assignmentId: assignment_id } })
+    expect(store.receipts.get(key('reply', ticket_id, duplicate))).toBeUndefined()
+    await expect(turn.authorize('orchestrator_reply')).rejects.toThrow('这次请求已失效。')
+    if (receipt.status === 'pending') store.receipts.settle(receipt, 'sent')
+    expect(store.replyStatus(receipt.id)).toBe('sent')
+    await expect(turn.authorize('orchestrator_reply')).rejects.toThrow('这次请求已失效。')
+    await expect(reply(args.text)).rejects.toThrow('这次请求已失效。')
+    await expect(reply(duplicate)).rejects.toThrow('这次请求已失效。')
+    await expect(async () => api.policy(sessionId, true)).rejects.toThrow('这次请求已失效。')
+    finished = native
+  } })
+  await h.nodes.parent.chat({ id: 'review-step', text: 'Read the original bound child marker.' })
+  const native = await vi.waitFor(() => {
+    expect(h.nativeErrors.parent).toEqual([])
+    if (!finished) throw new Error('Waiting for result reply')
+    return finished
+  }, { timeout: 6000 })
+  await native.idle()
+  const review = native.deliveries.find(item => item.text.startsWith('{') && JSON.parse(item.text).kind === 'result_review')!
+  await expect(async () => native.api().policy(review.sessionId, true)).rejects.toThrow('这次请求已失效。')
+  await expect(review.authorize('orchestrator_reply')).rejects.toThrow('这次请求已失效。')
+  await expect(native.api().tool(review.sessionId, 'orchestrator_reply', {
+    ticket_id: JSON.parse(review.text).ticket_id, purpose: 'result', text: '会话结束后不能再次回复。',
+  }, new AbortController().signal, review.policy.assignmentId)).rejects.toThrow('这次请求已失效。')
+  expect((await h.nodes.parent.state()).tickets[0]?.ended?.outcome).toBe('completed')
+  expect(h.nativeErrors.child).toEqual([])
+}, 15000)
+
+it('expires an unused result reply at idle even if the same session later starts running again', async () => {
+  let accepted: { turn: NativeTurn; native: ReturnType<typeof controlledNative> } | undefined
+  const h = pair({ acceptedReview: async (turn, native) => {
+    await turn.authorize('orchestrator_reply')
+    accepted = { turn, native }
+  } })
+  await h.nodes.parent.chat({ id: 'unused-review', text: 'Read the original bound child marker.' })
+  const { turn, native } = await vi.waitFor(() => {
+    expect(h.nativeErrors.parent).toEqual([])
+    if (!accepted) throw new Error('Waiting for the original review')
+    return accepted
+  }, { timeout: 6000 })
+  await native.idle()
+  const { ticket_id } = JSON.parse(turn.text)
+  const args = { ticket_id, purpose: 'result', text: '不能沿用上一轮的回复权限。' }
+  const rejected = async () => {
+    await expect(turn.authorize('orchestrator_reply')).rejects.toThrow('这次请求已失效。')
+    await expect(native.api().tool(turn.sessionId, 'orchestrator_reply', args, new AbortController().signal,
+      turn.policy.assignmentId)).rejects.toThrow('这次请求已失效。')
+    await expect(turn.authorize('orchestrator_read')).rejects.toThrow('这次请求已失效。')
+  }
+  await rejected()
+  const session = native.sessions.get(turn.sessionId)!
+  session.status = 'running'
+  native.emit({ kind: 'status', sessionId: turn.sessionId, status: 'running', cancelled: false })
+  try {
+    await rejected()
+    await expect(async () => native.api().policy(turn.sessionId, true)).rejects.toThrow('这次请求已失效。')
+    expect(h.nodes.parent['original'].runtime.store.receipts.get(key('reply', ticket_id, args.text))).toBeUndefined()
+  } finally {
+    session.status = 'idle'
+    native.emit({ kind: 'status', sessionId: turn.sessionId, status: 'idle', cancelled: false })
+  }
+}, 15_000)
 
 it.each([[true, false, false, false], [false, false, false, false], [true, true, false, false],
   [true, false, true, false], [false, false, true, false], [false, false, true, true]])(

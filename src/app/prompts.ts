@@ -65,6 +65,8 @@ type Role = 'orchestrator' | 'worker'
 export interface PromptContext {
   channelProfile?: ChannelProfile
   repoRole?: RepoRole
+  /** Ticket-bound Git objects available through read-only tools, independently of workspace roles. */
+  parentRepositoryReadOnly?: boolean
   roleContext?: RoleContextInput
   topologyRevision?: RoleContextInput['topologyRevision']
   projectProfile?: ProjectProfileInput
@@ -178,6 +180,9 @@ const repoGuidance: Record<RepoRole, string> = {
   'branch-write': '只在指定任务分支 sj/<workRef>/<alias> 工作。按仓库约定提交实现和回归测试，运行仓库套件并自审。仅在获准时通过 HostRepoBroker 推送该分支并创建或更新本单 PR。核对仓库、分支、完整 SHA 和实际链接，草稿权限只允许草稿。禁止直接写入受保护分支、合并、启用自动合并或发布。',
   'release-merge': '只处理核实过的发布操作。核对仓库、目标分支、codeCoordinates、验收范围、同一 SHA 的独立测试和审核记录及用户明确确认。合并和生产发布分别核对授权。通过 HostRepoBroker 执行获准的合并，按项目手册检查备份、恢复演练、发布结果和回退。结果未知先查询，条件变化立即停止。',
 }
+const snapshotGuidance = '本单可查看指定版本的只读项目仓库快照。用 read_project_repository 读取文件，传入 path="." 可查看根目录。'
+  + '用 search_project_repository 搜索内容，batch_read_project_repository 批量读取文件，list_project_repository_tree 查看目录树。'
+  + '本单没有可写的本地仓库。不得修改仓库、推送、合并或发布。'
 
 function resolveContext(context: PromptContext, store: Store) {
   const roleContext = context.roleContext && buildRoleContext(context.roleContext)
@@ -201,6 +206,7 @@ function resolveContext(context: PromptContext, store: Store) {
   if (projectProfile?.verificationMethod) checkOverride(projectProfile.verificationMethod, repoRole, '验证方法')
   const external = channelProfile === 'github' || channelProfile === 'feishu'
   return { channelProfile, repoRole, roleContext, projectProfile, roleSkill, external,
+    parentRepositoryReadOnly: context.parentRepositoryReadOnly === true && repoRole === 'none',
     release: repoRole === 'release-merge' && !context.projectScope }
 }
 type ResolvedContext = ReturnType<typeof resolveContext>
@@ -318,13 +324,14 @@ function composeLayers(config: PromptConfig, role: Role, context: ResolvedContex
     if (context && part.name === 'runtime/handoff') {
       const { channelProfile, repoRole, roleContext, projectProfile, roleSkill } = context
       const release = role === 'worker' && context.release
+      const guidance = role === 'worker' && context.parentRepositoryReadOnly ? snapshotGuidance : repoGuidance[repoRole]
       add('channelProfile', channelGuidance[channelProfile])
       add('repoRole', [role === 'orchestrator' ? '以下是执行人员的权限范围。你只负责分派和核对结果，不代为执行。' : '',
         role === 'orchestrator' && repoRole === 'none'
           ? '当前阶段尚未为本轮准备仓库目录（可能仍在分派或已交由下级部门处理）。分派时只说明任务范围和权限边界，不要替后续执行部门提前写死“无仓库权限”或禁止使用系统分配的仓库；执行时的实际仓库权限由系统在启动执行时按项目和部门设置统一提供。'
           : repoRole === 'release-merge' && !release
             ? '请核对同一版本的独立测试、审核结果和用户确认。合并和上线需要分别授权，不得自行执行。'
-            : repoGuidance[repoRole],
+            : guidance,
         '岗位和项目说明不能扩大实际授权。命令结果以本次工具消息为准，未收到结果时不得报告成功。'].filter(Boolean).join('\n'))
       if (roleContext || roleSkill) add('roleContext', [roleContext?.text, roleSkill && `本次按需阅读岗位技能 ${roleSkill} 及其参考文件。`].filter(Boolean).join('\n'))
       if (projectProfile) add('projectProfile', renderProjectProfile(projectProfile, release))
@@ -378,7 +385,7 @@ function previewInput(value: unknown, context?: PromptContext) {
       return { config, context: PreviewChoiceSchema.parse(previewContext) }
     }
     if (!context && Object.keys(value).every(key =>
-      ['channelProfile', 'repoRole', 'roleContext', 'projectProfile', 'projectBinding', 'projectRevision', 'projectScope', 'topologyRevision', 'roleSkill'].includes(key))) {
+      ['channelProfile', 'repoRole', 'parentRepositoryReadOnly', 'roleContext', 'projectProfile', 'projectBinding', 'projectRevision', 'projectScope', 'topologyRevision', 'roleSkill'].includes(key))) {
       return { config: undefined, context: value as PromptContext }
     }
   }

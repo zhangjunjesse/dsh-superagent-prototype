@@ -252,9 +252,9 @@ describe('immutable parent project content in original Worker tools', () => {
   }, 15000)
 })
 
-function processOwner(value = fixture(), tools: ProcessRuntimeConfig['workerTools'] = ['read', 'grep']) {
+function processOwner(value = fixture(), tools: ProcessRuntimeConfig['workerTools'] = ['read', 'grep'], workerSkills?: string[]) {
   const config: ProcessRuntimeConfig = { instanceId: 'child', organizationName: 'Repository department', brainName: 'Reader',
-    stateDir: value.stateDir, workspace: value.workspace, allowedParents: ['parent'], workerTools: tools, maxWorkers: 2,
+    stateDir: value.stateDir, workspace: value.workspace, allowedParents: ['parent'], workerTools: tools, workerSkills, maxWorkers: 2,
     model: { provider: 'fixture', model: 'fixture' } }
   const workers: NativeTurn[] = []
   let runtime: ProcessRuntime
@@ -291,6 +291,30 @@ function processOwner(value = fixture(), tools: ProcessRuntimeConfig['workerTool
 }
 
 describe('real original Runtime Worker admission and native tool policy', () => {
+  it('describes the bound read-only snapshot without assuming a checkout or giving another ticket the same access', async () => {
+    const value = fixture(); value.select(value.first)
+    const h = processOwner(value, ['read', 'write'], ['sj-developer', 'sj-qa-verifier'])
+    await h.submit('snapshot'); await h.waitForWorkers(1)
+    const { policy } = h.workers[0]!
+    const names = ['read_project_repository', 'search_project_repository', 'batch_read_project_repository', 'list_project_repository_tree']
+    expect(policy.tools.map(tool => tool.name)).toEqual(expect.arrayContaining(names))
+    expect(policy.prompt).not.toMatch(/本次没有仓库权限|已提供的 repo 目录|sj-developer|sj-qa-verifier/)
+    expect(policy.prompt).toContain('只读')
+    expect(policy.prompt).toContain('快照')
+    expect(policy.prompt).toContain('path="."')
+    for (const name of names) expect(policy.prompt).toContain(name)
+    expect(policy).toMatchObject({ skillContext: { repoRole: 'none', roleSkill: undefined } })
+    expect(policy.skills.map(skill => skill.name).join(' ')).not.toMatch(/sj-developer|sj-qa-verifier/)
+
+    h.select(null, 2)
+    await h.submit('unbound'); await h.waitForWorkers(2)
+    const unbound = h.workers[1]!.policy
+    expect(unbound.promptRevision).toBe(policy.promptRevision)
+    expect(unbound.tools.some(tool => names.includes(tool.name))).toBe(false)
+    expect(unbound.prompt).toContain('本次没有仓库权限')
+    for (const name of names) expect(unbound.prompt).not.toContain(name)
+  }, 20000)
+
   it('exposes the bound repository to the actual original native Worker tool callback and preserves it during selection changes', async () => {
     const value = fixture(); value.select(value.first)
     const h = processOwner(value); await h.submit('first'); await h.waitForWorkers(1)
@@ -312,6 +336,8 @@ describe('real original Runtime Worker admission and native tool policy', () => 
     const value = fixture(); value.select(value.first)
     const h = processOwner(value, ['grep']); await h.submit('no-read'); await h.waitForWorkers(1)
     expect(h.workers[0]!.policy.tools.some(tool => tool.name === 'read_project_repository')).toBe(false)
+    expect(h.workers[0]!.policy.prompt).toContain('本次没有仓库权限')
+    expect(h.workers[0]!.policy.prompt).not.toContain('read_project_repository')
     await expect(h.workers[0]!.tool('read_project_repository', { path: 'README.md' })).rejects.toThrow('not registered')
   })
 
@@ -328,6 +354,8 @@ describe('real original Runtime Worker admission and native tool policy', () => 
     h.select(null, 3); await h.reopen()
     const restored = await h.native.api().policy(original.sessionId, false)
     expect(restored.tools.some(tool => tool.name === 'read_project_repository')).toBe(true)
+    expect(restored.prompt).toContain('read_project_repository')
+    expect(restored.prompt).not.toContain('本次没有仓库权限')
     expect(await h.runtime.management({ method: 'POST', path: `tickets/${ticketId}/retry` })).toMatchObject({ status: 200 })
     await h.waitForWorkers(3)
     expect(await h.workers[2]!.tool('read_project_repository', { path: 'README.md' })).toMatchObject({ commit: h.first, text: 'fixed repository version one\n' })
@@ -343,6 +371,8 @@ describe('real original Runtime Worker admission and native tool policy', () => 
       await h.waitForWorkers(index + 1)
     }
     expect(await h.workers[0]!.tool('read_project_repository', { path: 'README.md' })).toMatchObject({ commit: h.first, text: 'fixed repository version one\n' })
+    expect(h.workers[0]!.policy.prompt).toContain('read_project_repository')
+    expect(h.workers[1]!.policy.prompt).toContain('本次没有仓库权限')
     expect(h.workers[1]!.policy.tools.some(tool => tool.name === 'read_project_repository')).toBe(false)
     await expect(h.workers[1]!.tool('read_project_repository', { path: 'README.md' })).rejects.toThrow('not registered')
     expect(h.native.errors).toEqual([])

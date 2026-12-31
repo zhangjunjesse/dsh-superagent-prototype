@@ -9,10 +9,10 @@ import { Engine, key, type Ticket } from '../src/core/index.ts'
 import { family } from '../src/kv.ts'
 import { DelegationExecutor, type DelegationBinding } from '../src/process-runtime/delegation-executor.ts'
 import { BusinessVerification } from '../src/process-runtime/business-verification.ts'
-import { TaskFiles, verifyHostAttestedConstraints } from '../src/process-runtime/task-files.ts'
+import { TaskFiles, verifyHostAttestedConstraints, type ArtifactVersionAccess } from '../src/process-runtime/task-files.ts'
 import { MaterialFetch } from '../src/process-runtime/material-fetch.ts'
 import type { MaterialHost } from '../src/process-runtime/handoff.ts'
-import type { ArtifactReference } from '../src/process-runtime/artifact-contract.ts'
+import type { ArtifactReference, PullGrantRequest } from '../src/process-runtime/artifact-contract.ts'
 
 const { MaterialGrantStore, signHostAttestedConstraints, signReuseProof } =
   await import(new URL('../jarvis/workspace-hub/material-grant-store.mjs', import.meta.url).href)
@@ -21,7 +21,7 @@ const { Store: DailyStore } = await import(new URL('../jarvis/store.mjs', import
 const { handleArtifactRequest } = await import(new URL('../jarvis/process-runtime/artifact-http.mjs', import.meta.url).href)
 const cleanup: (() => void)[] = []
 afterEach(() => { vi.useRealTimers(); while (cleanup.length) cleanup.pop()!() })
-function fixture(visibility = 'matter_lineage', ready = true) {
+function fixture(visibility = 'matter_lineage', ready = true, count = 1) {
   const root = mkdtempSync(join(tmpdir(), 'material-grant-'))
   cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   const stateDir = join(root, 'state'), work = join(root, 'work')
@@ -35,8 +35,9 @@ function fixture(visibility = 'matter_lineage', ready = true) {
   const producerTicket = { id: 'build', execution: { directory: original },
     assignments: [{ id: 'a', state: 'ended', report: { state: ready ? 'ready' : 'blocked' } }] } as Ticket
   publisher.tickets.save(producerTicket)
-  writeFileSync(join(original, 'manual.txt'), '按原图制作')
-  files.register('build', [{ path: 'manual.txt' }])
+  const paths = Array.from({ length: count }, (_, i) => ({ path: i ? 'manual-' + i + '.txt' : 'manual.txt' }))
+  for (const { path } of paths) writeFileSync(join(original, path), '按原图制作')
+  files.register('build', paths)
   const artifact: ArtifactReference = { ...source, version: files.links('producer', 'build')[0]!.version! }
   const binding = { receiver: 'reader', ticketId: 'review', assignmentId: 'b' }
   const scope = { projectKey: 'project', matterId: 'matter', workRef: 'previous' }
@@ -345,6 +346,209 @@ it('TaskFiles resolves a stopped producer through its exact immutable version an
   }
   expect(() => files.resolveArtifactVersion(f.binding, f.artifact)).toThrow()
   expect(files.listFinalizedArtifacts(f.binding)).toEqual([])
+})
+
+it('authorizes the exact requested version before a list-only lookup and never enumerates after denial', () => {
+  const f = fixture()
+  f.finalize()
+  const events: string[] = []
+  let listed = true
+  const access: ArtifactVersionAccess = {
+    db: f.grants.db, resumeCopy: vi.fn(),
+    authorizeMaterialGrant(input) { events.push('grant'); return f.grants.authorizeMaterialGrant(input) },
+    listFinalizedArtifacts(binding) { events.push('list'); return listed ? f.grants.listFinalizedArtifacts(binding) : [] },
+  }
+  const files = new TaskFiles(f.root, f.root, { materialGrants: access })
+  const resolve = () => files.resolveArtifactVersion(f.binding, f.artifact)
+  expect(resolve).toThrow()
+  expect(events.splice(0)).toEqual(['grant'])
+  f.issue()
+  expect(resolve()).toMatchObject({ ...f.artifact, originWorkRef: 'previous' })
+  expect(events.splice(0)).toEqual(['grant', 'list'])
+  listed = false
+  expect(resolve).toThrow('无法核对已定版成果的来源或读取权限')
+  expect(events).toEqual(['grant', 'list'])
+})
+
+it.each(['receiver', 'ticketId', 'assignmentId'] as const)(
+  'rejects an otherwise valid grant for the same version issued to a different %s', field => {
+    const f = fixture()
+    f.finalize()
+    f.issue()
+    const other = { ...f.binding, [field]: 'other' }
+    f.grants.issueMaterialGrant({ ...other, artifact: f.artifact, expiresAt: Date.now() + 60_000 })
+    const grant = f.grants.authorizeMaterialGrant({ ...other, artifact: f.artifact })
+    const files = new TaskFiles(f.root, f.root, { materialGrants: f.grants })
+    const { receiver, assignmentId, ticketId } = f.binding
+    expect(files.resolveArtifactVersion({ assignmentId, ticketId, receiver }, f.artifact)).toMatchObject(f.artifact)
+    // A valid grant id and matching file alone cannot attest the recipient.
+    f.grants.authorizeMaterialGrant = () => grant
+    expect(() => files.resolveArtifactVersion(f.binding, f.artifact)).toThrow('无法核对已定版成果的来源或读取权限')
+    expect(() => files.listFinalizedArtifacts(f.binding)).toThrow('无法核对已定版成果的来源或读取权限')
+  })
+
+it.each(['canRead', 'authorityRevision', 'workRef', 'operationId', 'restrictedOps', 'expiration'])(
+  'rejects a change to %s during local version lookup even when the grant was not revoked', change => {
+    const restricted = change === 'operationId' || change === 'restrictedOps'
+    const f = fixture(restricted ? 'restricted_ops' : 'matter_lineage')
+    f.live.restrictedOps = restricted
+    f.finalize()
+    f.issue()
+    const files = new TaskFiles(f.root, f.root, { materialGrants: f.grants })
+    expect(files.resolveArtifactVersion(f.binding, f.artifact)).toMatchObject(f.artifact)
+    const lookup = f.grants.resolveArtifactVersion.bind(f.grants)
+    f.grants.resolveArtifactVersion = (input: unknown) => {
+      const row = lookup(input)
+      if (change === 'canRead') f.live.canRead = false
+      if (change === 'authorityRevision') f.live.authorityRevision++
+      if (change === 'workRef') f.live.workRef = 'other'
+      if (change === 'operationId') f.live.operationId = 'other'
+      if (change === 'restrictedOps') f.live.restrictedOps = false
+      if (change === 'expiration') vi.setSystemTime(Date.now() + 120_000)
+      return row
+    }
+    expect(() => files.resolveArtifactVersion(f.binding, f.artifact)).toThrow('无法核对已定版成果的来源或读取权限')
+  })
+
+function delegatedBasis(parent: PullGrantRequest['parent']): Ticket['mandate']['basis'] {
+  return { via: 'delegation', delegation: { parentInstanceId: parent.instanceId, delegationId: parent.delegationId,
+    parentTicketId: 'ticket-' + parent.instanceId, parentAssignmentId: 'send', parentDecisionId: 'decision', tools: ['read'] } }
+}
+
+function delegatedMaterials() {
+  const f = fixture('matter_lineage', true, 6)
+  const artifacts: ArtifactReference[] = f.finalize()
+  const calls = { list: 0, grant: 0, version: 0 }
+  const access: ArtifactVersionAccess = {
+    db: f.grants.db, resumeCopy: vi.fn(),
+    listFinalizedArtifacts(input) { calls.list++; return f.grants.listFinalizedArtifacts(input) },
+    resolveArtifactVersion(input) { calls.version++; return f.grants.resolveArtifactVersion(input) },
+    authorizeMaterialGrant(input) { calls.grant++; return f.grants.authorizeMaterialGrant(input) },
+  }
+  const files = new TaskFiles(f.stateDir, f.root, { materialGrants: access })
+  const middle = { instanceId: 'manager', delegationId: 'to-reader' }
+  const ancestor = { instanceId: 'root', delegationId: 'to-manager' }
+  const setup = (edge: PullGrantRequest['parent'], child: string, upstream?: MaterialFetch) => {
+    const { instanceId, delegationId } = edge
+    const ticketId = 'ticket-' + instanceId, assignmentId = 'send'
+    const binding = { receiver: instanceId, ticketId, assignmentId }
+    const grants = artifacts.map(artifact => f.grants.issueMaterialGrant({ ...binding, artifact, expiresAt: Date.now() + 60_000 }))
+    const basis = upstream ? delegatedBasis(ancestor) : { via: 'addressed', addressed: 'direct' }
+    f.store.tickets.save({ id: ticketId, decisionId: 'decision', origin: { triggerId: 'source' },
+      assignments: [{ id: assignmentId, state: 'running' }], mandate: { basis } } as Ticket)
+    f.store.set('process-delegation:pull-v1:' + ticketId, { decisionId: 'decision', triggerId: 'source' })
+    f.store.set('process-delegation:out:' + delegationId, { submitAttempted: true, commands: {},
+      request: { delegationId, parentTicketId: ticketId, parentAssignmentId: assignmentId, parentDecisionId: 'decision',
+        targetInstanceId: child, tools: ['read'], taskContext: { materialMode: 'pull', handoff: artifacts } } })
+    const target = { instanceId: child, organizationName: child, description: 'Read', tools: ['read' as const] }
+    const executor = new DelegationExecutor({ instanceId, workerTools: ['read'], delegationTargets: [target], materialGrants: access },
+      f.store, {} as Engine, undefined, undefined, undefined, undefined, undefined, () => files.listFinalizedArtifacts(binding))
+    const fetch = new MaterialFetch({ receiver: instanceId, store: () => f.store, files: () => files,
+      host: { run: vi.fn(), cancel: vi.fn(), materialGrants: access,
+        authorizePull: request => upstream!.authorizePull({ receiver: instanceId, request }) },
+      isPull: () => true, permits: () => true, authorized: () => artifacts,
+      pullParent: () => upstream && ancestor, upstreamPull: () => upstream && { ticketId, assignmentId },
+      parentAllowsPull: executor.authorizePull.bind(executor) })
+    return { fetch, grants }
+  }
+  const root = setup(ancestor, middle.instanceId)
+  const manager = setup(middle, 'reader', root.fetch)
+  const request: PullGrantRequest = { parent: middle, operation: 'activate', ticketId: 'review', assignmentId: 'b', artifacts,
+    pull: { id: '1'.repeat(64), revision: '2'.repeat(64), scope: '3'.repeat(64) } }
+  const authorize = (input = request) => manager.fetch.authorizePull({ receiver: 'reader', request: input })
+  return { ...f, calls, authorize, request, artifacts, managerGrants: manager.grants, access, files, parent: root.fetch, ancestor }
+}
+
+it('checks six finalized files once per synchronous pass across two delegation hops', async () => {
+  const f = delegatedMaterials()
+  await expect(f.authorize()).resolves.toEqual({ authorized: true })
+  // Manager before and after the upstream await, plus one root pass.
+  expect(f.calls).toEqual({ list: 3, grant: 18, version: 18 })
+  const last = f.artifacts.at(-1)!
+  await expect(f.authorize({ ...f.request, operation: 'confirm', artifacts: [last] })).resolves.toEqual({ authorized: true })
+  const changed = { ...last, version: { ...last.version, sha256: '0'.repeat(64) } }
+  await expect(f.authorize({ ...f.request, operation: 'catalog', pull: undefined,
+    artifacts: [...f.artifacts.slice(0, -1), changed] })).rejects.toThrow(/permission/)
+})
+
+it('consumes the child process version returned with each grant exactly once, including across two hops', async () => {
+  const f = delegatedMaterials()
+  // The remote port returns provenance with authorization. Only the immediate matching lookup can consume it.
+  delete f.access.db
+  const authorize = f.access.authorizeMaterialGrant
+  let last: ReturnType<NonNullable<ArtifactVersionAccess['resolveArtifactVersion']>> | undefined
+  f.access.authorizeMaterialGrant = input => {
+    last = undefined
+    const grant = authorize(input)
+    const { instanceId, ticketId, assignmentId, version: { bundle, path } } = input.artifact
+    last = f.grants.resolveFinalizedArtifact({ instanceId, ticketId, assignmentId, bundle, path })
+    return grant
+  }
+  f.access.resolveArtifactVersion = input => {
+    f.calls.version++
+    const row = last
+    last = undefined
+    if (row && row.instanceId === input.instanceId && row.ticketId === input.ticketId &&
+      row.assignmentId === input.assignmentId && row.version.bundle === input.bundle && row.version.path === input.path) return row
+  }
+  await expect(f.authorize()).resolves.toEqual({ authorized: true })
+  expect(f.calls).toEqual({ list: 3, grant: 18, version: 18 })
+  expect(last).toBeUndefined()
+
+  const consumer = { receiver: 'manager', ticketId: 'ticket-manager', assignmentId: 'send' }
+  expect(f.files.resolveArtifactVersion(consumer, f.artifacts[0]!)).toMatchObject({ ...f.artifacts[0], originWorkRef: 'previous' })
+  expect(last).toBeUndefined()
+  expect(f.calls).toEqual({ list: 3, grant: 19, version: 19 })
+  f.grants.revokeMaterialGrant(f.managerGrants[0])
+  expect(() => f.files.resolveArtifactVersion(consumer, f.artifacts[0]!)).toThrow()
+  expect(f.calls.version).toBe(19)
+})
+
+it('activates a direct batch in one synchronous check without repeating the catalog lookup', async () => {
+  const f = delegatedMaterials()
+  await expect(f.parent.authorizePull({ receiver: 'manager', request: { ...f.request, parent: f.ancestor,
+    ticketId: 'ticket-manager', assignmentId: 'send' } })).resolves.toEqual({ authorized: true })
+  expect(f.calls).toEqual({ list: 1, grant: 6, version: 6 })
+})
+
+it('checks the reader and both parents per page even when only a version list is available', async () => {
+  const f = delegatedMaterials()
+  delete f.access.resolveArtifactVersion
+  const parent = f.request.parent
+  const ticket = { id: 'review', decisionId: 'decision', origin: { triggerId: 'source' },
+    assignments: [{ id: 'b', state: 'running' }], mandate: { basis: delegatedBasis(parent) } } as Ticket
+  f.store.tickets.save(ticket)
+  const ids = f.artifacts.map(artifact => f.grants.issueMaterialGrant({ ...f.binding, artifact, expiresAt: Date.now() + 60_000 }))
+  const authorized = vi.fn(() => f.artifacts)
+  const reader = new MaterialFetch({ receiver: 'reader', store: () => f.store, files: () => f.files,
+    host: { materialGrants: f.access, run: vi.fn(), cancel: vi.fn(), authorizePull: f.authorize },
+    permits: () => true, isPull: () => true, pullParent: () => parent, authorized, parentAllowsPull: () => false })
+  const page = () => reader.read(ticket, 'b', 'materials', undefined, 0)
+  const versions = async () => {
+    const result = await page()
+    if (!('items' in result) || !result.items) throw new Error('Expected a catalog page')
+    return result.items.map(item => item.version).sort((a, b) => a.path.localeCompare(b.path))
+  }
+  const expected = (items: ArtifactReference[]) => items.map(item => item.version).sort((a, b) => a.path.localeCompare(b.path))
+  expect(await versions()).toEqual(expected(f.artifacts))
+  expect(f.calls).toEqual({ list: 5, grant: 30, version: 0 })
+  expect(authorized).toHaveBeenCalledTimes(2)
+  const inFlight = page()
+  f.grants.revokeMaterialGrant(ids[2])
+  await expect(inFlight).rejects.toThrow()
+  expect(await versions()).toEqual(expected(f.artifacts.filter((_, i) => i !== 2)))
+})
+
+it.each(['revoke', 'replace'])('rechecks all six files after awaiting the ancestor and refuses to activate on %s', async action => {
+  const f = delegatedMaterials()
+  const last = f.artifacts.at(-1)!
+  const path = f.access.authorizeMaterialGrant({ receiver: 'manager', ticketId: 'ticket-manager',
+    assignmentId: 'send', artifact: last }).readOnlyPath
+  const pending = f.authorize()
+  if (action === 'revoke') f.grants.revokeMaterialGrant(f.managerGrants[5])
+  else { chmodSync(path, 0o600); writeFileSync(path, '损坏的文件'); chmodSync(path, 0o400) }
+  await expect(pending).rejects.toThrow()
+  await expect(f.authorize({ ...f.request, operation: 'confirm', artifacts: [] })).rejects.toThrow(/permission/)
 })
 
 it('checks the signed reuse evidence against the exact staged bundle and rechecks it before publishing', async () => {

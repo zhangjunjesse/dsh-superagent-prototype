@@ -104,6 +104,39 @@ const layers = ['base', 'channelProfile', 'repoRole', 'roleContext', 'projectPro
 const authorOnly = /\bpush(?:es|ing)?\b|pr_number|sj\/<workRef>|git filter-branch|--auto --merge|finish the PR|提交实现和回归测试/i
 
 describe('prompt composition on one cached revision', () => {
+  it('limits the parent snapshot instructions to workers without a local repository role', () => {
+    const snapshot = { channelProfile: 'internal_delegation', repoRole: 'none', parentRepositoryReadOnly: true } as const
+    const preview = prompts.preview(snapshot)
+    expect(preview.worker).toBe(prompts.compose(snapshot))
+    expect(preview.worker).toMatch(/没有可写的本地仓库.*不得.*推送.*合并.*发布/)
+    expect(preview.orchestrator).not.toContain('read_project_repository')
+    expect(preview.orchestrator).toContain('当前阶段尚未为本轮准备仓库目录')
+    for (const mounted of [verification, author])
+      expect(prompts.compose({ ...mounted, parentRepositoryReadOnly: true })).toBe(prompts.compose(mounted))
+    expect(() => prompts.compose({ ...snapshot, roleSkill: 'sj-developer' })).toThrow('岗位技能')
+    expect(() => prompts.save({ ...defaultPrompts(), parentRepositoryReadOnly: true }, 0, 'panel')).toThrow()
+  })
+
+  it('previews a parent snapshot without changing the saved prompt or granting local access', () => {
+    const config = { ...defaultPrompts(), communication: '核对本次工作范围。' }
+    const context = { channelProfile: 'internal_delegation', repoRole: 'none' } as const
+    const previewContext = { ...context, parentRepositoryReadOnly: true }
+    const choice = { ...config, previewContext }
+    const preview = prompts.preview(choice)
+    expect(preview.worker).toBe(prompts.compose(config, 'worker', previewContext))
+    expect(preview.orchestrator).toBe(prompts.compose(config, 'orchestrator', previewContext))
+    expect(preview.worker).toContain('只读项目仓库快照')
+    expect(preview.worker).not.toMatch(/本次没有仓库权限|sj-developer|sj-qa-verifier/)
+    expect(preview.orchestrator).not.toContain('read_project_repository')
+    expect(prompts.preview({ ...config, previewContext: { ...context, parentRepositoryReadOnly: false } }))
+      .toEqual(prompts.preview({ ...config, previewContext: context }))
+    expect(prompts.preview({ ...config, previewContext: context }).worker).toContain('本次没有仓库权限')
+    expect(() => prompts.preview({ ...config, previewContext: { ...context, parentRepositoryReadOnly: 'true' } })).toThrow()
+    expect(() => prompts.preview({ ...config, previewContext: { ...previewContext, roleSkill: 'sj-developer' } })).toThrow()
+    expect(() => prompts.save(choice, 0, 'panel')).toThrow()
+    expect(prompts.current().revision).toBe(0)
+  })
+
   it('keeps requirements analysis available with read access and never turns it into a publishing role', () => {
     for (const repoRole of roles) {
       const context = { ...verification, roleSkill: 'sj-requirements', repoRole } as const
@@ -416,6 +449,79 @@ it('keeps a project-wide comparison from selecting a repository release manual',
     expect(prompt).not.toMatch(/ttjf-prod-deploy|核对发布版本和完整差异|通过 HostRepoBroker 执行获准的合并/)
   }
 })
+
+it.each(['linked matter', 'read tools only', 'no link', 'missing allowance', 'empty allowance', 'extra project', 'wrong work', 'explicit project'] as const)(
+  'checks the original Gateway workspace before admitting a Worker (%s)', async scenario => {
+    vi.stubEnv('SUPERJARVIS_WORKSPACE_PROTOCOL', '1')
+    const workspace = join(directory, 'workspace')
+    mkdirSync(workspace)
+    const native = controlledNative(async turn => {
+      if (turn.policy.role === 'orchestrator' && JSON.parse(turn.text).kind === 'candidate') await routeOriginal(turn)
+    })
+    const prepared: object[] = [], released: object[] = []
+    const wire = {
+      async call(method: string, request: object) {
+        if (method === 'releaseTicketWorkspace') { released.push(request); return { managed: true } }
+        if (method !== 'prepareTicketWorkspace') throw new Error('Unexpected workspace operation')
+        prepared.push(request)
+        if (scenario === 'no link') return { managed: false }
+        const { ticketDir, workRef } = request as { ticketDir: string; workRef: string }
+        mkdirSync(join(ticketDir, 'repo'), { recursive: true })
+        const repoScopes = [{ projectId: 'app', repoId: 'web', repoRole: 'branch-write' }]
+        if (scenario === 'extra project') repoScopes.push({ projectId: 'other', repoId: 'api', repoRole: 'branch-write' })
+        return { managed: true, workRef: scenario === 'wrong work' ? 'JW-other' : workRef, repoScopes,
+          ...(scenario !== 'missing allowance' && { allowedProjectIds: scenario === 'empty allowance' ? [] : ['app'] }) }
+      },
+    }
+    const runtime = createProcessRuntime({ instanceId: 'root', organizationName: '开发组', brainName: '助理',
+      stateDir: join(directory, 'state'), workspace, model: { provider: 'fixture', model: 'test' }, maxWorkers: 1,
+      workerTools: scenario === 'read tools only' ? ['read'] : ['read', 'write'], workerSkills: ['sj-developer'] }, {
+      run: async () => ({ text: '收到', status: 'complete' }), cancel: async () => ({}),
+    }, { native: { ...native.native, wire } })
+    try {
+      await runtime.ready
+      const text = '修复项目中的显示问题'
+      const explicit = scenario === 'explicit project'
+      await runtime.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
+        origin: { conversationId: 'linked', userMessageId: 'order', source: 'user', text, at: new Date().toISOString(),
+          userContext: explicit ? { tags: [{ id: 'proj:other', kind: 'project', name: 'Other', contextText: 'Other' }] } : {} } })
+      const { ticket, worker, error } = await vi.waitFor(() => {
+        expect(native.errors).toEqual([])
+        const ticket = runtime['original'].runtime.store.tickets.list()[0]!
+        const worker = native.deliveries.find(turn => turn.policy.role === 'worker')
+        const error = ticket?.delivery?.error ?? ticket?.assignments.at(-1)?.report?.summary
+        if (!worker && !error) throw new Error('Waiting for workspace preparation')
+        return { ticket, worker, error }
+      }, { timeout: 7000 })
+      expect(prepared.length).toBeGreaterThan(0)
+      for (const request of prepared) expect(request).toMatchObject({ source: 'jarvis', originTriggerId: ticket.origin.triggerId,
+        workRef: expect.stringMatching(/^JW-/), ticketId: ticket.id, assignmentId: ticket.assignments[0]!.id,
+        projectIds: explicit ? ['other'] : [], matterIds: [], orgIds: [] })
+      if (scenario === 'linked matter') {
+        expect(prepared).toHaveLength(1)
+        expect(worker?.policy).toMatchObject({ skillContext: { repoRole: 'branch-write', roleSkill: 'sj-developer' } })
+        expect(worker?.policy.skills.map(card => card.name)).toContain('sj-developer')
+        expect(worker?.policy.prompt).toContain('只在指定任务分支')
+        expect(worker?.policy.prompt).toContain('仅在获准时通过 HostRepoBroker 推送该分支并创建或更新本单 PR')
+        expect(worker?.policy.prompt).toContain('禁止直接写入受保护分支、合并、启用自动合并或发布')
+        expect(worker?.policy.prompt).not.toMatch(/本次仓库只读|不得改动候选|本次没有仓库权限|只读项目仓库快照/)
+      } else if (scenario === 'read tools only') {
+        expect(worker?.policy).toMatchObject({ skillContext: { repoRole: 'read-verify' } })
+        expect(worker?.policy.skills.map(card => card.name)).not.toContain('sj-developer')
+        expect(worker?.policy.prompt).toMatch(/本次仓库只读.*不得改动候选/)
+        expect(worker?.policy.prompt).not.toContain('只在指定任务分支')
+      } else if (scenario === 'no link') {
+        expect(worker?.policy.prompt).toContain('本次没有仓库权限')
+      } else {
+        expect(error).toContain('仓库信息与当前项目或任务不一致')
+        expect(worker).toBeUndefined()
+        expect(released).toMatchObject([{ ticketId: ticket.id, assignmentId: ticket.assignments[0]!.id }])
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      await runtime.close({ suspendInFlight: true })
+    }
+  }, 15_000)
 
 it('selects the migrated manual and live diff only for the Worker with the matching project and repository', async () => {
   vi.stubEnv('SUPERJARVIS_WORKSPACE_PROTOCOL', '1')

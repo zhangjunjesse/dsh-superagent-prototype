@@ -1220,8 +1220,20 @@ function selectedProjects(runtime, command, orgNodes, registry) {
     }
   }
   for (const item of context.requirementsBatch ?? (context.requirements ? [context.requirements] : [])) matterIds.add(item.matterId);
-  if (!projectIds.size && !matterIds.size && !orgIds.size) return [];
-  const data = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value ?? {};
+  const { workRef, origin: { conversationId } } = command;
+  const implicit = !projectIds.size && !matterIds.size && !orgIds.size;
+  const linked = implicit && workRef && conversationId
+    ? runtime.store.mattersForWork?.(workRef, conversationId) : undefined;
+  if (implicit && !linked?.length) return [];
+  const data = (runtime.store.settingReadOnly?.(PROJECTS_MATTERS_SETTING_ID) ??
+    runtime.store.setting(PROJECTS_MATTERS_SETTING_ID)).value ?? {};
+  // Historical links outlive the bounded workRefs list. Only a current
+  // link in this conversation can select a repository for an untagged order.
+  for (const id of linked ?? []) {
+    const matter = data.matters?.find(item => item.id === id);
+    if (Array.isArray(matter?.workRefs) && matter.workRefs.includes(workRef) &&
+        (!matter.conversationId || matter.conversationId === conversationId)) matterIds.add(id);
+  }
   for (const id of matterIds) {
     const matter = (data.matters ?? []).find(m => m.id === id);
     if (!matter || (matter.conversationId && matter.conversationId !== command.origin.conversationId))
