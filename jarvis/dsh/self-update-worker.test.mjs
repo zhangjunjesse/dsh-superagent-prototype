@@ -1202,3 +1202,222 @@ test('runUpdateTransaction default releaseTimeoutMs tolerates slow releasing abo
     }
   }
 });
+
+test('managedRecovery defaults verifyTimeoutMs to 180s while keeping non-managed defaults at 60s and honoring explicit overrides', async t => {
+  const f = fixture(t);
+  const managedRelease = { releaseId: f.targetReleaseId, isLegacyBaseline: false };
+  const legacyRelease = { releaseId: f.fromReleaseId, isLegacyBaseline: true };
+  const healthBody = (release, state) => Response.json({
+    ...readJson(f.runtimeFile),
+    ready: true,
+    app: 'jarvis',
+    runtime: 'dsh',
+    ...(!release.isLegacyBaseline && { releaseId: release.releaseId }),
+    ...(state !== undefined && { verificationState: state }),
+  });
+
+  // 1. Succeeds when verificationState turns 'ready' at 75_000 ms (past old 60s limit, within 180s).
+  let time = 0;
+  await verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+    isPidAlive: f.deps.isPidAlive,
+    pollMs: 5000,
+    now: () => time,
+    delay: async ms => { time += ms; },
+    fetchImpl: async url => url.endsWith('/api/health')
+      ? healthBody(managedRelease, time >= 75_000 ? 'ready' : 'releasing')
+      : new Response('<html></html>', { headers: { 'content-type': 'text/html; charset=utf-8' } }),
+  });
+  assert.ok(time >= 85_000 && time < 180_000, `Expected completion around 85s, got ${time}`);
+
+  // 2. Times out at 180_000 ms (bounded) when never ready.
+  time = 0;
+  await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+    isPidAlive: f.deps.isPidAlive,
+    pollMs: 5000,
+    now: () => time,
+    delay: async ms => { time += ms; },
+    fetchImpl: async url => url.endsWith('/api/health')
+      ? healthBody(managedRelease, 'releasing')
+      : new Response('<html></html>', { headers: { 'content-type': 'text/html; charset=utf-8' } }),
+  }), /验证超时/);
+  assert.ok(time >= 180_000 && time <= 185_000, `Expected ~180s timeout, got ${time}`);
+
+  // 3. Respects explicit verifyTimeoutMs (both 3s and 45s) and explicit releaseTimeoutMs (90s) on managedRecovery.
+  for (const [opts, expected] of [
+    [{ verifyTimeoutMs: 3000, pollMs: 500 }, [3000, 10_000]],
+    [{ verifyTimeoutMs: 45_000, pollMs: 5000 }, [45_000, 55_000]],
+    [{ releaseTimeoutMs: 90_000, pollMs: 5000 }, [90_000, 100_000]],
+  ]) {
+    time = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive,
+      ...opts,
+      now: () => time,
+      delay: async ms => { time += ms; },
+      fetchImpl: async url => url.endsWith('/api/health')
+        ? healthBody(managedRelease, 'releasing')
+        : new Response('<html></html>', { headers: { 'content-type': 'text/html; charset=utf-8' } }),
+    }), /验证超时/);
+    assert.ok(time >= expected[0] && time <= expected[1], `Expected timeout in ${expected}, got ${time}`);
+  }
+
+  // 4. Legacy baseline (no beginRelease) and beginRelease-present modes still default to 60_000 ms.
+  time = 0;
+  await assert.rejects(verifyService(f.home, legacyRelease, { pid: 56780 }, false, {
+    isPidAlive: f.deps.isPidAlive,
+    pollMs: 5000,
+    now: () => time,
+    delay: async ms => { time += ms; },
+    fetchImpl: async () => new Response(null, { status: 503 }),
+  }), /验证超时/);
+  assert.ok(time >= 60_000 && time < 70_000, `Expected legacy baseline 60s timeout, got ${time}`);
+
+  time = 0;
+  await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+    isPidAlive: f.deps.isPidAlive,
+    pollMs: 5000,
+    now: () => time,
+    delay: async ms => { time += ms; },
+    fetchImpl: async () => new Response(null, { status: 503 }),
+  }, () => true), /验证超时/);
+  assert.ok(time >= 60_000 && time < 70_000, `Expected verifying 60s timeout, got ${time}`);
+});
+
+test('mid-soak transient TimeoutError allows one uninterrupted soak reset while failing immediately on stalled 503, external abort, flapping, and real drops', async t => {
+  const f = fixture(t);
+  const managedRelease = { releaseId: f.targetReleaseId, isLegacyBaseline: false };
+  const htmlOk = () => new Response('<html></html>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  const healthOk = () => Response.json({
+    ...readJson(f.runtimeFile),
+    ready: true,
+    app: 'jarvis',
+    runtime: 'dsh',
+    releaseId: f.targetReleaseId,
+    verificationState: 'ready',
+  });
+
+  // 1. Single TimeoutError on /api/health resets uninterrupted soak from the next healthy sample and preserves beginRelease transition.
+  {
+    let time = 0, healthCalls = 0, released = 0;
+    await verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, minSoakMs: 60, pollMs: 10, now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async (url, { signal }) => {
+        assert.ok(signal instanceof AbortSignal);
+        if (url.endsWith('/api/health')) {
+          healthCalls++;
+          if (healthCalls === 2) throw new DOMException('timed out', 'TimeoutError');
+          return healthOk();
+        }
+        return htmlOk();
+      },
+    }, () => { released++; return true; });
+    assert.equal(released, 1);
+    assert.ok(healthCalls >= 5 && time >= 80, `Expected reset soak >= 80ms after t=10 timeout, got time=${time}, calls=${healthCalls}`);
+  }
+
+  // 2. Single TimeoutError on /jarvis/ HTML mid-soak recovers and finishes soak.
+  {
+    let time = 0, pageCalls = 0;
+    await verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, minSoakMs: 60, pollMs: 10, now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async url => {
+        if (url.endsWith('/api/health')) return healthOk();
+        pageCalls++;
+        if (pageCalls === 2) throw new DOMException('timed out', 'TimeoutError');
+        return htmlOk();
+      },
+    });
+    assert.ok(pageCalls >= 5 && time >= 80);
+  }
+
+  // 3. Immediate failure scenarios mid-soak (stalled 503, JSON 503, external AbortError, double/cross/flapping timeout, page drops, network error).
+  for (const kind of [
+    'double-health-timeout', 'cross-endpoint-timeout', 'flapping-timeout',
+    'stalled-503', 'json-503', 'external-abort', 'network-error',
+    'page-503', 'page-bad-mime', 'page-bad-html', 'page-double-timeout',
+  ]) {
+    let time = 0, healthCalls = 0, pageCalls = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive,
+      minSoakMs: 60,
+      pollMs: 10,
+      probeTimeoutMs: 15,
+      now: () => time,
+      delay: async ms => { time += ms; },
+      fetchImpl: async (url, { signal }) => {
+        if (url.endsWith('/api/health')) {
+          healthCalls++;
+          if (kind === 'double-health-timeout' && (healthCalls === 2 || healthCalls === 3)) throw new DOMException('timed out', 'TimeoutError');
+          if (kind === 'cross-endpoint-timeout' && healthCalls === 3) throw new DOMException('timed out', 'TimeoutError');
+          if (kind === 'flapping-timeout' && (healthCalls === 2 || healthCalls === 4)) throw new DOMException('timed out', 'TimeoutError');
+          if (kind === 'stalled-503' && healthCalls === 2) {
+            return new Response(new ReadableStream({
+              start(controller) { signal.addEventListener('abort', () => controller.error(signal.reason), { once: true }); },
+            }), { status: 503 });
+          }
+          if (kind === 'json-503' && healthCalls === 2) return Response.json({ ready: true }, { status: 503 });
+          if (kind === 'external-abort' && healthCalls === 2) {
+            assert.equal(signal.aborted, false);
+            throw new DOMException('aborted', 'AbortError');
+          }
+          if (kind === 'network-error' && healthCalls === 2) throw new TypeError('fetch failed');
+          return healthOk();
+        }
+        pageCalls++;
+        if (kind === 'cross-endpoint-timeout' && pageCalls === 2) throw new DOMException('timed out', 'TimeoutError');
+        if (kind === 'page-503' && pageCalls === 2) return new Response('down', { status: 503, headers: { 'content-type': 'text/html' } });
+        if (kind === 'page-bad-mime' && pageCalls === 2) return new Response('<html></html>', { headers: { 'content-type': 'text/plain' } });
+        if (kind === 'page-bad-html' && pageCalls === 2) return new Response('not-html', { headers: { 'content-type': 'text/html' } });
+        if (kind === 'page-double-timeout' && (pageCalls === 2 || pageCalls === 3)) throw new DOMException('timed out', 'TimeoutError');
+        return htmlOk();
+      },
+    }), /未能持续运行/, kind);
+    const expectedHealth = kind === 'double-health-timeout' || kind === 'cross-endpoint-timeout' || kind === 'page-double-timeout' ? 3
+      : kind === 'flapping-timeout' ? 4 : 2;
+    assert.equal(healthCalls, expectedHealth, kind);
+  }
+
+  // 4. expectedChildren drop mid-soak, dead PID during timeout, and probeTimeoutMs clamping near deadline fail immediately.
+  {
+    const processes = join(f.stateDir, 'processes.json');
+    const childRow = (id, state = 'ready') => ({ instanceId: id, phase: 'running', startup: { state } });
+    writeJsonAtomic(processes, { hostPid: 56780, instances: [childRow('root'), childRow('b')] });
+    let time = 0, calls = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, expectedChildren: ['b'], minSoakMs: 60, pollMs: 10,
+      now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async url => {
+        if (url.endsWith('/api/health')) {
+          calls++;
+          if (calls === 2) writeJsonAtomic(processes, { hostPid: 56780, instances: [childRow('root')] });
+          return healthOk();
+        }
+        return htmlOk();
+      },
+    }), /未能持续运行.*b/);
+  }
+  {
+    let calls = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: () => calls < 2, minSoakMs: 60, pollMs: 10,
+      fetchImpl: async url => {
+        if (url.endsWith('/api/health')) {
+          calls++;
+          if (calls === 2) throw new DOMException('timed out', 'TimeoutError');
+          return healthOk();
+        }
+        return htmlOk();
+      },
+    }), /意外退出/);
+  }
+  {
+    const started = performance.now();
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, verifyTimeoutMs: 25, probeTimeoutMs: 5000, pollMs: 5,
+      fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+    }), /验证超时/);
+    assert.ok(performance.now() - started < 1000);
+  }
+});
