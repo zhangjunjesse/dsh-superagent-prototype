@@ -266,12 +266,11 @@ export class SelfUpdateService {
 
   // The watchdog lives outside this process. Only a held startup needs a
   // timer. Keep admission closed until the original owners are ready again.
-  onVerificationReleased(resume, ready) {
+  onVerificationReleased(resume, ready, afterRelease) {
     if (this.closed || this.releasePending || this.releasing) return;
     this.releasePending = true;
     let sawTransaction = false;
-    const check = () => {
-      if (this.closed) return;
+    const settleRecord = () => {
       let record = this.verificationRecord();
       if (frozenPhases.has(record.phase)) sawTransaction = true;
       // The worker commits the result before the final transaction write.
@@ -280,6 +279,29 @@ export class SelfUpdateService {
         this.summary();
         record = this.verificationRecord();
       }
+      return record;
+    };
+    const notifyReleased = () => {
+      if (this.closed || typeof afterRelease !== 'function') return;
+      const record = settleRecord();
+      if (this.releaseFailed || record.recovery || this.needsRecovery()) {
+        this.verificationTimer = undefined;
+        return;
+      }
+      if (!frozenPhases.has(record.phase) && !this.isWriteFrozen()) {
+        this.verificationTimer = undefined;
+        if (record.phase && !['completed', 'rolled_back'].includes(record.phase)) return;
+        Promise.resolve().then(() => afterRelease()).catch(error => {
+          this.runtime?.ctx?.logger?.warn?.('升级后仓库同步失败：' + (error?.message ?? error));
+        });
+        return;
+      }
+      this.verificationTimer = setTimeout(notifyReleased, 250);
+      this.verificationTimer.unref();
+    };
+    const check = () => {
+      if (this.closed) return;
+      const record = settleRecord();
       if (record.recovery || sawTransaction && !record.phase ||
           frozenPhases.has(record.phase) && record.phase !== 'releasing') {
         this.verificationTimer = setTimeout(check, 250);
@@ -288,16 +310,21 @@ export class SelfUpdateService {
       }
       this.verificationTimer = undefined;
       this.releasing = Promise.resolve().then(async () => {
-        if (this.closed) return;
-        await resume();
-        if (this.closed) return;
-        await ready?.();
-        this.releaseComplete = true;
-        this.releasePending = false;
-      }).catch(() => {
-        this.releaseFailed = true;
-        this.releasePending = false;
-        this.runtime?.ctx?.logger?.warn?.('升级后未能恢复所有任务，已暂停修改数据，请检查服务日志。');
+        let released = false;
+        try {
+          if (this.closed) return;
+          await resume();
+          if (this.closed) return;
+          await ready?.();
+          this.releaseComplete = true;
+          this.releasePending = false;
+          released = true;
+        } catch {
+          this.releaseFailed = true;
+          this.releasePending = false;
+          this.runtime?.ctx?.logger?.warn?.('升级后未能恢复所有任务，已暂停修改数据，请检查服务日志。');
+        }
+        if (released) notifyReleased();
       });
     };
     check();

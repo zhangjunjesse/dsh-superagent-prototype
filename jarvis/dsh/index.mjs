@@ -371,6 +371,10 @@ export async function apply(ctx, config) {
         }
         throw error;
       } finally { bindUpdateGuards(runtime, selfUpdate); }
+    }, undefined, () => {
+      if (stopping) return;
+      if (system?.manager) return system.manager.syncRepoRegistry();
+      if (runtime.repoOwners) return runtime.syncRepoRegistry(runtime.repoOwners);
     });
   }
   const { tasks, handler } = createJarvisDshService(ctx, runtime, { csrf, system, systemError, get modelTests() { return modelTests; },

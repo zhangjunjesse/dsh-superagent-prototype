@@ -293,7 +293,8 @@ export class SystemControl {
     catch (cause) { throw new SystemControlError(500, '已保存的 Worker 设置应用记录无效，原文件已保留，请检查服务日志', { cause }); }
     this.manager = new ProcessManager(ctx, { rootDir: this.rootDir, instances: this.nodes ? this.runtimeConfig(this.nodes) : [] },
       { ...managerOptions, healthInspector: this.healthInspector, autoWakeChildren: this.autoWakeChildren, executionHeld,
-        canAutoWakeTarget: id => !this.executionHeld && !this.closing && !this.saving && !this.actions.has(id)
+        canAutoWakeTarget: id => !this.executionHeld && !this.closing && !this.saving
+          && (!this.actions.has(id) || (this.actions.get(id)?.autoWake === true && !!this.actions.get(id)?.promise))
           && !this.capabilities.affected(id) && Boolean(this.nodes?.some(n => n.id === id))
           && (typeof managerOptions?.canAutoWakeTarget === 'function' ? managerOptions.canAutoWakeTarget(id) !== false : true),
         wakeTarget: (id, checkSource) => this.autoWakeInstance(id, checkSource),
@@ -402,22 +403,66 @@ export class SystemControl {
       };
       const orderedChildren = [...toRestore].sort((a, b) => depthOf(b) - depthOf(a) || a.localeCompare(b));
       for (const childId of orderedChildren) {
-        if (this.closing || this.manager.closing || this.rootIntent !== intent) return;
-        if (this.capabilities.affected(childId)) continue;
-        const childNode = byId.get(childId), childInst = this.manager.instances.get(childId);
-        if (!childNode || !childInst || (childInst.phase === 'running' && !childInst.cleanupPending)) continue;
-        if (existsSync(join(this.stateDirectory(childId), COPY_SEED_FAILED_FILE))) continue;
-        try {
-          await this.checkExecution(childNode);
-          if (this.closing || this.manager.closing || this.rootIntent !== intent) return;
-          const guard = () => {
-            if (this.closing || this.rootIntent !== intent || this.manager.instances.get(childId) !== childInst ||
-              childInst.explicitlyStopped || this.capabilities.affected(childId)) throw new SystemControlError(409, '自动恢复已被配置或停止请求取代');
+        if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent) return;
+        const recordFailure = (childInst, error) => {
+          if (!this.closing && !this.saving && !this.manager.closing && this.rootIntent === intent
+            && !childInst.explicitlyStopped && !this.capabilities.affected(childId) && childInst.phase !== 'running') {
+            childInst.error = `实例自动恢复失败：${error.message}`;
+            this.manager.record();
+          }
+        };
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent) return;
+          if (this.capabilities.affected(childId)) break;
+          const childNode = byId.get(childId), childInst = this.manager.instances.get(childId);
+          if (!childNode || !childInst || childInst.explicitlyStopped || (childInst.phase === 'running' && !childInst.cleanupPending)) break;
+          if (existsSync(join(this.stateDirectory(childId), COPY_SEED_FAILED_FILE))) break;
+          const existing = this.actions.get(childId);
+          if (existing) {
+            if (!existing.autoWake || !existing.promise) break;
+            existing.independent = true;
+            let callerCheckAbort = false;
+            try {
+              await existing.promise;
+            } catch (error) {
+              if (error !== undefined && error === existing.callerCheckError) callerCheckAbort = true;
+              else recordFailure(childInst, error);
+            }
+            if (!callerCheckAbort) break;
+            continue;
+          }
+          const operation = {
+            action: 'start',
+            autoWake: true,
+            independent: true,
+            sourceChecks: new Set(),
+            callerCheckError: undefined,
+            promise: null,
           };
-          await this.manager.start(childId, { guard });
-        } catch (error) {
-          childInst.error = `实例自动恢复失败：${error.message}`;
-          this.manager.record();
+          this.actions.set(childId, operation);
+          operation.promise = (async () => {
+            try {
+              await this.checkExecution(childNode);
+              if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent) return;
+              const guard = () => {
+                if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent || this.actions.get(childId) !== operation ||
+                  this.manager.instances.get(childId) !== childInst ||
+                  childInst.explicitlyStopped || this.capabilities.affected(childId) ||
+                  existsSync(join(this.stateDirectory(childId), COPY_SEED_FAILED_FILE))) throw new SystemControlError(409, '自动恢复已被配置或停止请求取代');
+              };
+              guard();
+              await this.manager.start(childId, { guard });
+            } finally {
+              this.invalidateExecutionView(childId);
+              if (this.actions.get(childId) === operation) this.actions.delete(childId);
+            }
+          })();
+          try {
+            await operation.promise;
+          } catch (error) {
+            recordFailure(childInst, error);
+          }
+          break;
         }
       }
     }
@@ -429,9 +474,9 @@ export class SystemControl {
   }
   async autoWakeInstance(id, checkSource) {
     this.assertExecutionAllowed();
+    checkSource?.();
     const existing = this.actions.get(id);
-    if (existing?.autoWake && existing.promise) return existing.promise;
-    if (this.closing || this.saving || existing || this.capabilities.affected(id)) {
+    if (this.closing || this.saving || (existing && (!existing.autoWake || !existing.promise)) || this.capabilities.affected(id)) {
       throw new SystemControlError(409, '目标组织正在变更或启停，暂不能自动唤醒');
     }
     const node = this.nodes?.find(item => item.id === id);
@@ -442,16 +487,43 @@ export class SystemControl {
     if (existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
       throw new SystemControlError(409, '复制配置未生效，暂不能自动唤醒');
     }
-    const operation = { action: 'start', autoWake: true, promise: null };
+    if (existing) {
+      if (checkSource) existing.sourceChecks.add(checkSource);
+      try {
+        await existing.promise;
+      } finally {
+        if (checkSource) existing.sourceChecks.delete(checkSource);
+      }
+      checkSource?.();
+      return;
+    }
+    const operation = {
+      action: 'start',
+      autoWake: true,
+      independent: false,
+      sourceChecks: new Set(checkSource ? [checkSource] : []),
+      callerCheckError: undefined,
+      promise: null,
+    };
     this.actions.set(id, operation);
     operation.promise = (async () => {
       try {
         await this.checkExecution(node);
         const guard = () => {
-          checkSource?.();
           if (this.closing || this.saving || this.actions.get(id) !== operation || this.manager.instances.get(id) !== inst
             || this.capabilities.affected(id) || inst.explicitlyStopped || existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
             throw new SystemControlError(409, '自动唤醒已被保存或停止请求取代');
+          }
+          if (!operation.independent && operation.sourceChecks.size > 0) {
+            let passed = 0, lastError;
+            for (const check of operation.sourceChecks) {
+              try { check(); passed++; }
+              catch (error) { lastError = error; }
+            }
+            if (!passed) {
+              operation.callerCheckError = lastError;
+              throw lastError;
+            }
           }
         };
         guard();
@@ -461,7 +533,12 @@ export class SystemControl {
         if (this.actions.get(id) === operation) this.actions.delete(id);
       }
     })();
-    return operation.promise;
+    try {
+      await operation.promise;
+    } finally {
+      if (checkSource) operation.sourceChecks.delete(checkSource);
+    }
+    checkSource?.();
   }
   commitConfiguration({ revision, nodes, identities, capabilityApplications = this.capabilities.records }) {
     this.assertExecutionAllowed();

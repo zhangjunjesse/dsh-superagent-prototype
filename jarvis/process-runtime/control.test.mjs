@@ -1346,3 +1346,207 @@ test('idle management teardown survives failed event and status writes', { timeo
     record.mock.restore();
   }
 });
+
+test('restoreRuntime serializes with concurrent autoWakeInstance on the same child organization', async t => {
+  const control = new SystemControl({}, options()), manager = control.manager;
+  t.after(() => control.close());
+  const saved = await setup(control);
+  await control.action('root', 'start', saved.revision);
+  control.rootIntent = { ...control.rootIntent, desiredRunning: true, confirmed: true };
+  control.autoWakeChildren = true;
+  t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+  const origCheck = control.checkExecution.bind(control);
+  let checkEntered = Promise.withResolvers(), checkGate = Promise.withResolvers(), checkCount = 0;
+  t.mock.method(control, 'checkExecution', async (node, ...rest) => {
+    if (node?.id === 'research') {
+      checkCount++;
+      checkEntered.resolve();
+      await checkGate.promise;
+    }
+    return origCheck(node, ...rest);
+  });
+  let childStarts = 0;
+  const origStart = manager.start.bind(manager);
+  t.mock.method(manager, 'start', (id, ...rest) => {
+    if (id === 'research') childStarts++;
+    return origStart(id, ...rest);
+  });
+
+  // Case 1: restoreRuntime enters checkExecution first; concurrent autoWakeInstance joins the same operation.
+  const restoring = control.restoreRuntime();
+  await checkEntered.promise;
+  const waking = control.autoWakeInstance('research');
+  checkGate.resolve();
+  await Promise.all([restoring, waking]);
+  const child = manager.instance('research');
+  assert.equal(childStarts, 1);
+  assert.equal(checkCount, 1);
+  assert.equal(child.phase, 'running');
+  assert.equal(child.error, undefined);
+
+  // Case 2: autoWakeInstance enters checkExecution first; concurrent restoreRuntime joins without racing.
+  await manager.stop('research');
+  child.explicitlyStopped = false;
+  checkEntered = Promise.withResolvers();
+  checkGate = Promise.withResolvers();
+  checkCount = 0;
+  childStarts = 0;
+  const wakeFirst = control.autoWakeInstance('research');
+  await checkEntered.promise;
+  const restoreSecond = control.restoreRuntime();
+  checkGate.resolve();
+  await Promise.all([wakeFirst, restoreSecond]);
+  assert.equal(childStarts, 1);
+  assert.equal(checkCount, 1);
+  assert.equal(child.phase, 'running');
+  assert.equal(child.error, undefined);
+});
+
+test('restoreRuntime handles caller-check aborts, action cleanup, explicitlyStopped/saving flips, and delegation wake', async t => {
+  // 1. Caller check rejects while restoreRuntime joins an in-flight autoWakeInstance: caller rejects, child still starts cleanly.
+  {
+    const control = new SystemControl({}, options()), manager = control.manager;
+    t.after(() => control.close());
+    const saved = await setup(control);
+    await control.action('root', 'start', saved.revision);
+    control.rootIntent = { ...control.rootIntent, desiredRunning: true, confirmed: true };
+    control.autoWakeChildren = true;
+    t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+    const child = manager.instance('research');
+    const origCheck = control.checkExecution.bind(control);
+    let checkEntered = Promise.withResolvers(), checkGate = Promise.withResolvers();
+    t.mock.method(control, 'checkExecution', async (node, ...rest) => {
+      if (node?.id === 'research') {
+        checkEntered.resolve();
+        await checkGate.promise;
+      }
+      return origCheck(node, ...rest);
+    });
+    const callerErr = new Error('caller generation changed');
+    let callerInvalid = false;
+    const wake = control.autoWakeInstance('research', () => {
+      if (callerInvalid) throw callerErr;
+    });
+    await checkEntered.promise;
+    const restoring = control.restoreRuntime();
+    callerInvalid = true;
+    checkGate.resolve();
+    await assert.rejects(wake, err => err === callerErr);
+    await restoring;
+    assert.equal(child.phase, 'running');
+    assert.equal(child.error, undefined);
+    assert.equal(control.actions.has('research'), false);
+  }
+
+  // 2. If an in-flight autoWake rejects strictly with callerCheckError before restoreRuntime marks independent, restoreRuntime retries cleanly without recording an error.
+  {
+    const control = new SystemControl({}, options()), manager = control.manager;
+    t.after(() => control.close());
+    const saved = await setup(control);
+    await control.action('root', 'start', saved.revision);
+    control.rootIntent = { ...control.rootIntent, desiredRunning: true, confirmed: true };
+    control.autoWakeChildren = true;
+    t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+    const child = manager.instance('research');
+    const callerErr = new Error('stale parent ticket');
+    const op = { action: 'start', autoWake: true, callerCheckError: callerErr, promise: null };
+    op.promise = (async () => {
+      await Promise.resolve();
+      if (control.actions.get('research') === op) control.actions.delete('research');
+      throw callerErr;
+    })();
+    op.promise.catch(() => {});
+    control.actions.set('research', op);
+    await control.restoreRuntime();
+    assert.equal(child.phase, 'running');
+    assert.equal(child.error, undefined);
+    assert.equal(control.actions.has('research'), false);
+  }
+
+  // 3. Failed checkExecution/start clears control.actions on error and records error when still recoverable.
+  {
+    const control = new SystemControl({}, options()), manager = control.manager;
+    t.after(() => control.close());
+    const saved = await setup(control);
+    await control.action('root', 'start', saved.revision);
+    control.rootIntent = { ...control.rootIntent, desiredRunning: true, confirmed: true };
+    control.autoWakeChildren = true;
+    t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+    const origCheck = control.checkExecution.bind(control);
+    t.mock.method(control, 'checkExecution', async (node, ...rest) => {
+      if (node?.id === 'research') throw new Error('bad child model');
+      return origCheck(node, ...rest);
+    });
+    await control.restoreRuntime();
+    const child = manager.instance('research');
+    assert.equal(child.phase, 'stopped');
+    assert.match(child.error, /bad child model/);
+    assert.equal(control.actions.has('research'), false);
+  }
+
+  // 4. explicitlyStopped flipping mid-checkExecution aborts cleanly without error, and saving = true prevents restoreRuntime start.
+  {
+    const control = new SystemControl({}, options()), manager = control.manager;
+    t.after(() => control.close());
+    const saved = await setup(control);
+    await control.action('root', 'start', saved.revision);
+    control.rootIntent = { ...control.rootIntent, desiredRunning: true, confirmed: true };
+    control.autoWakeChildren = true;
+    t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+    const child = manager.instance('research');
+    const origCheck = control.checkExecution.bind(control);
+    t.mock.method(control, 'checkExecution', async (node, ...rest) => {
+      if (node?.id === 'research') child.explicitlyStopped = true;
+      return origCheck(node, ...rest);
+    });
+    await control.restoreRuntime();
+    assert.equal(child.phase, 'stopped');
+    assert.equal(child.error, undefined);
+    assert.equal(control.actions.has('research'), false);
+
+    child.explicitlyStopped = false;
+    control.saving = true;
+    await control.restoreRuntime();
+    assert.equal(child.phase, 'stopped');
+    assert.equal(child.error, undefined);
+    control.saving = false;
+  }
+
+  // 5. Concurrent manager.ensureRunningForDelegation() during restoreRuntime checkExecution joins via canAutoWakeTarget + wakeTarget.
+  {
+    const control = new SystemControl({}, options()), manager = control.manager;
+    t.after(() => control.close());
+    const saved = await setup(control);
+    await control.action('root', 'start', saved.revision);
+    control.rootIntent = { ...control.rootIntent, desiredRunning: true, confirmed: true };
+    control.autoWakeChildren = true;
+    t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+    const root = manager.instance('root'), child = manager.instance('research');
+    let checkEntered = Promise.withResolvers(), checkGate = Promise.withResolvers();
+    const origCheck = control.checkExecution.bind(control);
+    let checkCalls = 0, childStarts = 0;
+    t.mock.method(control, 'checkExecution', async (node, ...rest) => {
+      if (node?.id === 'research') {
+        checkCalls++;
+        checkEntered.resolve();
+        await checkGate.promise;
+      }
+      return origCheck(node, ...rest);
+    });
+    const origStart = manager.start.bind(manager);
+    t.mock.method(manager, 'start', (id, ...rest) => {
+      if (id === 'research') childStarts++;
+      return origStart(id, ...rest);
+    });
+    const restoring = control.restoreRuntime();
+    await checkEntered.promise;
+    assert.equal(manager.canAutoWakeTarget('research'), true);
+    const delegating = manager.ensureRunningForDelegation(root, child, () => {});
+    checkGate.resolve();
+    await Promise.all([restoring, delegating]);
+    assert.equal(childStarts, 1);
+    assert.equal(checkCalls, 1);
+    assert.equal(child.phase, 'running');
+    assert.equal(control.actions.has('research'), false);
+  }
+});

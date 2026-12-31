@@ -13,6 +13,7 @@ const usage = `用法  node scripts/self-update-control.mjs <命令> --home <工
 
   --mode drain|immediate  默认等任务结束。immediate 会立即开始安全停机
   --restore-backup        仅限 rollback。恢复上一版本的备份，会覆盖备份之后的数据
+  --keep-current-data     仅限 recover。当因备份后有新记录而暂停且未覆盖恢复时，保留当前数据并切回原版本
   --wait                  等待更新结束，直接退出命令不会中止后台更新
   --json                  输出 JSON`;
 
@@ -26,7 +27,7 @@ const labels = {
 function parse(argv) {
   const { values, positionals, tokens } = parseArgs({ args: argv, allowPositionals: true, tokens: true, options: {
     home: { type: 'string' }, release: { type: 'string' }, mode: { type: 'string' },
-    'restore-backup': { type: 'boolean' }, wait: { type: 'boolean' }, json: { type: 'boolean' },
+    'restore-backup': { type: 'boolean' }, 'keep-current-data': { type: 'boolean' }, wait: { type: 'boolean' }, json: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) return { help: true };
@@ -35,6 +36,7 @@ function parse(argv) {
   const allowed = new Set(['home', 'json']);
   if (['apply', 'rollback'].includes(action)) for (const key of ['mode', 'release', 'wait']) allowed.add(key);
   if (action === 'rollback') allowed.add('restore-backup');
+  if (action === 'recover') allowed.add('keep-current-data');
   for (const { kind, name } of tokens) {
     if (kind === 'option' && !allowed.delete(name)) throw new Error(`请检查选项 --${name} 是否重复或不适用于 ${action}。`);
   }
@@ -91,9 +93,10 @@ async function waitForResult(home, txId) {
   }
 }
 
-async function run({ home, action, mode = 'drain', release, wait, 'restore-backup': restoreBackup = false }) {
+async function run({ home, action, mode = 'drain', release, wait, 'restore-backup': restoreBackup = false,
+  'keep-current-data': keepCurrentData = false }) {
   if (action === 'status') return updater.readSelfUpdateState(home);
-  if (action === 'recover') return updater.recoverInterruptedUpdate(home);
+  if (action === 'recover') return updater.recoverInterruptedUpdate(home, { keepCurrentData: !!keepCurrentData });
   const tx = updater.createTransaction(home, { action, targetReleaseId: release, mode, restoreBackup });
   let worker;
   try {
@@ -118,6 +121,7 @@ function describe(result) {
     result.txId && '更新编号  ' + result.txId,
     result.targetReleaseId && '目标版本  ' + result.targetReleaseId,
     result.activeReleaseId && '当前版本  ' + result.activeReleaseId,
+    result.keptCurrentData && '已保留备份后写入的当前数据，未从备份覆盖恢复',
     result.error, warning,
   ].filter(Boolean).join('\n');
   const release = item => item && [item.releaseId, item.title].filter(Boolean).join('  ');

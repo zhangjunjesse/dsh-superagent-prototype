@@ -2243,7 +2243,8 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
   const paths = resolveSelfUpdatePaths(home);
   const { verifyService, wantsRoot } = await import('./self-update-worker.mjs');
   const { inspectState: inspect = inspectState, startService: start = startService,
-    stopService: stop = stopService, isPidAlive = defaultIsPidAlive } = deps;
+    stopService: stop = stopService, isPidAlive = defaultIsPidAlive, keepCurrentData = false } = deps;
+  if (typeof keepCurrentData !== 'boolean') throw problem(400, '恢复参数不正确。');
   const { tx, state, unlock } = withMetadata(home, files => {
     const tx = reconcile(files);
     if (active(tx)) throw problem(409, '更新程序仍在运行，请等待它退出后再恢复。');
@@ -2305,6 +2306,15 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     } else if (undo && !backupId) throw writerError('找不到中断前的数据备份，无法确认恢复。');
     const dataRestored = !!backupId && !journal &&
       (tx?.restoredBackupId === backupId || (prior?.backupId === backupId && prior.dataRestored === true));
+    if (keepCurrentData) {
+      const txResultCode = tx?.result && (!tx.result.txId || tx.result.txId === tx.id) ? tx.result.code : undefined;
+      const stateCode = state.lastResult?.txId && tx?.id && state.lastResult.txId === tx.id ? state.lastResult.code : undefined;
+      const failureCode = txResultCode ?? tx?.code ?? stateCode;
+      if (!interrupted || !undo || tx?.action !== 'apply' || failureCode !== 'SELF_UPDATE_NEWER_RECORDS' ||
+          stat(paths.restoreJournalFile) || dataRestored) {
+        throw problem(409, '仅当更新因备份后存在新记录而暂停且未开始覆盖恢复时，才允许保留当前数据恢复。');
+      }
+    }
     const recovery = { releaseId, txId: tx?.id, backupId, dataRestored, startedAt: now(), trackedPids: prior?.trackedPids ?? [],
       workspaceDirs: [...new Set([...(journal?.workspaceDirs ?? []), ...(prior?.workspaceDirs ?? []),
         ...(interrupted && tx.workspaceDirs || [])])] };
@@ -2361,10 +2371,10 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       const options = { paths: runtimePaths, isPidAlive, trackedPids, savedWorkspaces: recovery.workspaceDirs };
       if (split) {
         const switchRelease = () => atomicSwitchReleaseLink(home, release.snapshotPath, { profile: runtimePaths.profile });
-        if (backupId && !dataRestored) switchWithBackupCheck(home, backupId, options, switchRelease);
+        if (backupId && !dataRestored && !keepCurrentData) switchWithBackupCheck(home, backupId, options, switchRelease);
         else switchRelease();
       }
-      if (backupId && !dataRestored) {
+      if (backupId && !dataRestored && !keepCurrentData) {
         restorePrecisionBackup(home, backupId, options);
         checkedRestore = true;
         recovery.dataRestored = true;
@@ -2414,7 +2424,8 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     }
     const id = randomUUID();
     const result = { id, resultId: id, status: 'recovered', action: 'recover', activeReleaseId: releaseId,
-      restoredReleaseId: releaseId, backupId, needsRecovery: false, finishedAt: now(), dismissed: false };
+      restoredReleaseId: releaseId, backupId, ...(keepCurrentData && { keptCurrentData: true }),
+      needsRecovery: false, finishedAt: now(), dismissed: false };
     clearDrainProbe(home);
     record({ currentReleaseId: releaseId, current: release, recoveredTxId: tx?.id, needsRecovery: false,
       recovery: null, lastResult: result });
