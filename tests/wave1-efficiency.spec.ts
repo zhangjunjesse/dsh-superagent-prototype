@@ -111,10 +111,10 @@ async function batch(count = 3, size = 50, names?: string[]) {
   }
   const owner = { receiver: 'worker', store: () => store, files: () => files, host, isPull: () => true,
     permits: () => true, authorized: () => live.granted, pullParent: () => edge,
-    parentAllowsPull: (_receiver: string, _id: string, artifact: ArtifactReference) => {
+    parentAllowsPull: (_receiver: string, _id: string, selected: readonly ArtifactReference[]) => selected.every(artifact => {
       checked.push(artifact.version.path)
       return live.parent && artifacts.some(item => artifactIdentity(item) === artifactIdentity(artifact))
-    } }
+    }) }
   const parent = new MaterialFetch({ ...owner, receiver: 'parent', store: () => parentStore })
   const receiver = new MaterialFetch(owner)
   const catalog = await receiver.read(task, 'work', 'materials', undefined, 0) as Catalog

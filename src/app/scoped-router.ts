@@ -1,11 +1,12 @@
 /** Work identities and decisions are supplied by the owner of the original Engine command. */
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { key, type Assignment, type ResultReview, type Ticket } from '../core/index.ts'
+import { key, reportReference, type Assignment, type Reply, type ResultReview, type Ticket } from '../core/index.ts'
 import { currentRouterRequest, type RouterFailureCode, type RouterRecovery, type RouterRequestIdentity,
   type RouterRequestRecord, type RouterTurnFailure } from '../core/router-recovery.ts'
 import { family, record } from '../kv.ts'
 import type { Store } from './store.ts'
+import { ResolveHelpSchema } from './help.ts'
 import { workerDecisionHistory } from './worker-decisions.ts'
 import { verifiedWorkerDecisions } from '../process-runtime/delegation-contract.ts'
 import type { DelegationBinding } from '../process-runtime/delegation-executor.ts'
@@ -168,7 +169,8 @@ interface WorkState {
     reviewerInstanceId?: string; reviewAssignmentId?: string; reviewed?: boolean }
 }
 // Older request rows predate the persisted native relay address.
-const RequestSchema = z.object({ nativeRequestId: z.string().min(1).optional(), watchdogExpired: z.literal(true).optional() })
+const RequestSchema = z.object({ nativeRequestId: z.string().min(1).optional(), watchdogExpired: z.literal(true).optional(),
+  resultReplyId: identifier.optional() })
 interface Request extends RouterRequestRecord, z.infer<typeof RequestSchema> {
   workRef: string; instanceId: string; digest: string; attempt: 1 | 2; epoch: number
   ticketId?: string; assignmentId?: string
@@ -180,6 +182,8 @@ const planOwners = family<string>('router:plan-owner:')
 // The first single-child selection precedes its outgoing submit. Continuations carry their own fixed targets.
 const selections = family<string | { target: string }>('process-delegation:route:')
 const outgoing = family<DelegationBinding>('process-delegation:out:')
+// Read the original ParentHelp record, including when it has already left the pending index.
+const helpRecords = family<{ id: string; ticketId: string; assignmentId: string; decision?: unknown }>('process-delegation:help:')
 const requests = family<Request>('router:request:')
 const pending = family<RouterRequestIdentity & { workRef: string; instanceId: string }>('router:pending:')
 export function pendingRouterRequests(store: Pick<Store, 'keys' | 'get'>) {
@@ -197,6 +201,11 @@ const sessionKey = (instanceId: string, workRef: string, epoch: number) =>
 const nativeAddress = (input: RouterWork, identity: RouterRequestIdentity, attempt: Request['attempt']) =>
   attempt === 1 && input.nativeRelayId ? key(input.nativeRelayId) : key(identity.sessionId, identity.requestId, String(identity.routerRequestSeq))
 const excerpt = (text: string, length: number) => text.length <= length ? text : text.slice(0, length).toWellFormed() + '…'
+
+/** A department wait stages a review for its later continuation, not for immediate evaluation. */
+export function departmentEvidence(assignment: Assignment, review: ResultReview) {
+  return review.evidenceRef === key('department-evidence', assignment.id, review.summary)
+}
 
 /** A single active request per work. Other work has independent epochs, native sessions and retry budgets. */
 export class ScopedRouter {
@@ -267,7 +276,7 @@ export class ScopedRouter {
     const planText = (report: ResultReview) => isPullTicket(this.store, ticket) ? undefined : report.summary
     if (!reviewerInstanceId) return ready
       ? { stage: 'design_review' as const, authors, planEvidenceId: review.evidenceRef, planSummary: planText(review) }
-      : { stage: 'planning' as const, authors, unassigned: review.evidenceRef === key('department-evidence', assignment.id, review.summary) }
+      : { stage: 'planning' as const, authors, unassigned: departmentEvidence(assignment, review) }
     const original = ticket.assignments.find(item => item.id === plan.assignmentId)?.resultReviews?.at(-1)
     if (!planEvidenceId || original?.evidenceRef !== planEvidenceId || original.decision?.assignmentId !== assignment.id ||
       assignment.continuation?.reviewId !== original.id || authors.includes(reviewerInstanceId))
@@ -368,12 +377,46 @@ export class ScopedRouter {
     return currentRouterRequest(event, this.lookup(event.requestId))
   }
 
-  /** Only the most recent turn of this work may read back its own committed review. */
+  helpDecision(work: RouterWork, ownerId: string): RouterDecision | undefined {
+    const item = this.store.get(helpRecords(ownerId))
+    if (!item || item.id !== ownerId || item.ticketId !== work.ticketId || item.assignmentId !== work.assignmentId) return
+    const decision = ResolveHelpSchema.safeParse(item.decision)
+    if (!decision.success || decision.data.request_id !== ownerId) return
+    return { id: key('router-receipt', work.requestId), kind: 'review', outcome: 'deferred', summary: decision.data.summary }
+  }
+
+  /** Only the most recent turn of this work may read back its own committed decision. */
   currentDecision(event: RouterRequestIdentity): DecisionEntry | undefined {
+    return this.decidedRequest(event)?.decision
+  }
+
+  decidedRequest(event: RouterRequestIdentity): Request | undefined {
     const row = this.lookup(event.requestId)
     if (row?.state !== 'decided' || row.sessionId !== event.sessionId || row.routerRequestSeq !== event.routerRequestSeq) return
+    const decision = row.decision
+    if (!decision || decision.instanceId !== row.instanceId || decision.workRef !== row.workRef ||
+      decision.routerRequestSeq !== row.routerRequestSeq || row.ticketId && decision.ticketId !== row.ticketId ||
+      row.assignmentId && decision.assignmentId !== row.assignmentId) return
     const state = this.store.get(scopes(key(this.instanceId, row.workRef)))
-    if (state?.latestSeq === row.routerRequestSeq && state.epoch === row.epoch && !state.pending) return row.decision
+    if (state?.latestSeq === row.routerRequestSeq && state.epoch === row.epoch && !state.pending) return row
+  }
+
+  /** Link the accepted review to its actual Outbox message before delivery can start.
+   * The Outbox owns retries and status. Changing the message text cannot create a second reply. */
+  queueResultReply(event: RouterRequestIdentity, enqueue: () => Reply): Reply {
+    return this.store.atomic(() => {
+      const row = this.decidedRequest(event)
+      if (row?.decision?.kind !== 'review' || row.decision.outcome !== 'accepted' || row.resultReplyId ||
+        !row.ticketId || !row.assignmentId) throw new Error('这次请求已失效。')
+      const reply = enqueue()
+      const receipt = this.store.receipts.get(reply.id)
+      const assignment = this.store.tickets.get(row.ticketId)?.assignments.at(-1)
+      if (!receipt || receipt.kind !== 'reply' || receipt.ticketId !== row.ticketId || assignment?.id !== row.assignmentId ||
+        receipt.context && (receipt.context.purpose !== 'result' || receipt.context.assignmentId !== assignment.id ||
+          receipt.context.reportRef !== reportReference(assignment))) throw new Error('无法核对本次任务的回复。')
+      this.store.set(requests(key(this.instanceId, row.requestId)), { ...row, resultReplyId: receipt.id })
+      return reply
+    })
   }
 
   /** A delayed timer must not retire a new attempt or a decision that already committed. */

@@ -172,6 +172,198 @@ it('records exactly one dispatch when MasterAssessor releases the evaluation ins
   } finally { await runtime.close() }
 }, 15_000)
 
+async function chatBatch({ runtime, native }: ReturnType<typeof gatewayCandidate>, messages: string[], origins: string[] = []) {
+  await runtime.ready
+  const app = runtime['original'].runtime, settings = app.store.settings()
+  const source = 'chat'
+  app.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+    [source]: { allowed: [{ id: 'person' }], admission: {} } } } })
+  const receive = (id: string, thread: string) => app.engine.receive({ id, source, human: true, addressed: 'direct',
+    actor: { id: 'person', source }, threads: [{ id: thread, source }], at: new Date().toISOString(), meta: {}, text: '核对文件 ' + id })
+  const targets = origins.map(id => {
+    receive(id, id)
+    const decision = app.engine.decide(id, { kind: 'accept', scope: '核对文件', title: '核对文件', reason: 'direct', name: 'check-file' })
+    app.engine.bindThread(decision.ticketId!, { source, id: 'thread' }, false)
+    return decision.ticketId!
+  })
+  // Receive the whole batch before evaluating it. A follow-up already sent to a Worker needs explicit reassessment.
+  for (const id of messages) {
+    receive(id, 'thread')
+    if (targets.length) expect(app.engine.reevaluate(id)).toBe(true)
+  }
+  await app.pump()
+  const turn = await vi.waitFor(() => {
+    const card = native.deliveries.find(item => item.text.startsWith('{') && JSON.parse(item.text).kind === 'candidate')
+    if (!card) throw new Error('Waiting for batch')
+    return card
+  }, { timeout: 5000 })
+  expect(app.engine.candidate(messages[0]!)?.triggers.map(t => t.id)).toEqual(messages)
+  return { app, turn, targets }
+}
+
+it('stops both tickets reached by one scoped follow-up without authorizing another invocation', async () => {
+  const fixture = gatewayCandidate()
+  try {
+    const { app, turn, targets } = await chatBatch(fixture, ['w'], ['a', 'b'])
+    const decisions = targets.map(ticket_id => ({ kind: 'stop', trigger_id: 'w', ticket_id }))
+    await expect(turn.tool('orchestrator_route', { decisions: [...decisions, { ...decisions[0], ticket_id: 'foreign' }] }))
+      .rejects.toThrow('只能处理本次分派的任务。')
+    for (const id of targets) expect(app.store.tickets.get(id)?.ended).toBeUndefined()
+    const result = await turn.tool('orchestrator_route', { decisions })
+    expect(result).toMatchObject({ results: targets.map(ticket_id => ({ trigger_id: 'w', decision: 'stop', ticket: { ticket_id } })) })
+    // A started Worker must confirm cancellation before its ticket can become stopped.
+    for (const id of targets) {
+      const ticket = app.store.tickets.get(id)!
+      expect(ticket.cancellation ?? ticket.ended).toBeDefined()
+    }
+    await expect(turn.tool('orchestrator_route', { decisions })).rejects.toThrow('这次请求已失效。')
+    await vi.waitFor(() => {
+      for (const id of targets) expect(app.store.tickets.get(id)?.ended?.outcome).toBe('stopped')
+    }, { timeout: 5000 })
+    expect(fixture.native.errors).toEqual([])
+  } finally { await fixture.runtime.close() }
+}, 15_000)
+
+it('leaves the other trigger for reassessment after a scoped attach instead of consuming it in the old batch', async () => {
+  const fixture = gatewayCandidate()
+  try {
+    const { app, turn, targets } = await chatBatch(fixture, ['w', 'x'], ['a', 'b'])
+    const original = app.engine.candidate('w')!.evalId
+    const decisions = [{ kind: 'attach', trigger_id: 'w', ticket_id: targets[0] }, { kind: 'ignore', trigger_id: 'x', reason: '无需处理。' }]
+    const { results } = await turn.tool('orchestrator_route', { decisions }) as { results: Record<string, unknown>[] }
+    expect(results).toMatchObject([
+      { trigger_id: 'w', kind: 'attach', ticket: { ticket_id: targets[0] } },
+      { trigger_id: 'x', kind: 'ignore', refused: expect.any(String) },
+    ])
+    expect(results[1]!.refused).not.toMatch(/这次请求已失效|Not recorded/)
+    await expect(turn.tool('orchestrator_route', { decisions })).rejects.toThrow(/这次请求已失效|该回复属于之前的请求/)
+    await app.pump()
+    const next = app.engine.candidate('x')
+    expect(next?.triggers.map(item => item.id)).toEqual(['x'])
+    expect(next?.evalId).not.toBe(original)
+    expect(app.engine.candidate('w')).toBeUndefined()
+    expect(fixture.native.errors).toEqual([])
+  } finally { await fixture.runtime.close() }
+}, 15_000)
+
+it.each(['accept', 'ignore'] as const)('settles a scoped trigger batch once when the first decision is %s', async first => {
+  const fixture = gatewayCandidate(), { runtime, native } = fixture
+  try {
+    const { app, turn } = await chatBatch(fixture, ['w', 'x'])
+    const [request] = pendingRouterRequests(app.store)
+    const accept = { kind: 'accept', title: '核对文件', worktree_name: 'check-files', acknowledgement: '开始核对文件。' }
+    const ignore = { kind: 'ignore', reason: '无需处理。' }
+    const decisions = [{ ...(first === 'accept' ? accept : ignore), trigger_id: 'w' },
+      { ...accept, trigger_id: 'x', title: '第二个标题' }, { ...ignore, trigger_id: 'x' },
+      { ...accept, trigger_id: 'x', target_instance_id: 'another' },
+      { ...accept, trigger_id: 'x', acceptanceSpec: { criteria: [{ id: 'extra', description: '额外要求' }],
+        mandatoryIds: ['extra'], forbiddenChanges: [], targetMilestone: 'demo_only' } }]
+    await expect(turn.tool('orchestrator_route', { decisions: [...decisions, { ...ignore, trigger_id: 'foreign' }] }))
+      .rejects.toThrow('只能处理本次分派的任务。')
+    expect(app.store.tickets.list()).toHaveLength(0)
+    const { results } = await turn.tool('orchestrator_route', { decisions }) as { results: Record<string, unknown>[] }
+    const tickets = app.store.tickets.list()
+    const settled = 'Decided in this call with w, whose Decision took its batch'
+    const conflict = { trigger_id: 'x', kind: 'accept', refused: first === 'accept' ? expect.stringContaining('different immutable envelope') : settled }
+    expect(results).toEqual([
+      expect.objectContaining({ trigger_id: 'w', decision: first }),
+      first === 'accept' ? expect.objectContaining({ trigger_id: 'x', decision: 'accept',
+        reason: `Already accepted as ${tickets[0]!.id}; title and acknowledgement unchanged`,
+        ticket: expect.objectContaining({ ticket_id: tickets[0]!.id, title: accept.title }) })
+        : { trigger_id: 'x', kind: 'accept', refused: settled },
+      { trigger_id: 'x', kind: 'ignore', refused: settled },
+      conflict, conflict,
+    ])
+    expect(tickets).toHaveLength(first === 'accept' ? 1 : 0)
+    const scoped = new ScopedRouter(app.store, 'root')
+    const ledger = scoped.decisionLedger.forWork(request!.workRef)
+    expect(ledger).toHaveLength(1)
+    expect(scoped.currentDecision(request!)).toMatchObject({ id: ledger[0]!.id, outcome: first === 'accept' ? 'accepted' : 'rejected' })
+    for (const id of ['w', 'x']) expect(app.store.triggers.disposition(id)?.decisionId).toBe(ledger[0]!.id)
+    await expect(turn.tool('orchestrator_route', { decisions })).rejects.toThrow('这次请求已失效。')
+    expect(native.errors).toEqual([])
+  } finally { await runtime.close() }
+}, 15_000)
+
+it('reads policy after dispatch and result review without authorizing a new bind, delivery or tool', async () => {
+  const { runtime, native, submit } = gatewayCandidate()
+  try {
+    await runtime.ready
+    const turn = await submit(), api = native.api(), app = runtime['original'].runtime
+    const scoped = new ScopedRouter(app.store, 'root')
+    const finish = async (sessionId: string, requestId: string) => {
+      const row = scoped.lookup(requestId)!
+      expect(row.state).toBe('decided')
+      expect(await api.policy(sessionId, false)).toMatchObject({ routerRequestSeq: row.routerRequestSeq, routerRequestId: requestId })
+      await api.authorize(sessionId, 'request')
+      await expect(async () => api.policy(sessionId, true)).rejects.toThrow('这次请求已失效。')
+      await expect(async () => api.authorize(sessionId, 'delivery')).rejects.toThrow('这次请求已失效。')
+      await expect(async () => api.authorize(sessionId, 'tool')).rejects.toThrow('这次请求已失效。')
+      await expect(async () => api.authorize(sessionId, 'tool', 'orchestrator_route')).rejects.toThrow('这次请求已失效。')
+      await expect(async () => api.authorize(sessionId, 'request', 'orchestrator_route')).rejects.toThrow('这次请求已失效。')
+      await expect(async () => api.authorize(sessionId + '-forged', 'request')).rejects.toThrow('这次请求已失效。')
+      await expect(async () => { await api.policy(sessionId + '-forged', false) }).rejects.toThrow('这次请求已失效。')
+      await expect(async () => api.authorize(sessionId, 'request', undefined, undefined,
+        'router-request:' + (row.routerRequestSeq + 1))).rejects.toThrow('这次请求已失效。')
+    }
+    const [first] = pendingRouterRequests(app.store)
+    await turn.tool('orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: JSON.parse(turn.text).trigger_id,
+      title: '检查改动', worktree_name: 'check-changes', acknowledgement: '开始检查。',
+      acceptanceSpec: { criteria: [{ id: 'check', description: '改动清单' }], mandatoryIds: ['check'],
+        forbiddenChanges: [], targetMilestone: 'demo_only' } }] })
+    await finish(turn.sessionId, first!.requestId)
+    const worker = await vi.waitFor(() => {
+      const item = native.deliveries.find(t => t.policy.role === 'worker')
+      if (!item) throw new Error('Waiting for the Worker')
+      return item
+    }, { timeout: 5000 })
+    await worker.tool('orchestrator_report', { state: 'ready', summary: '已检查一部分文件。' })
+    const review = await vi.waitFor(() => {
+      const item = native.deliveries.find(t => t.text.startsWith('{') && JSON.parse(t.text).kind === 'result_review')
+      if (!item) throw new Error('Waiting for the review')
+      return item
+    }, { timeout: 5000 })
+    const { ticket_id, assignment_id, review_id } = JSON.parse(review.text)
+    const args = { ticket_id, assignment_id, review_id, decision: { kind: 'continue', summary: '还需检查其他文件。', instructions: '核对剩余清单。' } }
+    await review.tool('orchestrator_result_review', args)
+    await finish(review.sessionId, review_id)
+    await review.tool('orchestrator_result_review', args)
+    expect(app.store.tickets.get(ticket_id)!.assignments).toHaveLength(2)
+    expect(scoped.currentDecision(first!)).toBeUndefined()
+    await expect(api.tool(review.sessionId, 'orchestrator_result_review', args, new AbortController().signal,
+      turn.policy.assignmentId)).rejects.toThrow('之前的请求')
+    expect(native.errors).toEqual([])
+  } finally { await runtime.close() }
+}, 15000)
+
+it.each(['quarantined', 'failed', 'superseded', 'mismatched decision'])('rejects policy and requests for a %s router turn', async state => {
+  const { runtime, native, submit } = gatewayCandidate()
+  try {
+    await runtime.ready
+    const turn = await submit(), api = native.api(), app = runtime['original'].runtime
+    const scoped = new ScopedRouter(app.store, 'root'), [first] = pendingRouterRequests(app.store)
+    if (state === 'superseded' || state === 'mismatched decision') {
+      await routeOriginal(turn)
+      if (state === 'superseded') scoped.begin({ ...input, workRef: first!.workRef })
+      else {
+        const row = scoped.lookup(first!.requestId)!
+        app.store.set('router:request:' + key('root', row.requestId),
+          { ...row, decision: { ...row.decision!, routerRequestSeq: row.routerRequestSeq + 1 } })
+      }
+    } else {
+      scoped.quarantine(first!)
+      if (state === 'failed') {
+        const saved = app.store.get('router:envelope:' + first!.requestId) as { work: typeof input }
+        scoped.failed(saved.work, first!, 'INTERRUPTED')
+      }
+    }
+    await expect(async () => api.authorize(turn.sessionId, 'request')).rejects.toThrow('这次请求已失效。')
+    await expect(async () => { await api.policy(turn.sessionId, false) }).rejects.toThrow('这次请求已失效。')
+    await expect(async () => api.policy(turn.sessionId, true)).rejects.toThrow('这次请求已失效。')
+    await expect(turn.authorize('orchestrator_route')).rejects.toThrow('这次请求已失效。')
+  } finally { await runtime.close() }
+}, 15000)
+
 it('reconciles the original timeout record after restart without adding a second dispatch or replacing its content', () => {
   const work = { workRef: 'JW-timeout', requestId: 'candidate:expired', task: { text: '查看日志' }, text: '查看日志' }
   const turn = router.begin(work)

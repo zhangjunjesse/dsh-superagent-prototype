@@ -172,7 +172,16 @@ describe('complete original application in an organization process', () => {
     expect(detail.artifacts[0]?.url).toContain('/jarvis/api/system/root/artifacts/')
     expect(workers[0]?.policy.prompt).toContain('Original override 73')
     expect(workers[0]?.policy.prompt).toContain('Preserve literal ${{ value }}')
-    expect(workers[0]?.policy.prompt).toContain(builtInParts()['runtime/work'].text)
+    const prompts = runtime['original'].runtime.prompts
+    expect(prompts.preview().worker).toContain(builtInParts()['runtime/work'].text)
+    // The live Worker gets the local work rules and role-specific reporting instructions.
+    const prompt = workers[0]!.policy.prompt
+    expect(prompt).toContain('## work\nProactive-rule tickets have narrower authority')
+    expect(prompt).toContain('Call orchestrator_report with progress, ready, blocked, failed or dropped.')
+    expect(prompt).toContain('Drop out-of-scope proactive work instead.')
+    expect(prompt).toContain('name the missing prerequisites in a blocked report.')
+    expect(prompt).toContain('本次没有仓库权限')
+    expect(prompt).not.toContain('pr_number')
     expect(workers[0]?.policy.complete).toBe(false)
     expect(workers[0]?.policy.promptRevision).toBe(1)
     expect(workers[0]?.policy.allowedTools).toEqual(effectiveWorkerTools(config.workerTools).names)
@@ -221,6 +230,12 @@ describe('complete original application in an organization process', () => {
       if (!input.ticket_id) return
       directoriesUsed.push(turn.policy.cwd)
       if (directoriesUsed.length > 1) {
+        // The restored assignment and the appended user message arrive in separate deliveries.
+        await vi.waitFor(() => {
+          const ticket = runtime['original'].runtime.store.tickets.get(input.ticket_id)!
+          expect(ticket.inputs.some(row => row.kind === 'trigger' && row.triggerId !== ticket.origin.triggerId &&
+            row.deliveredTo === turn.policy.assignmentId && row.readAt)).toBe(true)
+        })
         expect(readFileSync(join(turn.policy.cwd, 'index.html'), 'utf8')).toBe('version 1')
         const [file] = input.execution.handoff
         expect(file).toMatchObject({ instanceId: config.instanceId, ticketId: input.ticket_id, version: { path: 'index.html' } })
@@ -244,6 +259,7 @@ describe('complete original application in an organization process', () => {
       request: { quote: 'Update the existing artifact', summary: 'Update file' } }, origin: origin('append', 'Update the existing artifact', response.workRef) })).toMatchObject({ status: 'queued', workRef: response.workRef })
     await vi.waitFor(async () => { expect(directoriesUsed).toHaveLength(2); expect((await runtime.state()).tickets[0]?.ended?.outcome).toBe('completed') }, { timeout: 4000, interval: 25 })
     expect(directoriesUsed[1]).toBe(directoriesUsed[0])
+    expect(readFileSync(join(directoriesUsed[1]!, 'index.html'), 'utf8')).toBe('version 2')
     expect((await runtime.state()).tickets).toHaveLength(1)
     expect(first.errors).toEqual([]); expect(second.errors).toEqual([])
   })

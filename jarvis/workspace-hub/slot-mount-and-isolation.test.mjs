@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { request } from 'node:http';
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { duplexPair } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -15,7 +18,8 @@ import { migrateCordisPatch } from '../dsh/setup-local.mjs';
 import { controlledNativeFactory } from '../process-runtime/controlled-native-fixture.mjs';
 import { ProcessManager } from '../process-runtime/manager.mjs';
 import { organizationSkillConfig, organizationSkillProvider, workspaceGitEnvironment } from '../process-runtime/native-host.mjs';
-import { WorkspaceAllocator, mergeGitSources, synchronize } from '../process-runtime/slot-workspace-mount.mjs';
+import { HostRepoBroker } from '../process-runtime/host-repo-broker.mjs';
+import { WorkspaceAllocator, mergeGitSources, resolveTicketWorkspace, synchronize } from '../process-runtime/slot-workspace-mount.mjs';
 import { executeWorkerTool, leaseFile, workerShellAccess } from '../process-runtime/worker-execution.mjs';
 import { ensureWorkspaceBoundary } from '../process-runtime/workspace-boundary.mjs';
 import { SharedTaskStore, WarmSlotPool, ensureBareHub, gitRun, inspectGitWorktreeState, syncLocalRepo } from './index.mjs';
@@ -1422,6 +1426,183 @@ test('a real business process counts queue waits as work, then starts the Worker
       'read-verify', 'the original read request limits an organization that can also write');
     assert.deepEqual(controlled.errors, []);
   } finally { await manager.close(); }
+});
+
+async function linkedWorkspace(t, userContext = null) {
+  const { GatewayLedger } = await import('../../lib/jarvis-gateway.js');
+  const { Store } = await import('../../lib/process-runtime.js');
+  const { runtime, root } = await authenticatedRegistry(t);
+  const slug = 'zhangjunjesse/dsh-superagent-prototype', projectId = 'superjarvis';
+  const owner = (instanceId, parent) => ({ instanceId, parent, allowedParents: parent ? [parent] : [],
+    stateDir: join(root, instanceId), workerTools: ['read', 'write'] });
+  const main = owner('root'), management = owner('unit-mwr8iikx-ckz0f', main.instanceId);
+  const config = owner('unit-sj-development-20261127', management.instanceId);
+  const sibling = owner('sibling', management.instanceId);
+  const owners = [main, management, config, sibling];
+  const instances = new Map(owners.map(config => [config.instanceId, { config }]));
+  const nodes = owners.map(({ instanceId: id, parent }) => ({ id, parent }));
+  // A second login means the shared repository row cannot name a single account.
+  for (const { stateDir, instanceId } of [management, sibling]) {
+    const store = new Store(join(stateDir, 'orchestrator.sqlite'));
+    try {
+      const current = store.settings();
+      store.saveSettings({ ...current, sources: { ...current.sources,
+        github: { enabled: true, config: { repository: slug, cli: 'gh' } } } });
+    } finally { store.close(); }
+    put(join(stateDir, 'process-instance.json'), JSON.stringify({ instanceId }));
+    put(join(stateDir, 'github-connection.json'), JSON.stringify({
+      status: 'connected', repository: slug, login: instanceId, cli: 'gh' }));
+  }
+  const workRef = 'JW-linked', conversationId = 'conversation';
+  const matter = { id: 'development', projectId, conversationId, workRefs: [workRef], createdAt: '2026-12-01T00:00:00Z' };
+  const save = matters => {
+    const { revision, value } = runtime.store.setting('projects-matters');
+    runtime.store.save('projects-matters', revision, { ...value, matters, projects: [
+      { id: projectId, name: 'SuperJarvis', defaultOrgId: management.instanceId }, { id: 'other', name: 'Other' }] });
+  };
+  save([matter]);
+  await runtime.syncRepoRegistry(owners);
+  const hub = runtime.workspaceHub, [repo] = runtime.repoRegistry.listProjectRepositories(projectId);
+  const registry = hub.repositories.registryFor(config.instanceId);
+  const identity = { deploymentId: main.instanceId, principalId: 'local-user' };
+  const triggerId = 'jarvis:linked', at = new Date().toISOString(), ticketDir = join(root, 'ticket');
+  mkdirSync(ticketDir);
+  const gateway = new GatewayLedger(join(main.stateDir, 'jarvis-gateway.sqlite'), identity);
+  try {
+    gateway.enqueue({ id: 'linked', hash: 'hash', operation: 'new', workRef, triggerId, threadId: 'thread',
+      identity, receivedAt: at, summary: '修改代码', quote: '修改代码', references: [],
+      origin: { conversationId, userMessageId: 'message', source: 'user', text: '修改代码', userContext, at } });
+  } finally { gateway.close(); }
+  const input = { originInstanceId: main.instanceId, originTriggerId: triggerId, triggerId, workRef,
+    ticketId: 'ticket', decisionId: 'decision', assignmentId: 'assignment', ticketDir, tools: config.workerTools };
+  const tickets = new Store(join(config.stateDir, 'orchestrator.sqlite'));
+  try {
+    tickets.tickets.save({ id: input.ticketId, decisionId: input.decisionId, title: '修改代码', createdAt: at, updatedAt: at,
+      origin: { triggerId, triggerIds: [triggerId] }, channels: [], inputs: [], undelivered: [],
+      execution: { directory: ticketDir }, assignments: [{ id: input.assignmentId, state: 'running', createdAt: at }] });
+  } finally { tickets.close(); }
+  const resolve = (getBroker = () => assert.fail('unexpected repository access')) =>
+    resolveTicketWorkspace({ runtime, instances, config, input, signal: AbortSignal.timeout(30_000), getBroker });
+  return { runtime, hub, config, management, registry, nodes, repo, input, matter, save, resolve };
+}
+
+test('linked workspace mounts a writable repo for an untagged order through the parent’s read-only Git connection', async t => {
+  const { runtime, hub, config, management, registry, nodes, repo, input, resolve } = await linkedWorkspace(t);
+  assert.equal(repo.credentialId, null);
+  assert.ok(!hub.getProjectAssets(repo.projectId));
+  const parent = hub.repositories.accountFor(management.instanceId, repo.slug, repo.repoId);
+  assert.equal(runtime.repoRegistry.getCredentialProfile(parent).verifiedPush, true);
+  const { userLocalPath, commitSha } = await repository(hub, 'upstream');
+  const broker = new HostRepoBroker({ registry, orgId: config.instanceId, orgTreeNodes: nodes });
+  // Git fetches from a real local upstream. Exercise the HTTP permission
+  // checks separately below so these tests never need a listening TCP port.
+  broker.url = 'http://127.0.0.1:43210';
+  broker.gitUrl = id => {
+    assert.equal(id, repo.repoId);
+    return pathToFileURL(userLocalPath).href;
+  };
+  const allocator = new WorkspaceAllocator({ store: hub });
+  try {
+    const binding = await resolve(() => broker);
+    assert.deepEqual(binding.allowedProjectIds, ['superjarvis']);
+    assert.equal(binding.managed, true);
+    assert.equal(binding.repositories[0].commitSha, commitSha);
+    assert.equal(binding.repositories[0].credentialId, parent);
+    assert.equal(binding.repositories[0].remoteRole, 'read-verify');
+    assert.equal(binding.repositories[0].writable, true);
+    assert.equal(runtime.repoRegistry.getProjectRepository(repo.repoId).credentialId, null);
+    assert.deepEqual(hub.getWorkAssets(input.workRef).scopes.map(scope => scope.projectKey), ['superjarvis']);
+    const mounted = await allocator.prepareTicketWorkspace({ ...input, ...binding }, binding.signal);
+    assert.deepEqual(mounted.repositories, ['repo']);
+    const checkout = join(input.ticketDir, 'repo');
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), commitSha);
+    writeFileSync(join(checkout, 'tracked.txt'), 'local change');
+    assert.equal(await git(checkout, 'diff', '--name-only'), 'tracked.txt');
+    assert.equal(text(join(userLocalPath, 'tracked.txt')), 'upstream');
+  } finally {
+    try { await allocator.close(); } finally { await broker.close(); }
+  }
+});
+
+async function advertise(broker, token, repoId, service) {
+  const [client, socket] = duplexPair(), port = 43210;
+  Object.assign(socket, { localAddress: '127.0.0.1', localPort: port });
+  broker.createHttpServer().emit('connection', socket);
+  try {
+    const req = request({ hostname: '127.0.0.1', port, path: '/git/' + repoId + '.git/info/refs?service=' + service,
+      createConnection: () => client, headers: { Authorization: 'Bearer ' + token, Connection: 'close' } });
+    const response = once(req, 'response');
+    req.end();
+    const [res] = await response;
+    return { status: res.statusCode, body: (await buffer(res)).toString() };
+  } finally { client.destroy(); socket.destroy(); }
+}
+
+test('linked workspace caps inherited credentials even for a write-capable child and rechecks the parent policy', async t => {
+  const { runtime, hub, config, management, registry, nodes, repo } = await linkedWorkspace(t);
+  const parent = hub.repositories.accountFor(management.instanceId, repo.slug, repo.repoId);
+  const effective = () => registry.resolveEffectiveOrgRepos(config.instanceId, nodes).find(row => row.repoId === repo.repoId);
+  assert.equal(registry.getOrgRepoPolicy(config.instanceId, repo.projectId).repoAccessRole, 'branch-write');
+  assert.equal(registry.getProjectRepository(repo.repoId).credentialId, parent);
+  assert.equal(effective().credentialId, parent);
+  assert.equal(effective().repoAccessRole, 'read-verify');
+  const { userLocalPath, commitSha } = await repository(hub, 'upstream');
+  const seen = [];
+  let tree = nodes;
+  const broker = new HostRepoBroker({ registry, orgId: config.instanceId, orgTreeNodes: () => tree,
+    localUpstream(source) { seen.push(source.credentialId); return userLocalPath; } });
+  t.after(() => broker.close());
+  // Even a previously issued write lease must obey the current account ceiling.
+  const token = broker.issueLease({ orgId: config.instanceId, workRef: 'JW-linked', runId: 'run', assignmentId: 'assignment',
+    fence: 1, executionEpoch: 1, topologyRevision: 1, capabilityRevision: 1, repoGrantRevision: repo.updatedAt,
+    allowedRepoIds: [repo.repoId], taskBranch: 'sj/JW-linked/main',
+    userOriginGrant: 'branch-write', birthRepoGrant: 'branch-write', parentChainGrant: 'branch-write',
+    expiresAt: Date.now() + 60_000, checkPermit: () => true });
+  const read = await advertise(broker, token, repo.repoId, 'git-upload-pack');
+  assert.equal(read.status, 200, read.body);
+  assert.ok(read.body.includes(commitSha));
+  assert.equal((await advertise(broker, token, repo.repoId, 'git-receive-pack')).status, 403);
+  tree = undefined;
+  assert.equal((await advertise(broker, token, repo.repoId, 'git-upload-pack')).status, 200);
+  assert.equal((await advertise(broker, token, repo.repoId, 'git-receive-pack')).status, 403);
+  assert.deepEqual(seen, [parent, parent]);
+  tree = nodes;
+  const policy = registry.getOrgRepoPolicy(management.instanceId, repo.projectId);
+  runtime.repoRegistry.setOrgRepoPolicy({ ...policy, repoAccessRole: 'none' });
+  assert.equal(registry.getProjectRepository(repo.repoId).credentialId, null);
+  assert.equal(effective(), undefined);
+  assert.equal((await advertise(broker, token, repo.repoId, 'git-upload-pack')).status, 403);
+  assert.deepEqual(seen, [parent, parent]);
+  runtime.repoRegistry.setOrgRepoPolicy(policy);
+  assert.equal(effective().credentialId, parent);
+  // A direct login takes precedence without changing the shared repository.
+  hub.repositories.saveAccount(config.instanceId, repo.slug, { kind: 'gh-cli', cliPath: 'gh',
+    accountLogin: 'development', verifiedPull: true, verifiedPush: true });
+  const own = registry.getProjectRepository(repo.repoId).credentialId;
+  assert.equal(registry.getCredentialProfile(own).accountLogin, 'development');
+  assert.equal(effective().credentialId, own);
+  assert.equal(effective().repoAccessRole, 'branch-write');
+  assert.equal(runtime.repoRegistry.getProjectRepository(repo.repoId).credentialId, null);
+});
+
+test('linked workspace rejects old links, other conversations and conflicting saved scopes before contacting Git', async t => {
+  const { runtime, hub, matter, save, input, resolve } = await linkedWorkspace(t);
+  save([{ ...matter, workRefs: [] }]);
+  assert.deepEqual(runtime.store.mattersForWork(input.workRef, matter.conversationId), [matter.id]);
+  assert.deepEqual(await resolve(), { managed: false });
+  save([{ ...matter, conversationId: 'different' }]);
+  assert.deepEqual(await resolve(), { managed: false });
+  assert.deepEqual(hub.getWorkAssets(input.workRef).scopes, []);
+  save([matter]);
+  const prior = hub.setWorkScopes(input.workRef, [{ projectKey: 'other', sources: [] }]);
+  await assert.rejects(resolve(), /工单的项目来源已改变/);
+  assert.deepEqual(hub.getWorkAssets(input.workRef), prior);
+});
+
+test('linked workspace never supplements an explicit project selection with a linked matter', async t => {
+  const { hub, input, resolve } = await linkedWorkspace(t, { tags: [{ kind: 'project', id: 'proj:other' }] });
+  assert.deepEqual(await resolve(), { managed: false, project: true });
+  assert.deepEqual(hub.getWorkAssets(input.workRef).scopes.map(scope => scope.projectKey), ['other']);
 });
 
 test('a reader inherits a shared account through authorized parents for checkout but never inherits notifications', async t => {

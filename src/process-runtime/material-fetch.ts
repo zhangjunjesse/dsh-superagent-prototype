@@ -25,7 +25,7 @@ interface Owner {
   requiresParent?(ticket: Ticket, artifact: ArtifactReference): boolean
   upstreamPull?(receiver: string, delegationId: string, artifact: ArtifactReference):
     { ticketId: string; assignmentId: string } | undefined
-  parentAllowsPull(receiver: string, delegationId: string, artifact: ArtifactReference, receivingTicketId: string, receivingAssignmentId: string): boolean
+  parentAllowsPull(receiver: string, delegationId: string, artifacts: readonly ArtifactReference[], receivingTicketId: string, receivingAssignmentId: string): boolean
 }
 interface Request extends PullStorage {
   ticketId: string
@@ -147,11 +147,11 @@ export class MaterialFetch {
           selected = [item]
         }
       } else if (pull && prior?.pull?.revision === pull.revision && prior.assignmentId !== request.assignmentId) throw obsolete()
-      if (!selected.length) throw obsolete()
+      if (!selected.length || !this.owner.parentAllowsPull(receiver, parent.delegationId, selected,
+        request.ticketId, request.assignmentId)) throw obsolete()
       const upstream: ArtifactReference[] = []
       let ancestor: { ticketId: string; assignmentId: string; parent: PullGrantRequest['parent'] } | undefined
       for (const item of selected) {
-        if (!this.owner.parentAllowsPull(receiver, parent.delegationId, item, request.ticketId, request.assignmentId)) throw obsolete()
         const inherited = this.owner.upstreamPull?.(receiver, parent.delegationId, item)
         if (!inherited) continue
         const ticket = store.tickets.get(inherited.ticketId)
@@ -167,16 +167,24 @@ export class MaterialFetch {
       }
       return ancestor && { ...ancestor, artifacts: upstream }
     }
-    // Never keep a transaction open while awaiting a different owner. Re-read the same edge on return.
-    const ancestor = verify()
-    if (ancestor) await this.parentPermission('catalog', ancestor)
-    else if (operation !== 'activate') return { authorized: true }
-    return store.atomic(() => {
-      if (hash(verify() ?? null) !== hash(ancestor ?? null)) throw obsolete()
+    const activate = () => {
       if (operation === 'activate' && key) store.set(key, { ...request,
         positions: Object.fromEntries(artifacts.map((item, index) => [hash(artifactIdentity(item)), index])) })
-      return { authorized: true as const }
-    })
+    }
+    // A direct activation can verify and commit together. Never hold a transaction across an upstream call.
+    const ancestor = operation === 'activate' ? store.atomic(() => {
+      const upstream = verify()
+      if (!upstream) activate()
+      return upstream
+    }) : verify()
+    if (ancestor) {
+      await this.parentPermission('catalog', ancestor)
+      store.atomic(() => {
+        if (hash(verify() ?? null) !== hash(ancestor)) throw obsolete()
+        activate()
+      })
+    }
+    return { authorized: true }
   }
   private current(ticketId: string, assignmentId: string, signal?: AbortSignal) {
     signal?.throwIfAborted()
@@ -214,28 +222,32 @@ export class MaterialFetch {
     if (!this.access) throw obsolete()
     return resolveDirectMaterial(this.access, { receiver: this.owner.receiver, ticketId, assignmentId }, artifact, { grantId })
   }
-  private inherited(ticket: Ticket, assignment: Assignment, item: ArtifactReference) {
-    if (!this.owner.pullParent(ticket)) return false
-    return this.owner.requiresParent?.(ticket, item) ?? (!(item.instanceId === this.owner.receiver && item.ticketId === ticket.id)
-      && this.owner.authorized(ticket, assignment).some(row => artifactIdentity(row) === artifactIdentity(item)))
+  private inheritance(ticket: Ticket, assignment: Assignment) {
+    if (!this.owner.pullParent(ticket)) return () => false
+    let authorized: Set<string> | undefined
+    return (item: ArtifactReference) => {
+      if (this.owner.requiresParent) return this.owner.requiresParent(ticket, item)
+      if (item.instanceId === this.owner.receiver && item.ticketId === ticket.id) return false
+      authorized ??= new Set(this.owner.authorized(ticket, assignment).map(artifactIdentity))
+      return authorized.has(artifactIdentity(item))
+    }
   }
   private resolveGrants(ticketId: string, assignmentId: string, artifacts: ArtifactReference[], signal?: AbortSignal) {
     if (!this.access) return
     const { ticket, assignment } = this.current(ticketId, assignmentId, signal)
+    const inherited = this.inheritance(ticket, assignment)
     return artifacts.map(artifact => {
       const { grantId, readOnlyPath } = this.authorizeMaterialGrant(ticketId, assignmentId, artifact)
-      return { binding: { grantId, inherited: this.inherited(ticket, assignment, artifact) }, file: { ...artifact, path: readOnlyPath } }
+      return { binding: { grantId, inherited: inherited(artifact) }, file: { ...artifact, path: readOnlyPath } }
     })
   }
-  private resolvePath(request: Request, file: HandoffFile, index: number) {
+  private resolvePath(request: Request, file: HandoffFile, index: number, inherited: (item: ArtifactReference) => boolean) {
     const { ticketId, assignmentId, direct } = request
     if (!direct && !this.access) return this.owner.files().pullPath(ticketId, request, file)
     const binding = direct?.[index]
     if (!binding) throw obsolete()
-    const { ticket, assignment } = this.current(ticketId, assignmentId)
     const grant = this.authorizeMaterialGrant(ticketId, assignmentId, file, binding.grantId)
-    if (binding.inherited !== this.inherited(ticket, assignment, file)
-      || file.path !== grant.readOnlyPath) throw obsolete()
+    if (binding.inherited !== inherited(file) || file.path !== grant.readOnlyPath) throw obsolete()
     return grant.readOnlyPath
   }
   private verify(request: Request, signal?: AbortSignal) {
@@ -363,8 +375,10 @@ export class MaterialFetch {
     const check = () => { this.current(ticketId, assignmentId, signal) }
     if (!files || manifestDigest(files) !== request.manifest) throw unavailable()
     try {
+      const { ticket, assignment } = this.current(ticketId, assignmentId, signal)
+      const inherited = this.inheritance(ticket, assignment)
       for (const [index, file] of files.entries()) {
-        const path = this.resolvePath(request, file, index)
+        const path = this.resolvePath(request, file, index, inherited)
         if (request.status !== 'ready') continue
         const ref = hash([this.owner.receiver, ticketId, assignmentId, artifactIdentity(file)])
         const entry = this.owner.store().get(pathKey(ticketId, assignmentId, path, directKey(request, ref)))
@@ -445,7 +459,8 @@ export class MaterialFetch {
       const { request, file, artifact, ticket, assignment } = check()
       const identity = artifactIdentity(artifact)
       if (!request.direct && !this.owner.authorized(ticket, assignment).some(item => artifactIdentity(item) === identity)) throw obsolete()
-      if (this.resolvePath(request, file, index) !== path || hash(snapshot(path)) !== hash(entry.snapshot))
+      if (this.resolvePath(request, file, index, this.inheritance(ticket, assignment)) !== path ||
+        hash(snapshot(path)) !== hash(entry.snapshot))
         throw new Error('An existing material file is missing, replaced or corrupted')
       return { request, file, artifact }
     }

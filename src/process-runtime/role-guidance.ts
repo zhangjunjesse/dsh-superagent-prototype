@@ -4,7 +4,9 @@ import { builtInParts, defaultPrompts } from '../app/prompts.ts'
 
 export const ChannelProfileSchema = z.enum(['internal_delegation', 'github', 'feishu', 'standalone'])
 export const RepoRoleSchema = z.enum(['none', 'read-verify', 'branch-write', 'release-merge'])
-export const PreviewChoiceSchema = z.strictObject({ channelProfile: ChannelProfileSchema, repoRole: RepoRoleSchema })
+export const PreviewChoiceSchema = z.strictObject({
+  channelProfile: ChannelProfileSchema, repoRole: RepoRoleSchema, parentRepositoryReadOnly: z.boolean().optional(),
+})
 export type ChannelProfile = z.infer<typeof ChannelProfileSchema>
 export type RepoRole = z.infer<typeof RepoRoleSchema>
 

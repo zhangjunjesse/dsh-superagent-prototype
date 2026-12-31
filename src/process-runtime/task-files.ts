@@ -78,7 +78,12 @@ export interface ArtifactVersionAccess extends MaterialGrantAccess {
   /** A local provider keeps provenance in the same immutable row as the version.
    * A remote provider returns it with the authorized reference, never a database handle. */
   db?: Pick<DatabaseSync, 'prepare'>
-  resolveArtifactVersion?(input: Producer & { bundle: string; path: string }): ArtifactReference & Partial<FinalizedArtifact>
+  /** The local grant store can re-read the recipient's live permission after metadata resolution. */
+  resolveConsumer?(consumer: Readonly<MaterialConsumer>): {
+    canRead: boolean; projectKey: string; matterId: string; workRef: string; authorityRevision: number
+    restrictedOps?: boolean; operationId?: string
+  } | undefined
+  resolveArtifactVersion?(input: Producer & { bundle: string; path: string }): (ArtifactReference & Partial<FinalizedArtifact>) | undefined
   verifyHostAttestedConstraints?(input: MaterialConstraintInput): boolean
   discardReuseProof?(candidate: RegistrationCandidate): void
 }
@@ -153,31 +158,53 @@ function exactReference({ instanceId, ticketId, assignmentId, version }: Artifac
 
 /** A registry lookup identifies the producer. Only a current grant can make the result usable. */
 export function resolveArtifactVersion(access: ArtifactVersionAccess, consumer: MaterialConsumer, input: ArtifactReference): FinalizedArtifact {
+  return verifyFinalizedArtifact(access, consumer, input, 'requested')
+}
+
+function verifyFinalizedArtifact(access: ArtifactVersionAccess, consumer: MaterialConsumer,
+  input: ArtifactReference & Partial<FinalizedArtifact>, source: 'requested' | 'listed'): FinalizedArtifact {
   const artifact = exactReference(input)
   const { instanceId, ticketId, assignmentId, version: { bundle, path } } = artifact
   if (!bundle) throw unavailableVersion()
-  const { grantId } = resolveDirectMaterial(access, consumer, artifact)
-  const resolved = access.resolveArtifactVersion
+  // Match the grant store's canonical consumer identity regardless of the caller's property order.
+  const binding = Object.freeze({ receiver: consumer.receiver, ticketId: consumer.ticketId, assignmentId: consumer.assignmentId })
+  const identity = artifactIdentity(artifact)
+  // The child consumes the version returned with this grant once. A list-only provider must
+  // also authorize a specific request before exposing the catalog, even if that request is missing.
+  const { grantId } = resolveDirectMaterial(access, binding, artifact)
+  const resolved: (ArtifactReference & Partial<FinalizedArtifact>) | undefined = access.resolveArtifactVersion
     ? access.resolveArtifactVersion({ instanceId, ticketId, assignmentId, bundle, path })
-    : access.listFinalizedArtifacts(consumer).find(row => artifactIdentity(row) === artifactIdentity(artifact)) as FinalizedArtifact | undefined
-  if (!resolved || artifactIdentity(exactReference(resolved)) !== artifactIdentity(artifact) ||
+    : source === 'listed' ? input : access.listFinalizedArtifacts(binding).find(row => artifactIdentity(row) === identity)
+  if (!resolved || artifactIdentity(exactReference(resolved)) !== identity ||
       resolved.producerTicketId !== undefined && resolved.producerTicketId !== ticketId ||
       resolved.producerAssignmentId !== undefined && resolved.producerAssignmentId !== assignmentId) throw unavailableVersion()
   let originWorkRef = resolved.originWorkRef
   if (access.db) {
-    const row = access.db.prepare(`SELECT workRef,artifact FROM artifact_versions
-      WHERE instanceId=? AND ticketId=? AND assignmentId=? AND bundle=? AND path=?`).get(instanceId, ticketId, assignmentId, bundle, path)
+    // A local resolver can race a revocation. Check the original grant in the provenance read.
+    const live = access.resolveConsumer?.(binding)
+    if (access.resolveConsumer && live?.canRead !== true) throw unavailableVersion()
+    const now = Date.now()
+    const row = access.db.prepare(`SELECT v.workRef,v.artifact,g.authority FROM artifact_versions v
+      JOIN material_grants g ON g.versionId=v.id
+      WHERE v.instanceId=? AND v.ticketId=? AND v.assignmentId=? AND v.bundle=? AND v.path=?
+      AND g.grantId=? AND g.consumer=? AND g.revokedAt IS NULL AND g.issuedAt<=? AND g.expiresAt>?`)
+      .get(instanceId, ticketId, assignmentId, bundle, path, grantId, JSON.stringify(binding), now, now)
     if (typeof row?.workRef !== 'string' || originWorkRef !== undefined && originWorkRef !== row.workRef ||
-        artifactIdentity(ArtifactReferenceSchema.parse(JSON.parse(String(row.artifact)))) !== artifactIdentity(artifact)) throw unavailableVersion()
+        artifactIdentity(ArtifactReferenceSchema.parse(JSON.parse(String(row.artifact)))) !== identity) throw unavailableVersion()
+    if (live) {
+      // Match the authority stored by MaterialGrantStore, including the operation for restricted grants.
+      const scope = [live.projectKey, live.matterId, live.workRef, live.authorityRevision]
+      if (row.authority !== JSON.stringify([...scope, null]) && !(live.restrictedOps === true && live.operationId &&
+        row.authority === JSON.stringify([...scope, live.operationId]))) throw unavailableVersion()
+    }
     originWorkRef = row.workRef
   }
   if (typeof originWorkRef !== 'string' || !originWorkRef.trim()) throw unavailableVersion()
-  resolveDirectMaterial(access, consumer, artifact, { grantId })
   return { ...artifact, originWorkRef, producerTicketId: ticketId, producerAssignmentId: assignmentId }
 }
 
 export function listFinalizedArtifacts(access: ArtifactVersionAccess, consumer: MaterialConsumer): FinalizedArtifact[] {
-  return access.listFinalizedArtifacts(consumer).map(artifact => resolveArtifactVersion(access, consumer, artifact))
+  return access.listFinalizedArtifacts(consumer).map(artifact => verifyFinalizedArtifact(access, consumer, artifact, 'listed'))
 }
 
 interface TaskFilesOptions extends TaskArtifactHost {

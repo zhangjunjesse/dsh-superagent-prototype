@@ -992,6 +992,7 @@ export class SharedTaskStore {
   #report;
   #consumer;
   #browser;
+  #workScopes;
 
   constructor(options = {}) {
     if (typeof options === 'string') options = { dataRoot: options };
@@ -1075,16 +1076,28 @@ export class SharedTaskStore {
 
   bindMaterialBrowser(store) { this.#browser = store; }
 
+  #workOwner(workRef, conversationId, expectedId) {
+    const store = this.#browser;
+    if (store.matterRecordsForWork) {
+      const owners = store.matterRecordsForWork(workRef, conversationId);
+      const matter = expectedId ? owners.find(row => row.id === expectedId) : owners.length === 1 && owners[0];
+      return { count: owners.length, matter };
+    }
+    // Older adapters may only know the IDs. Never open an arbitrary member
+    // of a batch, and distinguish an ambiguous link from no link at all.
+    const ids = store.mattersForWork(workRef, conversationId);
+    const id = expectedId ?? (ids.length === 1 ? ids[0] : undefined);
+    const matter = id && ids.includes(id) && store.setting('projects-matters').value.matters.find(row => row.id === id);
+    return { count: ids.length, matter };
+  }
+
   #browserAccess(workRef, expected) {
     const store = this.#browser;
     if (!store?.sessionBinding || !store.mattersForWork) return;
     const active = store.sessionBinding();
     if (active?.status !== 'ready' || !active.conversationId || !active.dshSessionId) return;
     const scope = this.materialScope(workRef);
-    const links = store.mattersForWork(workRef, active.conversationId);
-    if (!links.includes(scope.matterId)) return;
-    const { value } = store.setting('projects-matters');
-    const matter = value.matters.find(item => item.id === scope.matterId);
+    const { matter } = this.#workOwner(workRef, active.conversationId, scope.matterId);
     if (matter?.conversationId !== active.conversationId || matter.projectId !== scope.projectKey) return;
     const assignmentId = createHash('sha256').update(JSON.stringify([active.conversationId, scope.projectKey,
       scope.matterId, matter.createdAt])).digest('hex');
@@ -1094,42 +1107,50 @@ export class SharedTaskStore {
   }
 
   materialScope(workRef) {
-    const scopes = this.getWorkAssets(workRef).scopes.map(row => ({ ...row, projectKey: row.projectKey ?? row.projectId }));
-    // Never widen an unbound or multi-project report to an arbitrary project.
-    const local = 'work:' + createHash('sha256').update(workRef).digest('hex');
-    const unique = field => {
-      const value = scopes[0]?.[field];
-      return value && scopes.every(scope => scope[field] === value) ? value : local;
-    };
+    return this.#materialScope(workRef, this.getWorkAssets(workRef).scopes);
+  }
+
+  #materialScope(workRef, scopes) {
+    const projectKey = row => row.projectKey ?? row.projectId;
     // A workspace without a mounted repository may still belong to a single
     // authenticated matter. Never pick an arbitrary member of a batch.
     if ((!scopes.length || scopes.every(row => !row.matterId)) && this.#browser?.mattersForWork) {
-      const ids = this.#browser.mattersForWork(workRef);
-      const matches = project => !scopes.length || scopes.every(row => row.projectKey === project);
-      if (ids.length === 1) {
-        const { value } = this.#browser.setting('projects-matters');
-        const matter = value.matters.find(item => item.id === ids[0]);
-        if (matter?.projectId && matches(matter.projectId)) return { projectKey: matter.projectId, matterId: matter.id, workRef };
-      } else if (ids.length === 0 && this.#browser.resolveMaterialConstraints) {
+      const { count, matter } = this.#workOwner(workRef);
+      const matches = project => scopes.every(row => projectKey(row) === project);
+      if (matter?.projectId && matches(matter.projectId)) return { projectKey: matter.projectId, matterId: matter.id, workRef };
+      if (count === 0 && this.#browser.resolveMaterialConstraints) {
         const active = this.materialGrants.attestedWorkScope(workRef);
         if (active && matches(active.projectKey)) return active;
       }
     }
-    return { projectKey: unique('projectKey'), matterId: unique('matterId'), workRef };
+    // Never widen an unbound or multi-project report to an arbitrary project.
+    let local;
+    const unique = select => {
+      const value = scopes.length && select(scopes[0]);
+      if (value && scopes.every(row => select(row) === value)) return value;
+      return local ??= 'work:' + createHash('sha256').update(workRef).digest('hex');
+    };
+    return { projectKey: unique(projectKey), matterId: unique(row => row.matterId), workRef };
   }
 
   materialVisibility(workRef, report = {}) {
-    const { projectKey, matterId } = this.materialScope(workRef);
     const { scopes } = this.getWorkAssets(workRef);
-    const { value } = this.#browser?.setting?.('projects-matters') ?? {};
-    const project = value?.projects?.find(row => row.id === projectKey);
-    const matter = value?.matters?.find(row => row.id === matterId && row.projectId === projectKey);
+    const { projectKey, matterId } = this.#materialScope(workRef, scopes);
+    const store = this.#browser;
+    const { project, matter } = store?.projectAndMatter
+      ? store.projectAndMatter(projectKey, matterId)
+      : this.#visibilityRecords(store?.setting?.('projects-matters')?.value, projectKey, matterId);
     const assets = projectKey.startsWith('work:') ? undefined : this.getProjectAssets(projectKey);
     const inherited = intersectMaterialVisibility(report.visibility, report.materialVisibility,
       report.metadata?.materialVisibility, project?.materialVisibility, project?.metadata?.materialVisibility,
       matter?.materialVisibility, assetVisibility(project?.assets), assetVisibility(assets));
     const tiers = scopes.map(item => assetVisibility(item, assetVisibility(item.assets, inherited)));
     return tiers.length ? bundleVisibility(tiers) : inherited;
+  }
+
+  #visibilityRecords(value, projectKey, matterId) {
+    return { project: value?.projects?.find(row => row.id === projectKey),
+      matter: value?.matters?.find(row => row.id === matterId && row.projectId === projectKey) };
   }
 
   issueBoundMaterialGrants({ instanceId, ticketId, assignmentId }, options) {
@@ -1300,8 +1321,15 @@ export class SharedTaskStore {
   }
 
   getWorkAssets(workRef) {
-    const scopes = this.db.prepare('SELECT scopeJson FROM work_scopes WHERE workRef=? ORDER BY rowid')
-      .all(key(workRef)).map(row => JSON.parse(row.scopeJson));
+    // Most policy checks have zero or one scope. Keep insertion order for
+    // batches without constructing a temporary SQLite sort tree on every read.
+    if (!this.#workScopes) {
+      this.#workScopes = this.db.prepare('SELECT rowid,scopeJson FROM work_scopes WHERE workRef=?');
+      this.#workScopes.setReadBigInts(true);
+    }
+    const rows = this.#workScopes.all(key(workRef));
+    if (rows.length > 1) rows.sort((a, b) => a.rowid < b.rowid ? -1 : 1);
+    const scopes = rows.map(row => JSON.parse(row.scopeJson));
     return { workRef, scopes };
   }
 

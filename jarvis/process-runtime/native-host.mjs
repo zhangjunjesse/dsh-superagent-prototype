@@ -48,6 +48,12 @@ async function promptWorkspace(host, { ticketId, ticketDir }, workRef, signal) {
     if (!registry) return [];
     const tree = [...manager.instances.values()].map(({ config }) => ({ id: config.instanceId, parent: config.allowedParents[0] }));
     const permitted = registry.resolveEffectiveOrgRepos(instanceId, tree);
+    // An inherited Git account caps remote actions. Local edits depend on the
+    // active checkout and the current policy of the entire organization chain.
+    const tools = manager.instances.get(instanceId).config.workerTools;
+    const canEdit = Array.isArray(tools) && tools.some(tool => tool === 'write' || tool === 'edit');
+    const localRegistry = hub.repoRegistry ?? manager.workspaceRuntime?.repoRegistry ?? registry;
+    const localRepos = localRegistry === registry ? permitted : localRegistry.resolveEffectiveOrgRepos(instanceId, tree);
     const pins = hub.db.prepare(`SELECT DISTINCT s.projectKey,s.leaseId,s.fence,s.slotPath,s.workRef,s.role,s.initialSha,
       b.birthRepoGrant,b.remoteGrant,g.userOriginGrant,g.remoteGrant AS originalGrant
       FROM ticket_workspaces w JOIN ticket_slot_links l USING(mountId)
@@ -64,8 +70,11 @@ async function promptWorkspace(host, { ticketId, ticketDir }, workRef, signal) {
       const grant = restrictRemoteGrant(repo, pin.role, pin.birthRepoGrant, pin.userOriginGrant,
         pin.originalGrant ? JSON.parse(pin.originalGrant) : 'read-verify',
         pin.remoteGrant ? JSON.parse(pin.remoteGrant) : 'read-verify');
+      const local = localRepos.find(item => item.repoId === pin.projectKey && item.projectId === repo.projectId);
+      const writable = canEdit && pin.role === 'branch-write' && local?.writePolicy !== 'readonly-link' &&
+        ['branch-write', 'release-merge'].includes(local?.repoAccessRole);
       const repoRole = grant.role === 'release-merge' && grant.allowedActions.some(a => a === 'gh_pr_merge' || a === 'prod_deploy') ? 'release-merge'
-        : grant.allowPush && grant.allowedActions.includes('gh_pr_create') ? 'branch-write' : 'read-verify';
+        : writable ? 'branch-write' : 'read-verify';
       selected.push({ scope: { projectId: repo.projectId, repoId: repo.repoId, repoRole },
         leaseId: pin.leaseId, fence: pin.fence, headSha: pin.initialSha });
     }
@@ -270,6 +279,76 @@ function appendShellEvidence(binding, shell, messages, step) {
   }
 }
 const ownerReasons = new Set(['review_required', 'cancelled', 'pending_messages', 'pending_delivery', 'pending_followup', 'pending_help']);
+const dispatchDecisions = new Set(['accept', 'ignore', 'reopen', 'stop', 'unavailable']);
+
+// The owner returns business values, including ordinary per-item refusals.
+// DSH treats an error flag inside a returned object as ordinary data.
+function successfulReceipt(value) {
+  return value && typeof value === 'object' && !value.isError && !value.error && !Object.hasOwn(value, 'refused') &&
+    value.ok !== false && value.success !== false && !value.failed && value.status !== 'failed';
+}
+
+// Pin the three scalar identities before any registration or IPC await.
+function routerRequestMatcher({ routerRequestSeq, routerRequestId, routerNativeRequestId }) {
+  return policy => policy.routerRequestSeq === routerRequestSeq && policy.routerRequestId === routerRequestId &&
+    policy.routerNativeRequestId === routerNativeRequestId;
+}
+
+function terminalRouterReceipt(name, args, result) {
+  if (!args || !successfulReceipt(result)) return false;
+  switch (name) {
+    case 'orchestrator_resolve_help':
+      // Material policy can override the proposed action. An unavailable
+      // source is itself a recorded decision with a failure explanation.
+      return !!args.request_id && result.request_id === args.request_id &&
+        ['source', 'delegate', 'escalate', 'unavailable'].includes(result.action);
+    case 'orchestrator_route':
+      // Items commit independently. A later refusal can even name the
+      // earlier decision that already handled its trigger.
+      return Array.isArray(args.decisions) && args.decisions.length > 0 && Array.isArray(result.results) &&
+        result.results.some((row, i) => {
+          const item = args.decisions[i];
+          return successfulReceipt(row) && !!item?.trigger_id && row.trigger_id === item.trigger_id && row.kind === item.kind &&
+            (item.kind === 'attach' ? !!item.ticket_id && row.ticket?.ticket_id === item.ticket_id : dispatchDecisions.has(row.decision));
+        });
+    case 'orchestrator_eval_decide':
+      return !!args.trigger_id && dispatchDecisions.has(result.decision);
+    case 'orchestrator_department_wait':
+    case 'orchestrator_department_defer':
+      return !!result.id && !!args.ticket_id && result.ticketId === args.ticket_id && !!args.assignment_id &&
+        result.assignmentId === args.assignment_id;
+    case 'orchestrator_department_resume':
+      return !!args.ticket_id && result.id === args.ticket_id;
+    case 'orchestrator_result_review':
+      // Waiting for confirmation returns only a top-level ticket_id, before
+      // resolve(). The owner can also redirect an acceptance to more work.
+      return !!args.ticket_id && result.ticket?.ticket_id === args.ticket_id &&
+        (args.decision?.kind === 'continue' || Boolean(result.dynamicReviewRequest) ||
+          args.decision?.kind === 'accept' && result.reply_channel !== true);
+    case 'orchestrator_reply':
+      // Queuing records the result reply. The outbox owns any remaining delivery attempts.
+      return args.purpose === 'result' && !!args.ticket_id && (result.status === 'sent' || result.status === 'pending');
+    default:
+      return false;
+  }
+}
+
+// A result reply can also be sent for a ready ticket before a routing decision.
+// Require the matching successful acceptance in this turn, never an older relay.
+function acceptedReview(events, turn, ticketId) {
+  const call = events.findLast(e => e.type === 'tool/call' && e.data.turn === turn && e.data.name === 'orchestrator_result_review');
+  if (!call) return false;
+  const receipt = events.findLast(e => e.type === 'tool/result' && e.data.turn === turn &&
+    e.data.message.toolCallId === call.data.callId && e.sourceEventSeqs?.includes(call.seq));
+  if (!receipt || receipt.data.error || receipt.data.message.isError) return false;
+  try {
+    const args = JSON.parse(call.data.arguments);
+    const result = JSON.parse(receipt.data.message.content[0].text);
+    return args.ticket_id === ticketId && args.decision?.kind === 'accept' && successfulReceipt(result) &&
+      result.reply_channel === true && !result.dynamicReviewRequest && result.ticket?.ticket_id === ticketId;
+  } catch { return false; }
+}
+
 const toolOutput = Object.freeze({
   schema: Object.freeze({ type: 'object', additionalProperties: true }),
   render: (_args, value) => {
@@ -1167,9 +1246,9 @@ export class NativeHost {
   async verifyInvocation(binding, operation, toolName, signal, operationId, shell) {
     const sessionId = binding.parent ?? binding.id;
     const assignment = binding.assignmentId;
-    const { routerRequestSeq, routerRequestId } = binding.policy;
+    const matchesRequest = routerRequestMatcher(binding.policy);
     const assertRouter = policy => {
-      if (policy.routerRequestSeq !== routerRequestSeq || policy.routerRequestId !== routerRequestId)
+      if (!matchesRequest(policy))
         throw new Error('分派请求已变化，已停止处理之前的请求。');
     };
     if (operationId && !shell?.fullPolicy) {
@@ -1220,11 +1299,10 @@ export class NativeHost {
     }
     return result;
   }
-  // The loop schedules siblings lazily. An idle invocation registry alone cannot prove this is the last call.
   concludeReport(binding, assignmentId, execution, result) {
     const completed = result?.terminal_completion, { agent, policy, id } = binding;
     if (execution.signal.aborted || completed?.outcome === 'stopped') return 'cancelled';
-    if (result?.reported !== true) return 'not_reported';
+    if (result?.isError || result?.reported !== true) return 'not_reported';
     if (!completed && ownerReasons.has(result.concludeSkippedReason)) return result.concludeSkippedReason;
     if (result.department_wait) return 'department_wait';
     if (result.attention) return 'attention_required';
@@ -1233,8 +1311,11 @@ export class NativeHost {
         this.bindings.get(id) !== binding) return 'invalid_worker';
     if (!assignmentId || !policy.ticketId || completed.ticket_id !== policy.ticketId || assignmentId !== completed.assignment_id ||
         assignmentId !== binding.assignmentId || policy.assignmentId !== assignmentId) return 'assignment_mismatch';
-    if (binding.toolInvocations?.get(execution.callId) !== 'orchestrator_report') return 'invalid_invocation';
-    if (binding.toolInvocations.size !== 1) return 'pending_same_batch';
+    return this.concludeToolTurn(binding, execution, 'orchestrator_report');
+  }
+  concludeToolTurn(binding, execution, name) {
+    const { agent, id } = binding;
+    if (binding.toolInvocations?.get(execution.callId) !== name) return 'invalid_invocation';
     if (this.lifecycleStopping || this.closed || this.closing || !this.isCurrent()) return 'inactive_host';
     if (agent.inbox.nextTurn.length || agent.inbox.nextStep.length) return 'pending_messages';
     if (typeof execution.concludeTurn !== 'function') return 'conclude_unavailable';
@@ -1244,10 +1325,18 @@ export class NativeHost {
     if (response?.type !== 'assistant/message') return 'missing_response';
     if (response.data.interrupted) return 'cancelled';
     const calls = response.data.message.content.filter(block => block.type === 'tool-call');
-    const last = calls.at(-1);
-    if (last?.id !== execution.callId || last.name !== 'orchestrator_report') return 'pending_same_batch';
-    const settled = new Set(events.slice(index + 1).filter(event => event.type === 'tool/result').map(event => event.data.message.toolCallId));
-    if (calls.slice(0, -1).some(call => !settled.has(call.id))) return 'pending_same_batch';
+    if (binding.role === 'worker') {
+      // Worker completion requires a quiet workspace, including lazily scheduled siblings.
+      const last = calls.at(-1);
+      if (binding.toolInvocations.size !== 1 || last?.id !== execution.callId || last.name !== name) return 'pending_same_batch';
+      const settled = new Set(events.slice(index + 1).filter(event => event.type === 'tool/result').map(event => event.data.message.toolCallId));
+      if (calls.slice(0, -1).some(call => !settled.has(call.id))) return 'pending_same_batch';
+    } else {
+      if (response.data.turn !== binding.requestTurn ||
+          !calls.some(call => call.id === execution.callId && call.name === name)) return 'invalid_invocation';
+      if (name === 'orchestrator_reply' && !acceptedReview(events, response.data.turn, execution.arguments.ticket_id))
+        return 'non_terminal';
+    }
     // Claimed inputs remain in the deduplication set after their user messages have been committed.
     const claimed = new Set(binding.inFlightInputs);
     for (let i = index - 1; i >= 0 && claimed.size; i--) if (events[i].type === 'user/message') claimed.delete(events[i].data.id);
@@ -1261,6 +1350,9 @@ export class NativeHost {
     for (const registry of new Set([...this.backgroundServices.get('jobs'), this.ctx.get('jobs')].filter(Boolean))) {
       for (const owner of owners) if (registry.list(owner).some(job => job.owner === owner && ['running', 'stopping'].includes(job.status))) return 'active_background_job';
     }
+    // DSH snapshots this marker on the producing execution's successful result.
+    // Its loop holds it pending until ALL siblings settle, even if the last read
+    // fails. A blocked result loses the marker. Marking a finished call is too late.
     execution.concludeTurn();
   }
   async refresh(binding, descendant = false) {
@@ -1294,10 +1386,11 @@ export class NativeHost {
       const business = surface.tools.filter(tool => descendant ? tool.name === this.credentials?.tool.name : tool.name !== 'research_propose_candidate' || hasFilePair);
       binding.effective = new Set([...available.keys(), ...business.map(tool => tool.name)]);
       const assignmentId = policy.assignmentId;
-      const { routerRequestSeq, routerRequestId, attribution } = policy;
+      const { routerRequestSeq, routerRequestId, routerNativeRequestId, attribution } = policy;
       const signature = nativeHash([surface.signature, [...available.keys()].sort(), nativeFiles.map(([name]) => name).sort(),
-        assignmentId, routerRequestSeq, routerRequestId, attribution]);
+        assignmentId, routerRequestSeq, routerRequestId, routerNativeRequestId, attribution]);
       if (signature !== binding.toolSignature || nativeFiles.some(([name, definition]) => binding.fileDefinitions?.get(name) !== definition)) {
+        const matchesRequest = routerRequestMatcher(policy);
         binding.toolSignature = undefined;
         for (const dispose of [...binding.toolDisposers.splice(0), ...binding.fileDisposers.splice(0)]) dispose();
         binding.ownedToolNames = new Set([...business.map(tool => tool.name), ...nativeFiles.map(([name]) => name)]);
@@ -1332,17 +1425,24 @@ export class NativeHost {
               } finally { permit.finish(); }
             }
             const draft = definition.name === 'research_propose_candidate';
-            if (binding.policy.routerRequestSeq !== routerRequestSeq || binding.policy.routerRequestId !== routerRequestId)
+            if (!matchesRequest(binding.policy))
               throw new Error('分派请求已经变化，请重新核对。');
             // Preserve the existing owner callback's invocation token slot.
             // Diagnostic attribution never substitutes for the live sequence.
             const invocation = routerRequestSeq === undefined ? assignmentId && { assignmentId }
               : { assignmentId: 'router-request:' + routerRequestSeq, routerRequestSeq, routerRequestId, attribution };
+            const turn = binding.requestTurn;
             const result = await this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...invocation,
               ...((draft || definition.name === 'orchestrator_report') && nativeFileAccess() && { nativeFileAccess: true }) }, execution.signal);
             if (definition.name === 'orchestrator_report') {
               const concludeSkippedReason = this.concludeReport(binding, assignmentId, execution, result);
               if (concludeSkippedReason) return { ...result, concludeSkippedReason };
+            } else if (binding.role === 'orchestrator' && binding.id.startsWith('router/') &&
+                !binding.parent && !execution.parent && execution.agent === agent && !execution.signal.aborted &&
+                this.bindings.get(binding.id) === binding && routerRequestSeq !== undefined &&
+                binding.requestTurn === turn && matchesRequest(binding.policy) &&
+                terminalRouterReceipt(definition.name, args, result)) {
+              this.concludeToolTurn(binding, execution, definition.name);
             }
             if (draft) {
               this.capabilityAdmission(); execution.signal?.throwIfAborted();

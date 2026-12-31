@@ -90,8 +90,14 @@ it.each(['review', 'department_wait', 'malformed-department', 'malformed-aborted
       }
       cards.push({ boot: generation, kind: card.kind, reviewId: card.review_id, turn })
       if (generation === 1) {
-        if (department && card.kind === 'result_review') await turn.tool('orchestrator_department_wait', {
-          ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id, ...requirement, summary: 'The registered version still requires independent validation.' })
+        if (department && card.kind === 'result_review') {
+          const args = { ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
+            ...requirement, summary: 'The registered version still requires independent validation.' }
+          await turn.tool('orchestrator_department_wait', args)
+          expect(await native.api().policy(turn.sessionId, false)).toMatchObject({ routerRequestSeq: card.routerRequestSeq })
+          await native.api().authorize(turn.sessionId, 'request')
+          await expect(turn.tool('orchestrator_department_wait', args)).rejects.toThrow('这次请求已失效。')
+        }
         return // The first admitted ready/review turn is deliberately consumed before the owner is interrupted.
       }
       expect(await originalText(turn, card.original_request)).toContain('original exact version')

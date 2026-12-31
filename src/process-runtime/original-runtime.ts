@@ -270,6 +270,7 @@ export class OriginalProcess {
   readonly directory: string
   readonly workspace: string
   readonly identity: { deploymentId: string; principalId: string }
+  private readonly parentRepository: ParentRepository
   private readonly githubDraftWorker: GithubDraftWorker
   readonly priorDrafts: PriorDraftChecks
   readonly githubDraftLocal: GithubDraftLocal
@@ -433,6 +434,9 @@ export class OriginalProcess {
     else if (roles.has('sj-coordinator') && roles.size === 1) roleSkill = 'sj-coordinator'
     const roleContext = this.options.roleContextFor?.(channelProfile, repoRole, this.readyTargets)
     const context: PromptContext = { channelProfile, repoRole, roleContext, topologyRevision: roleContext?.topologyRevision, roleSkill }
+    // The bound Git snapshot grants no local checkout, role skill or project runbook.
+    if (role === 'worker' && !scopes.length && repoRole === 'none' && ticket && this.parentRepository.tools(ticket).length)
+      context.parentRepositoryReadOnly = true
     if (role === 'worker' && (!scopes.length || repoRole === 'none')) return context
     const original = ticket ? this.runtime.store.triggers.get(ticket.origin.triggerId) : trigger
     const projects = this.promptProjects(ticket, original, scopes)
@@ -644,7 +648,8 @@ export class OriginalProcess {
         if (!trigger || binding.triggerId !== trigger.id || binding.decisionId !== ticket.decisionId)
           throw new Error('工单关联的工作目录已变化，请重新核对。')
         const source = this.workspaceOrigin(ticket, trigger)
-        if (!source || !source.projectIds.length && !source.matterIds.length && !source.orgIds.length) return { managed: false }
+        // The original Gateway order may be linked to a matter even without tags. Only the host can resolve that link.
+        if (!source) return { managed: false }
         const current = () => {
           signal.throwIfAborted()
           const live = store.tickets.get(ticket.id)
@@ -666,13 +671,17 @@ export class OriginalProcess {
         this.promptMounts.delete(assignment.id)
         requested.add(assignment.id)
         const result = WorkspaceResult.parse(await wire.call('prepareTicketWorkspace', request, signal, 900_000))
-        if (result.managed && result.repoScopes?.length && (source.workRef && source.workRef !== result.workRef ||
-            !source.matterIds.length && !source.projectIds.length && source.orgIds.length > 0 && !result.allowedProjectIds ||
-            result.allowedProjectIds && result.repoScopes.some(scope => !result.allowedProjectIds!.includes(scope.projectId)) ||
-            !source.matterIds.length && (source.projectIds.length > 0 || !source.orgIds.length) &&
-              result.repoScopes.some(scope => !source.projectIds.includes(scope.projectId)) ||
-            new Set(result.repoScopes.map(scope => scope.repoId)).size !== result.repoScopes.length))
-          throw new Error('仓库信息与当前项目或任务不一致，请重新核对。')
+        const { repoScopes, allowedProjectIds } = result
+        if (result.managed && repoScopes?.length) {
+          const implicit = !source.projectIds.length && !source.matterIds.length
+          if (source.workRef && source.workRef !== result.workRef ||
+              implicit && !allowedProjectIds?.length ||
+              allowedProjectIds && repoScopes.some(scope => !allowedProjectIds.includes(scope.projectId)) ||
+              !source.matterIds.length && source.projectIds.length > 0 &&
+                repoScopes.some(scope => !source.projectIds.includes(scope.projectId)) ||
+              new Set(repoScopes.map(scope => scope.repoId)).size !== repoScopes.length)
+            throw new Error('仓库信息与当前项目或任务不一致，请重新核对。')
+        }
         if (!result.managed) requested.delete(assignment.id)
         else store.atomic(() => {
           current()
@@ -687,9 +696,9 @@ export class OriginalProcess {
             workRef: result.workRef ?? source.workRef, state: 'active' })
         })
         current()
-        if (result.managed && result.repoScopes?.length) {
+        if (result.managed && repoScopes?.length) {
           this.promptMounts.set(assignment.id, { ticketId: ticket.id, decisionId: ticket.decisionId,
-            scopes: result.repoScopes, projectRevision: result.projectRevision })
+            scopes: repoScopes, projectRevision: result.projectRevision })
         }
         // A verified project without Git still owns its configured directory command. A directory
         // created earlier by artifact delivery is not proof that the command ran.
@@ -780,7 +789,7 @@ export class OriginalProcess {
     const machine: Machine = { stateDir: directory, promptMaxChars: reference(defaults.promptMaxChars), admissionContextMaxPages: reference(defaults.admissionContextMaxPages), admissionContextTimeoutMs: reference(defaults.admissionContextTimeoutMs) }
     let ledger: GatewayLedger | undefined, runtime: OrganizationRuntime | undefined
     try {
-      const parentRepository = new ParentRepository({ stateDir: directory, store: () => runtime!.store,
+      this.parentRepository = new ParentRepository({ stateDir: directory, store: () => runtime!.store,
         parents: () => config.allowedParents ?? [], canRead: ticket => this.workerCapabilities(ticket).tools.includes('read') })
       this.githubDraftWorker = new GithubDraftWorker(config.instanceId, () => this.runtime,
         ticket => this.isGithubDraftWorker(ticket), host, () => this.githubDraftLocal)
@@ -808,8 +817,8 @@ export class OriginalProcess {
           if (ticket.mandate.basis.via === 'delegation' && this.inbound.isUpstreamMaterial(ticket, artifact))
             return { ticketId: ticket.id, assignmentId: row.request.parentAssignmentId }
         },
-        parentAllowsPull: (receiver, delegationId, artifact, ticketId, assignmentId) => !this.closing && !this.draining && !runtime!.store.settings().paused
-          && this.delegated.authorizePull(receiver, delegationId, artifact, ticketId, assignmentId),
+        parentAllowsPull: (receiver, delegationId, artifacts, ticketId, assignmentId) => !this.closing && !this.draining && !runtime!.store.settings().paused
+          && this.delegated.authorizePull(receiver, delegationId, artifacts, ticketId, assignmentId),
       })
       this.runtime = runtime = new OrganizationRuntime(this.context, machine, () => { options.restart?.() }, {
         native: withMaterialSearch(options.native, workspaceWire ? this.workspaceTransition.bind(this) : undefined),
@@ -876,7 +885,7 @@ export class OriginalProcess {
           }
           return this.delegated.resolveHelp(args)
         },
-        parentRepository, githubDraft: { tools: ticket => [...this.githubDraftWorker.tools(ticket), ...this.draftFileTools(ticket)] },
+        parentRepository: this.parentRepository, githubDraft: { tools: ticket => [...this.githubDraftWorker.tools(ticket), ...this.draftFileTools(ticket)] },
         modelVerificationTools: ticket => this.modelVerificationTools(ticket),
         researchTools: ticket => this.researchDraftTools(ticket),
         prepareTicket: ticket => {
@@ -907,7 +916,7 @@ export class OriginalProcess {
           if (workspaceWire && (source === 'jarvis' || source === 'delegation')) {
             runtime!.store.set(workspaceBindings(ticket.id), { triggerId: ticket.origin.triggerId, decisionId: ticket.decisionId })
           }
-          parentRepository.bind(ticket, pinPull(runtime!.store, ticket, !!host.authorizePull))
+          this.parentRepository.bind(ticket, pinPull(runtime!.store, ticket, !!host.authorizePull))
           return ticket
         },
         localTicket: ticket => !this.delegated.remote(ticket) && !this.departments?.held(ticket) && !this.retries?.pending(ticket),

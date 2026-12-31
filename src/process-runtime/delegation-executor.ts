@@ -917,7 +917,7 @@ export class DelegationExecutor {
     return { ...grant.authority, tools }
   }
   /** A catalog reference is never a grant. Check the exact active edge and the retained producer registration again. */
-  authorizePull(target: string, delegationId: string, artifact: ArtifactReference,
+  authorizePull(target: string, delegationId: string, selected: ArtifactReference | readonly ArtifactReference[],
     receivingTicketId?: string, receivingAssignmentId?: string): boolean {
     const row = this.findByDelegationId(delegationId, target)
     const ticket = row && this.current(row), grant = this.config.delegationTargets?.find(item => item.instanceId === target)
@@ -928,9 +928,18 @@ export class DelegationExecutor {
       || row.supply && (!this.coordination?.needed(row) || !this.engine.router.authorizeHelp(ticket, row.request.parentAssignmentId))
       || row.request.taskContext?.materialMode !== 'pull' || !row.request.tools.includes('read')
       || !this.targetTools(ticket, grant).includes('read')) return false
-    const matches = (item: ArtifactReference) => artifactIdentity(item) === artifactIdentity(artifact)
-    if (row.request.taskContext.handoff?.some(matches) && this.handoffFor?.(ticket).some(matches)) return true
-    return !!this.coordination?.authorize(row, artifact, receivingTicketId, receivingAssignmentId)
+    // One live catalog per synchronous edge check. Supplemental replies keep their own recipient checks.
+    const artifacts = 'version' in selected ? [selected] : selected
+    const offered = new Set(row.request.taskContext.handoff?.map(artifactIdentity))
+    let published: Set<string> | undefined
+    return artifacts.length > 0 && artifacts.every(artifact => {
+      const identity = artifactIdentity(artifact)
+      if (offered.has(identity)) {
+        published ??= new Set(this.handoffFor?.(ticket).map(artifactIdentity))
+        if (published.has(identity)) return true
+      }
+      return !!this.coordination?.authorize(row, artifact, receivingTicketId, receivingAssignmentId)
+    })
   }
   /** A private, read-only request from the authenticated direct recipient of an existing submit. */
   historyIndex(target: string, query: HistoryQuery) {
