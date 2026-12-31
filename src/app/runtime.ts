@@ -204,6 +204,7 @@ export class Runtime extends Service implements SourceHost {
         scoped: scopedRouter && { router: scopedRouter, store, work: options.routerWork!, active: options.routerOwnerActive,
           candidate: id => this.engine.candidate(id), delivered: id => this.engine.candidateDelivered(id) },
         prepareReviewCard: options.routing?.prepareReviewCard,
+        cancelRouterSession: sessionId => this.options.native?.executor.cancel(sessionId, false),
         native: options.native?.sessions, masterDirectory: options.masterDirectory ?? machine.stateDir, workerTools: options.workerTools, workerSkills: options.workerSkills,
         promptContext: input => {
           const trigger = input.trigger ?? (input.ticket && sourceTrigger({ store }, input.ticket))

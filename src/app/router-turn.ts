@@ -1,12 +1,14 @@
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionModel } from './role-models.ts'
-import type { RouterFailureCode, RouterRequestIdentity, RouterTurnFailure as Failure } from '../core/router-recovery.ts'
+import type { RouterFailureCode, RouterRecovery, RouterRequestIdentity, RouterTurnFailure as Failure } from '../core/router-recovery.ts'
 import { messageId } from './delivery.ts'
 import type { SessionNativePort } from './runtime-ports.ts'
 import { ScopedRouter, type RouterAttempt, type RouterDecision, type RouterWork, type ScopedRouterRequest } from './scoped-router.ts'
 
 type Terminal = { event: Failure; messages: ReadonlySet<string>; previous?: number; omitted?: boolean }
+type Invalidation = 'quarantined' | 'timeout'
+const expiredRequest = (message?: string) => message?.includes('这次请求已失效。') || message?.includes('请求已经失效。')
 
 export function modelName(model?: { provider: string; model: string } | null) {
   return model ? model.provider + '/' + model.model : 'default'
@@ -29,7 +31,7 @@ export class RouterTurn {
   private seq = -1
   private route = new SessionModel()
   private interrupted?: number
-  private turn?: { number: number; model: string; selectedModel: string; messages: Set<string>; attempt?: LlmFailure; responded?: boolean }
+  private turn?: { number: number; model: string; selectedModel: string; messages: Set<string>; attempt?: LlmFailure; responded?: boolean; expiredTool?: boolean }
   private terminal?: Terminal
   private deferred?: Terminal
   /** Use the resolved DSH route on both sides of a comparison, even for default or aliased selections. */
@@ -37,14 +39,22 @@ export class RouterTurn {
   constructor(private readonly fallback: () => string,
     private readonly failed: (event: Failure, messages: ReadonlySet<string>, previous?: number) => void,
     private readonly omitted?: (event: Failure, messages: ReadonlySet<string>, previous?: number) => void,
-    private readonly request?: RouterRequestIdentity & { nativeRequestId: string }) {}
+    private readonly request?: RouterRequestIdentity & { nativeRequestId: string },
+    private readonly invalidation?: Invalidation) {}
 
   /** Older turns are relevant only to exact, still-open readiness or review relays. */
-  restore(events: readonly SessionEvent[], untracked?: ReadonlySet<string>, idle = true): void {
+  restore(events: readonly SessionEvent[], untracked?: ReadonlySet<string>, idle = true): 'interrupted' | undefined {
+    // Later events can belong to a different relay and clear this.terminal. Capture a
+    // conclusive stop at its own turn/end, just as the live listener does.
+    let stopped: 'interrupted' | undefined
+    const replay = (event: SessionEvent, recoverReviews: boolean) => {
+      this.observe(event, recoverReviews)
+      if (this.endedWithoutReview(event)) stopped = 'interrupted'
+    }
     const start = events.findLastIndex(event => event.type === 'turn/start')
     if (start < 0) {
-      for (const event of events) this.observe(event, idle)
-      return
+      for (const event of events) replay(event, idle)
+      return stopped
     }
     if (events.at(-1)!.seq < this.seq) return
     this.deferred = undefined
@@ -57,11 +67,12 @@ export class RouterTurn {
       // Restrict historical recovery to the exact still-open message ids. Never re-run an unrelated owner's history.
       if (untracked?.size) {
         // The final turn may still be running. Earlier matching turn/end receipts are already conclusive.
-        if (event.type !== 'user/message' || untracked.has(event.data.id)) this.observe(event)
+        if (event.type !== 'user/message' || untracked.has(event.data.id)) replay(event, true)
       } else if (event.type === 'turn/end') this.interrupted = event.data.reason.kind === 'interrupted' ? event.data.turn : undefined
       else this.route.observe(event)
     }
-    for (let i = start; i < events.length; ++i) this.observe(events[i]!, idle)
+    for (let i = start; i < events.length; ++i) replay(events[i]!, idle)
+    return stopped
   }
 
   /** A snapshot can fall between the final turn/end and the agent's idle notification. Keep only that receipt. */
@@ -75,6 +86,12 @@ export class RouterTurn {
   }
 
   get hasDeferredReview() { return !!this.deferred }
+  /** A matching abort or early stop ends the relay without authorizing review redelivery.
+   * A busy snapshot can suppress review temporarily and must still wait for idle. */
+  endedWithoutReview(event: SessionEvent): boolean {
+    return event.type === 'turn/end' && event.seq === this.seq && this.terminal?.event.turn === event.data.turn &&
+      this.terminal.event.skipReview === true && !this.deferred
+  }
   flushDeferredReview(consume?: (event: Failure, messages: ReadonlySet<string>) => void): void {
     if (!this.deferred) return
     if (consume) consume(this.deferred.event, this.deferred.messages)
@@ -82,7 +99,7 @@ export class RouterTurn {
     this.deferred = undefined
   }
 
-  observe(event: SessionEvent, recoverReviews = true): void {
+  observe(event: SessionEvent, recoverReviews = true, onProgress?: () => void): void {
     if (!Number.isSafeInteger(event.seq) || event.seq < this.seq) return
     // A later listener or cursor write can roll back the entire owner transaction.
     if (event.seq === this.seq) {
@@ -98,7 +115,17 @@ export class RouterTurn {
     const turn = this.turn
     if (!turn) return
     if (event.type === 'user/message' && event.data.source.kind === 'dsh-superagent' && event.data.source.form === 'relay'
-      && event.data.role === 'user' && (!this.request || event.data.id === messageId(this.request.nativeRequestId))) turn.messages.add(event.data.id)
+      && event.data.role === 'user' && (!this.request || event.data.id === messageId(this.request.nativeRequestId))) {
+      // A session can serve several relays. Attribute turn/start only when this turn actually claims ours.
+      if (!turn.messages.size) onProgress?.()
+      turn.messages.add(event.data.id)
+    }
+    if (turn.messages.size && (event.type === 'tool/call' || event.type === 'tool/result') && event.data.turn === turn.number) {
+      if (event.type === 'tool/result' && event.data.message.isError && this.invalidation &&
+        (expiredRequest(event.data.error?.reason) || event.data.message.content.some(block => block.type === 'text' && expiredRequest(block.text))))
+        turn.expiredTool = true
+      if (event.type === 'tool/call' || !event.data.message.isError && !event.data.error) onProgress?.()
+    }
     if (event.type === 'assistant/attempt' && event.data.turn === turn.number) {
       for (const entry of event.data.stream) {
         if (entry.type === 'chunk' && entry.chunk.type === 'finish' && entry.chunk.reason.kind === 'error')
@@ -108,7 +135,10 @@ export class RouterTurn {
     if (event.type === 'assistant/message' && event.data.turn === turn.number) {
       turn.attempt = undefined
       if (turn.messages.size && event.data.message.content.some(block =>
-        block.type !== 'reasoning' && (block.type !== 'text' || !!block.text.trim()))) turn.responded = true
+        block.type !== 'reasoning' && (block.type !== 'text' || !!block.text.trim()))) {
+        turn.responded = true
+        if (!event.data.interrupted) onProgress?.()
+      }
     }
     if (event.type !== 'turn/end') return
     this.turn = undefined
@@ -123,6 +153,17 @@ export class RouterTurn {
       ...(this.request && { requestId: this.request.requestId, sessionId: this.request.sessionId, routerRequestSeq: this.request.routerRequestSeq }),
       ...(turn.model !== turn.selectedModel && this.model === turn.selectedModel && { selectedModel: turn.selectedModel }) }
     const error = reason.kind === 'error' ? reason.error : undefined
+    // Cancellation can end as an abort or a failed tool. Only the fenced relay may turn that into a retry.
+    const timedOut = this.invalidation === 'timeout'
+    if (this.invalidation && (
+      timedOut && (reason.kind === 'aborted' || reason.kind === 'interrupted') ||
+      reason.kind === 'completed' && turn.expiredTool ||
+      error && (!error.code || error.code === 'UNKNOWN') && !error.status &&
+        (expiredRequest(error.message) || turn.expiredTool || timedOut && !turn.attempt ||
+          turn.attempt?.code === 'UNKNOWN' && !turn.attempt.status && expiredRequest(turn.attempt.message)))) {
+      this.finish({ previous, messages: turn.messages, event: { ...identity, code: 'TIMEOUT' } }, recoverReviews)
+      return
+    }
     if (this.request && reason.kind === 'completed' && !turn.responded) {
       this.finish({ previous, messages: turn.messages, event: { ...identity, code: 'EMPTY_RESPONSE' } }, recoverReviews)
       return
@@ -147,7 +188,7 @@ export class RouterTurn {
 }
 
 type TerminalResult = { state: 'decided'; decision: RouterDecision } | { state: 'failed'; code: RouterFailureCode }
-type NativeResult = TerminalResult | { state: 'unknown' } | { state: 'absent' }
+type NativeResult = (TerminalResult & { receipt?: Failure }) | { state: 'unknown' } | { state: 'absent' }
 export interface RouterTurnHost {
   native: Pick<SessionNativePort, 'inspect' | 'holds' | 'current'>
   /** A normal shutdown transfers the pending receipt to the next owner. */
@@ -156,14 +197,20 @@ export interface RouterTurnHost {
   /** Check live ownership, policy, pause, and the original candidate/review deadline before each launch. */
   authorize(input: RouterWork): void
   /** Resolve after the native turn, never on mere transport acceptance. */
-  run(request: ScopedRouterRequest, signal: AbortSignal): Promise<TerminalResult | { state: 'unknown' }>
+  run(request: ScopedRouterRequest, signal: AbortSignal, onProgress?: () => void): Promise<TerminalResult | { state: 'unknown' }>
+  /** Attach to a running turn after a restart, without sending the relay again. */
+  watch?: RouterTurnHost['run']
+  cancel?(request: ScopedRouterRequest): Promise<void> | void
+  recovery?: RouterRecovery
+  model?(request: ScopedRouterRequest): string
   /** The owner's committed tool decision takes precedence over a later stream/transport error. */
   decision(request: ScopedRouterRequest): RouterDecision | undefined
   /** Only a terminal native cancellation or durable negative receipt can prove a lost request safe to reissue. */
   confirmedAbsent?(request: ScopedRouterRequest, signal: AbortSignal): Promise<boolean>
 }
 
-export async function reconcileNativeRouterSession(host: RouterTurnHost, request: ScopedRouterRequest, signal: AbortSignal): Promise<NativeResult> {
+export async function reconcileNativeRouterSession(host: RouterTurnHost, request: ScopedRouterRequest, signal: AbortSignal,
+  invalidation?: Invalidation): Promise<NativeResult> {
   const { sessionId, nativeRequestId } = request
   const events = await host.native.inspect(sessionId)
   signal.throwIfAborted()
@@ -179,12 +226,14 @@ export async function reconcileNativeRouterSession(host: RouterTurnHost, request
     const start = events.slice(0, consumed).findLastIndex(event => event.type === 'turn/start')
     const end = events.findIndex((event, i) => i > consumed && (event.type === 'turn/end' || event.type === 'turn/start'))
     if (start < 0 || end < 0 || events[end]?.type !== 'turn/end') return { state: 'unknown' }
-    let terminal: TerminalResult | undefined
+    let terminal: NativeResult | undefined
     const failed = (failure: Failure) => {
-      if (!failure.skipReview) terminal = { state: 'failed', code: failure.reviewError?.code ?? failure.code }
+      if (!failure.skipReview) terminal = { state: 'failed', code: failure.reviewError?.code ?? failure.code, receipt: failure }
     }
     const idle = host.native.current(sessionId)?.status !== 'running' || events.slice(end + 1).some(e => e.type === 'turn/start')
-    new RouterTurn(() => 'default', failed, failed, request).restore(events.slice(start, end + 1), undefined, idle)
+    const tracker = new RouterTurn(() => host.model?.(request) ?? 'default', failed, failed, request, invalidation)
+    if (tracker.restore(events.slice(start, end + 1), undefined, idle) === 'interrupted')
+      return { state: 'failed', code: 'INTERRUPTED' }
     return terminal ?? { state: 'unknown' }
   }
   if (!held && host.native.current(sessionId)?.status !== 'running' && await host.confirmedAbsent?.(request, signal)) {
@@ -196,27 +245,38 @@ export async function reconcileNativeRouterSession(host: RouterTurnHost, request
 }
 
 /** The sender may ignore AbortSignal. Stop waiting anyway and leave the durable request fenced. */
-async function bounded(ms: number, run: (signal: AbortSignal) => Promise<NativeResult>, invalidate?: () => void): Promise<NativeResult> {
+async function bounded(idleMs: number, run: (signal: AbortSignal, onProgress: () => void) => Promise<NativeResult>,
+  invalidate?: () => void): Promise<NativeResult> {
   const controller = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const expiry = Promise.withResolvers<NativeResult>()
+  const expire = () => {
+    // Abort listeners run synchronously and can try to commit the old decision.
+    // The Store must retire this exact request before any listener can run.
+    try { invalidate?.() } catch (error) { expiry.reject(error); return }
+    expiry.resolve({ state: 'unknown' })
+    controller.abort()
+  }
+  let idle: ReturnType<typeof setTimeout> | undefined = setTimeout(expire, idleMs)
+  const total = invalidate && setTimeout(expire, Math.min(300_000, idleMs * 4))
+  const touch = () => {
+    if (!idle || controller.signal.aborted) return
+    clearTimeout(idle)
+    idle = setTimeout(expire, idleMs)
+  }
   const send = async (): Promise<NativeResult> => {
-    try { return await run(controller.signal) }
+    try { return await run(controller.signal, touch) }
     catch {
       // A transport error cannot prove whether the receiver has already acted.
       return { state: 'unknown' }
     }
   }
   try {
-    return await Promise.race([new Promise<NativeResult>((resolve, reject) => {
-      timer = setTimeout(() => {
-        // Abort listeners run synchronously and can try to commit the old decision.
-        // The Store must retire this exact request before any listener can run.
-        try { invalidate?.() } catch (error) { reject(error); return }
-        resolve({ state: 'unknown' })
-        controller.abort()
-      }, ms)
-    }), send()])
-  } finally { clearTimeout(timer) }
+    return await Promise.race([expiry.promise, send()])
+  } finally {
+    clearTimeout(total)
+    clearTimeout(idle)
+    idle = undefined
+  }
 }
 
 export type RouterTurnResult = Exclude<RouterAttempt, { request: ScopedRouterRequest }> | { state: 'unknown'; request: ScopedRouterRequest }
@@ -230,34 +290,55 @@ export async function runScopedRouterTurn(scopedRouter: ScopedRouter, input: Rou
   let attempt = scopedRouter.begin(work)
   while ('request' in attempt) {
     const request = attempt.request, { attribution } = request
+    // A restored terminal event must release its scope synchronously. The same business
+    // pass can immediately offer a retry when the selected model has changed.
+    const restored = (): NativeResult | undefined => {
+      const code = host.restoredFailure?.(request)
+      if (code) return { state: 'failed', code }
+    }
+    const reconcile = (): Promise<NativeResult> => {
+      const row = scopedRouter.lookup(request.requestId)
+      const invalidation = row?.state === 'quarantined' && row.routerRequestSeq === request.routerRequestSeq
+        ? row.watchdogExpired ? 'timeout' : 'quarantined' : undefined
+      return bounded(Math.min(10_000, timeoutMs), signal => reconcileNativeRouterSession(host, request, signal, invalidation))
+    }
+    let source: 'run' | 'watch' | 'reconcile' = attempt.state
     let result: NativeResult = { state: 'unknown' }
-    if (attempt.state === 'run') {
-      result = await bounded(timeoutMs, signal => host.run({ ...request, attribution: { ...attribution } }, signal),
-        () => scopedRouter.invalidateIfActive(request))
+    if (source === 'reconcile') {
+      result = restored() ?? await reconcile()
+      if (host.suspended?.()) return { state: 'unknown', request }
+      // A watcher receives live events, so it must obey the same ownership checks as a new run.
+      if (result.state === 'unknown' && host.watch && scopedRouter.isActive(request) &&
+          host.native.current(request.sessionId)?.status === 'running') source = 'watch'
+    }
+    if (source !== 'reconcile') {
+      const observe = source === 'run' ? host.run : host.watch!
+      result = await bounded(timeoutMs, (signal, touch) => observe.call(host, { ...request, attribution: { ...attribution } }, signal, touch), () => {
+        if (host.suspended?.() || !scopedRouter.invalidateIfActive(request, 'timeout')) return
+        // Never block receipt reconciliation on the cancellation transport, even if it throws synchronously.
+        void Promise.resolve().then(() => host.cancel?.(request)).catch(() => {})
+      })
       if (host.suspended?.()) return { state: 'unknown', request }
       if (result.state === 'unknown' || result.state === 'failed' && result.code === 'TIMEOUT') {
         const saved = scopedRouter.begin(work)
         if (saved.state === 'decided' || saved.state === 'failed') return saved
         if (saved.request.routerRequestSeq !== request.routerRequestSeq) return { state: 'unknown', request: saved.request }
-        scopedRouter.invalidateIfActive(request)
-        result = { state: 'unknown' }
+        // An attachment may race the idle notification. Read the journal again before
+        // drawing conclusions. The watchdog already fenced any timed-out attachment.
+        if (source === 'run') scopedRouter.invalidateIfActive(request)
+        source = 'reconcile'
+        result = restored() ?? await reconcile()
+        if (host.suspended?.()) return { state: 'unknown', request }
       }
-    }
-    const reconciling = result.state === 'unknown'
-    if (reconciling) {
-      const code = host.restoredFailure?.(request)
-      result = code ? { state: 'failed', code }
-        : await bounded(Math.min(10_000, timeoutMs), signal => reconcileNativeRouterSession(host, request, signal))
-      if (host.suspended?.()) return { state: 'unknown', request }
     }
     const saved = scopedRouter.begin(work)
     if (saved.state === 'decided' || saved.state === 'failed') return saved
     if (saved.request.routerRequestSeq !== request.routerRequestSeq || result.state === 'unknown'
-        || !reconciling && !scopedRouter.isActive(request))
+        || source !== 'reconcile' && !scopedRouter.isActive(request))
       return { state: 'unknown', request: saved.request }
     if (result.state === 'decided') {
       const decision = result.decision
-      if (reconciling) return { state: 'decided', decision: scopedRouter.reconciled(request, decision) }
+      if (source === 'reconcile') return { state: 'decided', decision: scopedRouter.reconciled(request, decision) }
       return { state: 'decided', decision: scopedRouter.commit(request, () => decision) }
     }
     const decision = host.decision(request)
@@ -267,7 +348,11 @@ export async function runScopedRouterTurn(scopedRouter: ScopedRouter, input: Rou
       scopedRouter.quarantine(request)
       host.authorize(work)
     }
-    attempt = scopedRouter.failed(work, request, code)
+    const failure: Failure | undefined = result.state === 'absent'
+      ? { sessionId: request.sessionId, requestId: request.requestId, routerRequestSeq: request.routerRequestSeq,
+        turn: 0, code, at: new Date().toISOString(), model: host.model?.(request) ?? 'default' }
+      : result.receipt
+    attempt = scopedRouter.failed(work, request, code, failure && host.recovery ? { owner: host.recovery, failure } : undefined)
   }
   return attempt
 }

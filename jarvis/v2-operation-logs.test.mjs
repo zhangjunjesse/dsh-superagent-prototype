@@ -310,6 +310,98 @@ test('historical replay checks the native admission, ticket, assignment and sequ
   assert.equal(store.detail(first).attributionBucket,'unattributed')
 })
 
+test('legacy candidate and resume relays cannot cross a scoped session department or work reference', t=>{
+  const {append,store,bind,emit,model}=logFixture(t)
+  const traceId='work:parent:JW-7'
+  append('core/ticket/snapshot',{ticketId:'child'},{role:'worker',traceId,detail:{record:{
+    id:'child',origin:{triggerId:'trigger'},mandate:{basis:{via:'delegation',delegation:{delegationId:'child/work'}}},
+  }}})
+  const send=(sessionId,kind)=>{
+    const binding=bind('router',sessionId),requestId=nativeHash([kind,sessionId]).slice(0,32)
+    const input={sessionId,requestId,mode:'steer',text:JSON.stringify({kind,trigger_id:'trigger'})}
+    const id=nativeHash([sessionId,requestId])
+    append('instance/native-delivery/snapshot',{sessionId,deliveryId:id},{detail:{record:{
+      id,input,hash:nativeHash(input),state:'acknowledged',authority:{role:'orchestrator'},
+    }}})
+    emit(binding,0,'turn/start',{turn:1})
+    emit(binding,1,'user/message',{turn:1,role:'user',id:'dsh-superagent:'+requestId,
+      source:{kind:'dsh-superagent',form:'relay'},content:[{type:'text',text:input.text}]})
+    return model(binding,2,1)
+  }
+  const good=[send('legacy','candidate'),send('router/root/child%2Fwork/e1','candidate'),send('router/root/JW-7/e1','resume_candidate')]
+  const bad=[send('router/other/child%2Fwork/e1','candidate'),send('router/root/other/e1','resume_candidate'),
+    send('router/root/%xx/e1','candidate')]
+  const result=store.rebuildOperationLogsAttribution()
+  for(const id of good)assert.equal(store.detail(id).traceId,traceId)
+  for(const id of bad)assert.equal(store.detail(id).attributionBucket,'unattributed')
+  assert.deepEqual(result.allocations.exclusive,{requests:3,totalTokens:33})
+  assert.deepEqual(result.allocations.unattributed,{requests:3,totalTokens:33})
+})
+
+function explicitRouter(t,defaultForm) {
+  const {append,store,logs,bind,emit,model}=logFixture(t)
+  const sessionId='router/root/JW-7/e1',binding=bind('router',sessionId)
+  const owner={role:'router',instanceId:'root',workRef:'JW-7',ticketId:'one',assignmentId:'a'}
+  for(const id of ['one','two'])append('core/ticket/snapshot',{ticketId:id},{role:'worker',traceId:'work:root:JW-7',
+    detail:{record:{id,origin:{triggerId:'trigger-'+id},assignments:[{id:'a'},{id:'b'}]}}})
+  let turn=0
+  const send=({saved=owner,ack=owner,explicit=owner,corrupt=false,card,form=defaultForm}={})=>{
+    const seq=++turn*3,requestId='logical-'+turn
+    const nativeRequestId=nativeHash([sessionId,requestId,String(turn)]).slice(0,32)
+    if(saved)logs.sources.processRow({key:'router:request:'+nativeHash(['root',requestId]).slice(0,32),
+      value:JSON.stringify({...saved,requestId,sessionId,routerRequestSeq:turn,epoch:1})},binding)
+    const input={sessionId,requestId:nativeRequestId,text:card?JSON.stringify(card):'核对进度',
+      mode:form==='relay'?'steer':{inject:'进度'},attribution:ack}
+    const id=nativeHash([sessionId,nativeRequestId])
+    append('instance/native-delivery/snapshot',{sessionId,deliveryId:id},{detail:{record:{
+      id,input,hash:nativeHash(input),state:'acknowledged',authority:{role:'orchestrator'},
+    }}})
+    emit(binding,seq,'turn/start',{turn})
+    emit(binding,seq+1,'user/message',{turn,role:'user',id:'dsh-superagent:'+nativeRequestId,
+      source:{kind:'dsh-superagent',form},content:[{type:'text',text:corrupt?'不同内容':input.text}]},explicit)
+    return model(binding,seq+2,turn)
+  }
+  return {send,store,owner}
+}
+
+for(const form of ['relay','notice']) test('explicit router '+form+' ownership must agree with the saved request and acknowledged delivery',t=>{
+  const {send,store,owner}=explicitRouter(t,form)
+  const card=form==='relay'?{kind:'worker_help',ticket_id:'one',assignment_id:'a'}:{ticket_ended:{ticket_id:'one'}}
+  const good=[send(),send({saved:null}),send({ack:null}),send({card,saved:null,ack:null})]
+  const other={...owner,ticketId:'two'}
+  const bad=[send({explicit:other}),send({saved:other}),send({ack:other}),send({ack:{...owner,assignmentId:'b'}}),
+    send({explicit:{...owner,assignmentId:'b'}}),send({corrupt:true}),send({explicit:{...owner,instanceId:'other'}}),
+    send({card,saved:null,ack:null,explicit:other}),send({card:{kind:'result_review'},saved:null,explicit:other})]
+  const result=store.rebuildOperationLogsAttribution()
+  for(const id of good)assert.equal(store.detail(id).refs.ticketId,'one')
+  for(const id of bad)assert.equal(store.detail(id).attributionBucket,'unattributed')
+  assert.equal(result.allocations.exclusive.requests,good.length)
+  assert.equal(result.allocations.unattributed.requests,bad.length)
+  assert.equal(store.rebuildOperationLogsAttribution().changedTurns,0)
+})
+
+for(const [kind,build] of [
+  ['candidate',id=>({kind:'candidate',trigger_id:'trigger-'+id})],
+  ['resume_candidate',id=>({kind:'resume_candidate',trigger_id:'trigger-'+id})],
+  ['worker_attention',id=>({kind:'worker_attention',ticket:{ticket_id:id}})],
+  ['worker_report',id=>({kind:'worker_report',ticket:{ticket_id:id},trigger_id:'trigger-'+id})],
+  ['ticket_ended',id=>({ticket_ended:id})],
+]) test('explicit router ownership must agree with the '+kind+' card even on the same work', t=>{
+  const {send,store}=explicitRouter(t,kind==='ticket_ended'?'notice':'relay')
+  const good=[send({card:build('one')}),send({card:build('one'),saved:null,ack:null})]
+  const bad=[send({card:build('two')}),send({card:build('two'),saved:null,ack:null}),
+    send({card:build('two'),form:kind==='ticket_ended'?'relay':'notice'})]
+  if(kind==='candidate')bad.push(send({card:{...build('one'),batch:[build('two')]}}))
+  if(kind==='worker_report'||kind==='worker_attention')bad.push(send({card:{...build('one'),trigger_id:'trigger-two'}}))
+  if(kind==='worker_attention')bad.push(send({card:{...build('one'),ticket_id:'two'}}))
+  const {allocations}=store.rebuildOperationLogsAttribution()
+  for(const id of good)assert.equal(store.detail(id).refs.ticketId,'one')
+  for(const id of bad)assert.equal(store.detail(id).attributionBucket,'unattributed')
+  assert.equal(allocations.exclusive.requests,good.length)
+  assert.equal(allocations.unattributed.requests,bad.length)
+  assert.equal(store.rebuildOperationLogsAttribution().changedTurns,0)
+})
+
 test('gateway delivery replay requires the exact session, generation, delivery ID, body and an admitted manifest', t=>{
   const {append,store,bind,model,emit}=logFixture(t),binding=bind('jarvis')
   binding.refs={conversationId:'conversation',generation:1}
@@ -369,12 +461,17 @@ test('four recovery states use subsequent evidence from the same operation, neve
   assert.equal(classifyOperationError(store.detail(first),[{...store.detail(second),level:'info',event:'turn/end',data:{reason:{kind:'stop'}}}]),'unresolved')
 })
 
-test('the saved router request and matching native delivery bind only the calls after the relay',t=>{
+for (const [variant,nativeRequestId] of [
+  ['legacy',undefined],
+  ['first attempt with native relay',nativeHash(['router-retry:review:1']).slice(0,32)],
+  ['invalid saved ID','invalid'],
+]) test(`the saved router request and matching native delivery bind only the calls after the relay (${variant})`,t=>{
   const {append,store,logs,bind,emit,model}=logFixture(t)
   const sessionId='router/root/work%2F42/e1',workRef='work/42',binding=bind('router',sessionId)
-  const row={instanceId:'root',requestId:'logical',workRef,epoch:1,routerRequestSeq:7,sessionId,ticketId:'T',assignmentId:'A',state:'active'}
+  const row={instanceId:'root',requestId:'logical',workRef,epoch:1,routerRequestSeq:7,sessionId,ticketId:'T',assignmentId:'A',
+    state:'active',attempt:1,nativeRequestId}
   const name='router:request:'+nativeHash(['root',row.requestId]).slice(0,32)
-  const requestId=nativeHash([sessionId,row.requestId,'7']).slice(0,32)
+  const requestId=variant==='first attempt with native relay'?nativeRequestId:nativeHash([sessionId,row.requestId,'7']).slice(0,32)
   const input={requestId,sessionId,mode:'steer',text:'分派请求'}
   const id=nativeHash([sessionId,requestId])
   logs.sources.processRow({key:name,value:JSON.stringify(row)},binding)

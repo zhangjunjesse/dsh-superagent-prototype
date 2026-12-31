@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { key, type Assignment, type ResultReview, type Ticket } from '../core/index.ts'
 import { currentRouterRequest, type RouterFailureCode, type RouterRecovery, type RouterRequestIdentity,
-  type RouterRequestRecord } from '../core/router-recovery.ts'
+  type RouterRequestRecord, type RouterTurnFailure } from '../core/router-recovery.ts'
 import { family, record } from '../kv.ts'
 import type { Store } from './store.ts'
 import { workerDecisionHistory } from './worker-decisions.ts'
@@ -167,7 +167,9 @@ interface WorkState {
   plan?: { authors: string[]; ticketId?: string; assignmentId?: string; evidenceRef?: string
     reviewerInstanceId?: string; reviewAssignmentId?: string; reviewed?: boolean }
 }
-interface Request extends RouterRequestRecord {
+// Older request rows predate the persisted native relay address.
+const RequestSchema = z.object({ nativeRequestId: z.string().min(1).optional(), watchdogExpired: z.literal(true).optional() })
+interface Request extends RouterRequestRecord, z.infer<typeof RequestSchema> {
   workRef: string; instanceId: string; digest: string; attempt: 1 | 2; epoch: number
   ticketId?: string; assignmentId?: string
   brief: string; risk: TaskRiskProfile; failure?: RouterFailureCode; decision?: DecisionEntry
@@ -192,6 +194,8 @@ export type RouterAttempt = { state: 'run' | 'reconcile'; request: ScopedRouterR
   | { state: 'decided'; decision: DecisionEntry } | { state: 'failed'; code: RouterFailureCode }
 const sessionKey = (instanceId: string, workRef: string, epoch: number) =>
   `router/${encodeURIComponent(instanceId)}/${encodeURIComponent(workRef)}/e${epoch}`
+const nativeAddress = (input: RouterWork, identity: RouterRequestIdentity, attempt: Request['attempt']) =>
+  attempt === 1 && input.nativeRelayId ? key(input.nativeRelayId) : key(identity.sessionId, identity.requestId, String(identity.routerRequestSeq))
 const excerpt = (text: string, length: number) => text.length <= length ? text : text.slice(0, length).toWellFormed() + '…'
 
 /** A single active request per work. Other work has independent epochs, native sessions and retry budgets. */
@@ -290,6 +294,7 @@ export class ScopedRouter {
 
   lookup(requestId: string): Request | undefined {
     const row = this.store.get(requests(key(this.instanceId, requestId)))
+    if (row) RequestSchema.parse(row)
     if (row && (row.instanceId !== this.instanceId || row.requestId !== requestId ||
         row.sessionId !== sessionKey(this.instanceId, row.workRef, row.epoch))) throw new Error('当前任务与会话不匹配。')
     return row
@@ -339,7 +344,8 @@ export class ScopedRouter {
       state = { ...state, epoch: increment(state.epoch), turns: 0, bytes: 0 }
     const routerRequestSeq = this.nextRouterRequestSeq()
     const identity = { instanceId, workRef, requestId, sessionId: sessionKey(instanceId, workRef, state.epoch), routerRequestSeq }
-    const row: Request = { ...identity, ticketId: input.ticketId, assignmentId: input.assignmentId,
+    const row: Request = { ...identity, nativeRequestId: nativeAddress(input, identity, attempt),
+      ticketId: input.ticketId, assignmentId: input.assignmentId,
       digest, risk, attempt, brief, epoch: state.epoch, state: 'active' }
     this.store.set(scopes(scope), { ...state, turns: state.turns + 1, bytes: state.bytes + bytes, pending: requestId, latestSeq: routerRequestSeq,
       planFirst: state.planFirst || risk.planFirst, independent: state.independent || risk.requiresDesignReview,
@@ -352,7 +358,7 @@ export class ScopedRouter {
   request(input: RouterWork, row: Request): ScopedRouterRequest {
     const { instanceId, workRef, requestId, sessionId, routerRequestSeq, brief, risk } = row
     return { sessionId, sessionKey: sessionId, requestId, routerRequestSeq, role: 'router',
-      nativeRequestId: row.attempt === 1 && input.nativeRelayId ? key(input.nativeRelayId) : key(sessionId, requestId, String(routerRequestSeq)),
+      nativeRequestId: row.nativeRequestId ?? nativeAddress(input, row, row.attempt),
       attribution: { instanceId, workRef, ticketId: input.ticketId, assignmentId: input.assignmentId, role: 'router' },
       workStateBrief: brief, riskProfile: risk, text: input.text }
   }
@@ -371,9 +377,11 @@ export class ScopedRouter {
   }
 
   /** A delayed timer must not retire a new attempt or a decision that already committed. */
-  invalidateIfActive(event: RouterRequestIdentity): void {
-    this.store.atomic(() => {
-      if (this.isActive(event)) this.quarantine(event)
+  invalidateIfActive(event: RouterRequestIdentity, reason?: 'timeout'): boolean {
+    return this.store.atomic(() => {
+      if (!this.isActive(event)) return false
+      this.quarantine(event, reason)
+      return true
     })
   }
 
@@ -388,12 +396,13 @@ export class ScopedRouter {
   }
 
   /** Invalidate the native epoch before waiting for a lost delivery receipt. Unknown work stays visible to drain. */
-  quarantine(event: RouterRequestIdentity): void {
+  quarantine(event: RouterRequestIdentity, reason?: 'timeout'): void {
     this.store.atomic(() => {
       const { row, scope, state } = this.checked(event, true)
       if (row.state === 'quarantined') return
       this.store.set(scopes(scope), { ...state, epoch: increment(row.epoch), turns: 0, bytes: 0 })
-      this.store.set(requests(key(this.instanceId, row.requestId)), { ...row, state: 'quarantined' })
+      this.store.set(requests(key(this.instanceId, row.requestId)), { ...row, state: 'quarantined',
+        ...(reason === 'timeout' && { watchdogExpired: true }) })
     })
   }
 
@@ -532,13 +541,33 @@ export class ScopedRouter {
     })
   }
 
+  /** A fenced native turn cannot run tools. Its pending receipt still owns the exact failure until finish().
+   * Only the synchronous recovery transaction may consume that receipt, never a live event listener. */
+  private recordReceipt(scope: string, row: Request, owner: RouterRecovery, failure: RouterTurnFailure, code: RouterFailureCode) {
+    const receipt = this.store.get(pending(scope))
+    if (!receipt || receipt.instanceId !== this.instanceId || receipt.workRef !== row.workRef ||
+      receipt.requestId !== row.requestId || receipt.sessionId !== row.sessionId || receipt.routerRequestSeq !== row.routerRequestSeq ||
+      (failure.reviewError?.code ?? failure.code) !== code || owner.requests !== this)
+      throw new Error('无法确认这次失败属于当前请求。')
+    const pendingReceipt: RouterRequestRecord = { ...receipt, state: 'active' }
+    if (!currentRouterRequest(failure, pendingReceipt)) throw new Error('无法确认这次失败属于当前请求。')
+    const matches = (id: string) => id === receipt.requestId
+    // The pending receipt remains current until finish(). Give only this invocation a view of
+    // that receipt. Reentrant listeners and tool calls still see the original, fenced index.
+    const recovery: RouterRecovery = Object.create(owner)
+    recovery.requests = { lookup: id => matches(id) ? pendingReceipt : undefined }
+    recovery.failed(failure, matches)
+  }
+
   /** A confirmed empty or lost request gets exactly one new epoch, including across process restarts. */
-  failed(input: RouterWork, event: RouterRequestIdentity, code: RouterFailureCode): RouterAttempt {
+  failed(input: RouterWork, event: RouterRequestIdentity, code: RouterFailureCode,
+    receipt?: { owner: RouterRecovery; failure: RouterTurnFailure }): RouterAttempt {
     return this.store.atomic(() => {
       const retryable = code === 'EMPTY_RESPONSE' || code === 'TIMEOUT'
       if (retryable) this.quarantine(event)
       const { row, scope, state } = this.checked(event, true)
       if (this.begin(input).state !== 'reconcile' || input.requestId !== row.requestId) throw new Error('请核对待重试的任务。')
+      if (receipt && !(retryable && row.attempt === 1)) this.recordReceipt(scope, row, receipt.owner, receipt.failure, code)
       this.finish({ ...row, state: 'failed', failure: code }, scope, state)
       if (retryable && row.attempt === 1) return this.issue(input, row.digest, row.risk, 2)
       return { state: 'failed', code }

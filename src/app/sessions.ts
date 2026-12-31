@@ -24,7 +24,8 @@ import { defaultPrompts, freezeSnapshot, SKILL_PREFIX, type PromptContext, type 
 import type { Store } from './store.ts'
 import { family, KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import type { NativeSession, NativeSessionAuthority, NativeSessionEvent, NativeSessionPolicy, NativeSourceContext, SessionNativePort } from './runtime-ports.ts'
+import { isRouterActivity, type NativeSession, type NativeSessionAuthority, type NativeSessionEvent,
+  type NativeSessionPolicy, type NativeSourceContext, type SessionNativePort } from './runtime-ports.ts'
 
 interface SessionSkillContext {
   roleSkill?: PromptContext['roleSkill']
@@ -73,7 +74,9 @@ interface RouterBinding {
   request: ScopedRouterRequest
 }
 interface RouterRun extends RouterBinding {
+  mode: 'run' | 'watch'
   finish: (result: Awaited<ReturnType<RouterTurnHost['run']>>) => void
+  touch?: () => void
 }
 type RouterInbox = 'clear' | 'passive' | 'pending' | RestoredRouterInbox
 interface RouterSession {
@@ -119,6 +122,7 @@ export interface SessionsHost {
   readonly context: Context
   /** Omit for the original same-process DSH path. */
   readonly native?: SessionNativePort
+  cancelRouterSession?(sessionId: string): Promise<void> | void
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'afterCommit'>
   readonly prompts: Pick<Prompts, 'current' | 'runtimeVersion' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
@@ -364,6 +368,7 @@ export class Sessions {
   private readonly routerCommand = new AsyncLocalStorage<RouterBinding & { tool: string }>()
   private readonly agentDelivery?: AgentDelivery
   private nativeDispose?: () => void
+  private streamDispose?: () => void
   private interrupted?: { turn: number; previous?: number; messages: Set<string> }
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
@@ -518,6 +523,9 @@ export class Sessions {
       return
     }
     const ctx = this.ctx
+    this.streamDispose ??= ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      if (agent.id.startsWith('router/') && isRouterActivity(frame)) this.routerActivity(agent.id)
+    })
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
@@ -1022,8 +1030,26 @@ export class Sessions {
       })
     })
   }
+  private finishRouterFailure(request: ScopedRouterRequest, session: RouterSession, code: RouterTurnFailure['code']) {
+    this.host.store.afterCommit(() => {
+      session.failure = code
+      const run = this.routerRuns.get(request.sessionId)
+      if (run?.request.routerRequestSeq === request.routerRequestSeq) run.finish({ state: 'failed', code })
+    })
+  }
+  private finishStoppedReview({ request, envelope }: RouterBinding, session: RouterSession) {
+    // Manual cancellation is final even before idle. A watchdog cancellation already
+    // fenced its request and must instead be reconciled against that durable timeout.
+    if (envelope.kind === 'review' && !this.host.closing() && !this.host.lifetime.aborted &&
+        this.host.scoped?.router.isActive(request)) this.finishRouterFailure(request, session, 'INTERRUPTED')
+  }
+  private restoreScopedSession(binding: RouterBinding, events: readonly SessionEvent[], idle: boolean) {
+    const session = this.scopedSession(binding)
+    const ids = new Set([messageId(binding.request.nativeRequestId)])
+    if (session.tracker.restore(events, ids, idle) === 'interrupted') this.finishStoppedReview(binding, session)
+  }
   private scopedSession({ request, envelope }: RouterBinding): RouterSession {
-    const { router, store } = this.host.scoped!, { requestId, routerRequestSeq, sessionId } = request
+    const { router } = this.host.scoped!, { requestId, routerRequestSeq, sessionId } = request
     const existing = this.routerSessions.get(routerRequestSeq)
     if (existing) return existing
     const failure = (event: RouterTurnFailure, _messages: ReadonlySet<string>, previous?: number) => {
@@ -1033,15 +1059,16 @@ export class Sessions {
         this.checkRouterFailures = true
         this.refreshRouterHealth()
       }
-      store.afterCommit(() => {
-        session.failure = event.reviewError?.code ?? event.code
-        const run = this.routerRuns.get(sessionId)
-        if (run?.request.routerRequestSeq === routerRequestSeq) run.finish({ state: 'failed', code: session.failure })
-      })
+      this.finishRouterFailure(request, session, event.reviewError?.code ?? event.code)
     }
     const session: RouterSession = { id: sessionId, inbox: 'pending', tracker: new RouterTurn(() => this.routerModel(), failure, failure, request) }
     this.routerSessions.set(routerRequestSeq, session)
     return session
+  }
+  private routerActivity(sessionId: string) {
+    const run = this.routerRuns.get(sessionId)
+    if (run && !this.host.lifetime.aborted && !this.host.closing() && this.host.scoped?.router.isActive(run.request))
+      run.touch?.()
   }
   /** The transport receipt releases the delivery effect. The turn remains tracked independently until a real outcome. */
   private driveRouter(envelope: RouterEnvelope, authorize?: () => void, accepted?: () => void): Promise<void> {
@@ -1063,9 +1090,50 @@ export class Sessions {
       this.supersedeOpenReview(envelope)
       this.supersedeDepartmentOffer(envelope)
     }
+    // A restored turn shares the live event and cancellation path, but never enters delivery.
+    const observe = (mode: RouterRun['mode']): RouterTurnHost['run'] => async (request, signal, onProgress) => {
+      const { sessionId, requestId, routerRequestSeq } = request
+      const terminal = Promise.withResolvers<Awaited<ReturnType<RouterTurnHost['run']>>>()
+      const run: RouterRun = { request, envelope, mode, finish: terminal.resolve, touch: onProgress }
+      const session = this.scopedSession(run)
+      if (mode === 'run') scoped.store.set(routerBindings(sessionId), { requestId, routerRequestSeq })
+      this.routerRuns.set(sessionId, run)
+      const stop = () => terminal.resolve({ state: 'unknown' })
+      const admit = () => {
+        signal.throwIfAborted()
+        check()
+        if (!scoped.router.isActive(request)) throw new Error('请求已经失效。')
+      }
+      const launch = async () => {
+        admit()
+        await this.ensure(sessionId, this.host.masterDirectory ?? '', '任务分派', 'orchestrator')
+        admit()
+        await native.deliver(this.routerDelivery(request), { authorize: admit, accepted: acknowledge })
+        if (!signal.aborted && !this.host.lifetime.aborted) acknowledge()
+        return terminal.promise
+      }
+      signal.addEventListener('abort', stop, { once: true })
+      this.host.lifetime.addEventListener('abort', stop, { once: true })
+      try {
+        if (mode === 'run') return await Promise.race([launch(), terminal.promise])
+        // Check again after installing the listener. An idle transition or a committed
+        // decision between inspection and registration requires one last journal read.
+        if (session.failure || !scoped.router.isActive(request) || native.current(sessionId)?.status !== 'running') stop()
+        return await terminal.promise
+      } finally {
+        signal.removeEventListener('abort', stop)
+        this.host.lifetime.removeEventListener('abort', stop)
+        if (this.routerRuns.get(sessionId) === run) this.routerRuns.delete(sessionId)
+      }
+    }
     scoped.store.set(routerEnvelopes(work.requestId), envelope)
     const host: RouterTurnHost = {
       suspended: () => this.host.lifetime.aborted || this.host.closing(),
+      cancel: request => {
+        if (!this.host.lifetime.aborted && !this.host.closing()) return this.host.cancelRouterSession?.(request.sessionId)
+      },
+      recovery: this.host.router(),
+      model: request => this.routerSessions.get(request.routerRequestSeq)?.tracker.model ?? this.routerModel(),
       restoredFailure: request => this.routerSessions.get(request.routerRequestSeq)?.failure,
       native: {
         current: id => native.current(id),
@@ -1076,8 +1144,7 @@ export class Sessions {
           // provider incident with the original request sequence, never the new session's turn number.
           const binding = this.routerBinding(id)
           if (binding?.request.requestId === work.requestId && scoped.router.isActive(binding.request))
-            this.scopedSession(binding).tracker.restore(events, new Set([messageId(binding.request.nativeRequestId)]),
-              native.current(id)?.status !== 'running')
+            this.restoreScopedSession(binding, events, native.current(id)?.status !== 'running')
           return events
         },
         holds: async (id, nativeId) => {
@@ -1097,42 +1164,19 @@ export class Sessions {
         signal.throwIfAborted()
         return status === 'absent' || status === 'cancelled' || status === 'revoked'
       },
-      run: async (request, signal) => {
-        const { sessionId, requestId, routerRequestSeq } = request
-        const terminal = Promise.withResolvers<Awaited<ReturnType<RouterTurnHost['run']>>>()
-        const run: RouterRun = { request, envelope, finish: terminal.resolve }
-        this.scopedSession(run)
-        scoped.store.set(routerBindings(sessionId), { requestId, routerRequestSeq })
-        this.routerRuns.set(sessionId, run)
-        const stop = () => terminal.resolve({ state: 'unknown' })
-        const admit = () => {
-          signal.throwIfAborted()
-          check()
-          if (!scoped.router.isActive(request)) throw new Error('请求已经失效。')
-        }
-        signal.addEventListener('abort', stop, { once: true })
-        this.host.lifetime.addEventListener('abort', stop, { once: true })
-        const launch = async () => {
-          admit()
-          await this.ensure(sessionId, this.host.masterDirectory ?? '', '任务分派', 'orchestrator')
-          admit()
-          await native.deliver(this.routerDelivery(request), { authorize: admit, accepted: acknowledge })
-          if (!signal.aborted && !this.host.lifetime.aborted) acknowledge()
-          return terminal.promise
-        }
-        try {
-          return await Promise.race([launch(), terminal.promise])
-        } finally {
-          signal.removeEventListener('abort', stop)
-          this.host.lifetime.removeEventListener('abort', stop)
-          if (this.routerRuns.get(sessionId) === run) this.routerRuns.delete(sessionId)
-        }
-      },
+      run: observe('run'),
+      watch: observe('watch'),
     }
     const done = runScopedRouterTurn(scoped.router, work, host).then(result => {
       if (result.state === 'unknown') {
         delivery.reject(new Later('上次分派结果还没有确认。'))
-      } else if (!acknowledged) delivery.resolve()
+      } else {
+        if (result.state === 'failed' && !this.host.lifetime.aborted) {
+          this.checkRouterFailures = true
+          this.refreshRouterHealth()
+        }
+        if (!acknowledged) delivery.resolve()
+      }
     }).catch(error => {
       delivery.reject(error)
       if (acknowledged && !this.host.lifetime.aborted) this.ctx.logger.warn('Router outcome: %s', String(error))
@@ -1168,7 +1212,7 @@ export class Sessions {
         })
         continue
       }
-      if (this.routerDrives.has(item.requestId) || this.routerSessions.get(item.routerRequestSeq)?.tracker.hasDeferredReview) continue
+      if (this.routerDrives.has(item.requestId)) continue
       void this.driveRouter(envelope).catch(error => {
         if (!(error instanceof Later) && !this.host.lifetime.aborted) this.ctx.logger.warn('Router recovery: %s', String(error))
       })
@@ -1226,8 +1270,11 @@ export class Sessions {
         throw new Error('方案还没通过独立评审，请交回原部门修改。')
       if (!resume) decision.instructions = continuation(step, decision.instructions)
     }
+    const run = this.routerRuns.get(request.sessionId)
+    if (run?.request.routerRequestSeq === request.routerRequestSeq && scoped.router.isActive(request)) run.touch?.()
     const result = await this.routerCommand.run({ ...binding, tool: name }, execute)
     if (scoped.router.isActive(request)) {
+      if (run?.request.routerRequestSeq === request.routerRequestSeq) run.touch?.()
       const decision = this.routerDecision(binding)
       if (decision) this.commitRouterDecision(binding, decision)
       else if (['orchestrator_resolve_help', 'orchestrator_department_wait', 'orchestrator_department_defer'].includes(name)) {
@@ -1560,6 +1607,10 @@ export class Sessions {
       : new RestoredRouterInbox(event.events, true, event.status === 'idle' && event.inboxClaimsEmpty === true)
   }
   private nativeEvent(event: NativeSessionEvent): void {
+    if (event.kind === 'activity') {
+      if (event.sessionId.startsWith('router/')) this.routerActivity(event.sessionId)
+      return
+    }
     if (event.sessionId.startsWith('router/') && this.host.scoped) {
       const binding = this.routerBinding(event.sessionId)
       if (!binding) return
@@ -1567,7 +1618,7 @@ export class Sessions {
       if (event.kind === 'restored') {
         session.inbox = this.restoredRouterInbox(event)
         if (binding.envelope.kind === 'department') this.restoreDepartmentOffer(event, binding)
-        tracker.restore(event.events, new Set([messageId(binding.request.nativeRequestId)]), event.status !== 'running')
+        this.restoreScopedSession(binding, event.events, event.status !== 'running')
       }
       if (event.kind === 'claimed') {
         if (session.inbox instanceof RestoredRouterInbox) session.inbox.claim()
@@ -1581,14 +1632,15 @@ export class Sessions {
         } else if (item.type === 'agent/inbox/spliced') session.inbox = 'pending'
         else if (item.type === 'user/message' && item.data.role === 'user' && item.data.source.kind === 'dsh-superagent'
           && item.data.source.form === 'relay' && item.data.id === messageId(binding.request.nativeRequestId)) session.inbox = 'clear'
-        tracker.observe(item)
+        tracker.observe(item, true, this.routerRuns.get(event.sessionId)?.touch)
+        if (!event.internalCancellation && tracker.endedWithoutReview(item)) this.finishStoppedReview(binding, session)
       }
       if (event.kind === 'status' && event.status === 'idle' && !event.cancelled && !event.lifecycleStopping &&
         !this.host.closing() && !this.host.lifetime.aborted) tracker.flushDeferredReview()
-      if (event.kind === 'disposed' || event.kind === 'status' && event.cancelled) {
-        const run = this.routerRuns.get(event.sessionId)
-        if (run) this.host.store.afterCommit(() => run.finish({ state: 'unknown' }))
-      }
+      const run = this.routerRuns.get(event.sessionId)
+      if (run && (event.kind === 'disposed' || event.kind === 'status' &&
+        (event.cancelled || run.mode === 'watch' && event.status === 'idle')))
+        this.host.store.afterCommit(() => run.finish({ state: 'unknown' }))
       return
     }
     if (event.sessionId === this.host.masterId) {
@@ -1793,6 +1845,7 @@ export class Sessions {
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void {
     this.nativeDispose?.(); this.nativeDispose = undefined
+    this.streamDispose?.(); this.streamDispose = undefined
     this.surfaces.clear()
     this.reportParameters.clear()
     for (const agent of [...this.bindings.keys()]) this.release(agent)

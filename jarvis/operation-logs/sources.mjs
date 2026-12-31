@@ -411,9 +411,13 @@ export class Sources {
         key==='router:request:'+identity(instanceId,requestId).slice(0,32) &&
         sessionId===`router/${encodeURIComponent(instanceId)}/${encodeURIComponent(workRef)}/e${epoch}`;
       const attribution=valid && operationAttribution(record.attribution??{...record,role:'router'},instanceId,'router',record);
-      const nativeRequestId=attribution && identity(sessionId,requestId,String(routerRequestSeq)).slice(0,32);
+      // A first attempt can reuse the original relay ID. Older rows only
+      // contain the fields needed for the sequence-based request ID.
+      const nativeRequestId=attribution && (typeof record.nativeRequestId==='string' && /^[a-f0-9]{32}$/.test(record.nativeRequestId)
+        ? record.nativeRequestId : identity(sessionId,requestId,String(routerRequestSeq)).slice(0,32));
       return this.snapshot('instance','router/request',key,attribution
-        ? {attribution,nativeRequestId,sessionId,routerRequestSeq,state:record.state}
+        ? {attribution,nativeRequestId,sessionId,routerRequestSeq,state:record.state,requestKey:key,
+          ...(record.attempt!==undefined && {attempt:record.attempt})}
         : {error:'无法核对这次分派的任务编号'},org,'router',attribution?{sessionId,nativeRequestId}:{});
     }
     // Inbound history without a transferable index is persisted as JSON null.

@@ -17,6 +17,7 @@ import { readOriginalAdoption } from './original-adoption.mjs';
 
 const deliveries = new WeakMap();
 const promptWorkspaces = new WeakMap();
+const routerActivityIntervalMs = 5_000;
 
 // The manager owns the live registry and mount fences. A context may host
 // multiple managers, and a restarted business process replaces its NativeHost.
@@ -473,6 +474,7 @@ export class NativeHost {
     this.ctx = ctx; this.config = config; this.managementOnly = managementOnly; this.isCurrent = isCurrent;
     this.modelCatalog = modelCatalog;
     this.bindings = new Map(); this.closed = false; this.closing = false; this.attached = false; this.cursor = 0;
+    this.routerActivity = new Map();
     this.ensuring = new Map();
     this.executionTasks = new Set();
     this.nativeInvocations = new Map();
@@ -529,6 +531,7 @@ export class NativeHost {
     // Mark this owner before *any* abort listener can emit a synchronous idle.
     // New work is denied immediately, including while the child confirms its fence.
     this.lifecycleStopping = true;
+    this.clearRouterActivity();
     if (ownerFence) await ownerFence;
     this.lifetime.abort(new Error('Native instance is stopping'));
     for (const binding of this.bindings.values()) {
@@ -680,6 +683,7 @@ export class NativeHost {
   }
   async owner(method, input, signal) {
     this.active();
+    if (method === 'activity') return this.wire.call(method, input, signal, routerActivityIntervalMs);
     const workspaceOperation = method === 'tool' && input.name === 'orchestrator_report'
       || method === 'authorize' && input.operation === 'request';
     return this.wire.call(method, input, signal, workspaceOperation ? 900_000 : undefined);
@@ -1467,8 +1471,38 @@ export class NativeHost {
     }
     catch (error) { this.bindings.delete(agent.id); throw error; }
   }
+  clearRouterActivity(sessionId) {
+    for (const id of sessionId === undefined ? this.routerActivity.keys() : [sessionId]) {
+      clearTimeout(this.routerActivity.get(id)?.timer);
+      this.routerActivity.delete(id);
+    }
+  }
+  recordRouterActivity(sessionId) {
+    if (!this.attached || this.closed || this.closing || this.lifecycleStopping || !this.isCurrent() ||
+        typeof sessionId !== 'string' || !sessionId.startsWith('router/')) return;
+    const now = performance.now(), previous = this.routerActivity.get(sessionId);
+    if (previous && now < previous.next) {
+      // Keep one trailing ping for the whole burst, even if no further frames arrive.
+      if (!previous.timer) {
+        previous.timer = setTimeout(() => {
+          previous.timer = undefined;
+          this.recordRouterActivity(sessionId);
+        }, Math.ceil(previous.next - now));
+        previous.timer.unref();
+      }
+      return;
+    }
+    // An arriving frame can beat a due timer on a busy event loop.
+    clearTimeout(previous?.timer);
+    if (this.journal?.session(sessionId)?.role !== 'orchestrator') return;
+    this.routerActivity.set(sessionId, { next: now + routerActivityIntervalMs });
+    void this.owner('activity', { sessionId }).catch(() => {});
+  }
   record(event) {
+    // Progress is useful only to the current watchdog. Never queue it for replay.
+    if (event.kind === 'activity') return this.recordRouterActivity(event.sessionId);
     if (this.closed || !this.journal?.session(event.sessionId)) return;
+    if (event.kind === 'disposed') this.clearRouterActivity(event.sessionId);
     if (event.kind === 'status' && event.status === 'idle') {
       const binding = this.bindings.get(event.sessionId);
       if (binding?.pendingRequest) {
@@ -1847,7 +1881,10 @@ export class NativeHost {
   }
   async disposeBinding(binding, markStopped = true) {
     binding.pendingRequest?.permit.finish();
-    if (this.bindings.get(binding.id) === binding) this.bindings.delete(binding.id);
+    if (this.bindings.get(binding.id) === binding) {
+      this.clearRouterActivity(binding.id);
+      this.bindings.delete(binding.id);
+    }
     if (markStopped && !binding.handle && binding.agent && binding.scope && this.ctx.agents.get(binding.id) === binding.agent) {
       const denial = 'The owning organization runtime is stopped';
       const disposers = [binding.scope.tools.guard(() => denial), binding.scope.on('agent/request', () => { throw new Error(denial); }, { prepend: true })];
@@ -1876,7 +1913,8 @@ export class NativeHost {
   }
   async shutdown() {
     if (this.closed) return;
-    this.closing = true; this.lifetime.abort(new Error('Native instance stopped')); clearTimeout(this.retry);
+    this.closing = true; this.clearRouterActivity();
+    this.lifetime.abort(new Error('Native instance stopped')); clearTimeout(this.retry);
     for (const binding of this.bindings.values()) if (!binding.parent) binding.agent.cancel({ kind: 'user' }, { keepInbox: true });
     await Promise.allSettled([...this.ensuring.values()]);
     await Promise.allSettled([...this.executionTasks]);

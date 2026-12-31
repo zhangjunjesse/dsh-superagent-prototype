@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { workerHelpNativeRequestId, type WorkerHelpState } from '../core/worker-help.ts'
+import { isForwardedHelp, workerHelpNativeRequestId, type WorkerHelpState } from '../core/worker-help.ts'
 import { pendingStatusRequest, statusInput } from '../core/tickets.ts'
 import { key, latestAssignment, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
@@ -750,7 +750,7 @@ export class DshExecutor implements Executor {
         const input = active.inputs.find(item => item.id === id)
         if (input?.kind !== 'worker-help' || input.nativeRequestId !== first.nativeRequestId) break
         if (!active.workerHelp?.requests.some(item => item.assignmentId === assignment.id && item.id === input.answer.id
-          && item.status === 'answered' && item.revision === input.answer.revision + 1) || active.workerHelp.forwarded?.includes(input.answer.id))
+          && item.status === 'answered' && item.revision === input.answer.revision + 1) || isForwardedHelp(active, input.answer.id))
           throw new Error('Worker help recipient changed')
         rows.push(input)
       }
@@ -1251,7 +1251,7 @@ export class DshExecutor implements Executor {
       store.atomic(() => {
         const active = store.tickets.get(ticket.id)
         if (!active || !liveTicket(active) || runningAssignment(active)?.id !== assignment.id) return
-        const seen = active.inputs.filter(row => row.kind === 'worker-help' && !row.readAt && !active.workerHelp?.forwarded?.includes(row.answer.id)
+        const seen = active.inputs.filter(row => row.kind === 'worker-help' && !row.readAt && !isForwardedHelp(active, row.answer.id)
           && read.has(sessions.promptedId(row.nativeRequestId ?? row.id)))
         if (seen.length) engine.inputsRead(ticket.id, seen.map(row => row.id))
         const retry = active.workerHelp?.retry

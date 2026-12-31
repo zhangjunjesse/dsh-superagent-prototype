@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { UserError } from '../config.mjs';
 import { redact, redactText } from './redact.mjs';
-import { attributedRefs, eventAttribution, operationAttribution, reviewFailure, verifiedDelivery } from './correlation.mjs';
+import { attributedRefs, eventAttribution, operationAttribution, reviewAdmission, reviewFailure, reviewProofs, scopedReviewProof, verifiedDelivery } from './correlation.mjs';
 import { notificationText } from '../dsh/gateway.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -270,11 +270,19 @@ function modelFailure(usage, data) {
   return { level: 'error', title, summary: [usage?.model, kind].filter(Boolean).join(' · ') };
 }
 
+// The ticket snapshot authenticates the full review. Its compact parallel
+// representation can only be checked once the actual delivery is available.
+function reviewRecordReader(db) {
+  const row=db.prepare('SELECT detail FROM entries WHERE id=?');
+  return id=>parseDetail(row.get(id)?.detail).record;
+}
+
 // Resolve late host acknowledgements and ticket links at read time. A new
 // review in an existing turn must not retroactively claim its earlier steps.
-function routerReviewReader(db, indexed=false) {
+function routerReviewReader(db, indexed=false, replay=attributionReader(db)) {
+  const readRecord=reviewRecordReader(db);
   // The standalone usage reader also supports archives without store indexes.
-  const relays=db.prepare(`SELECT id,
+  const relays=db.prepare(`SELECT id,json_extract(refs,'$.sessionSeq') AS seq,
       CASE WHEN json_type(refs,'$.reviewRelay')='text' THEN json_extract(refs,'$.reviewRelay') END AS digest FROM entries ${indexed ? 'INDEXED BY entries_turn_inputs' : ''}
     WHERE event='user/message' AND role='router' AND organization_id=? AND json_extract(refs,'$.sessionId')=?
       AND json_extract(refs,'$.historyId') IS ? AND json_extract(refs,'$.nativeTurn')=?
@@ -293,15 +301,31 @@ function routerReviewReader(db, indexed=false) {
   const cache=new Map();
   return (org,refs,turn)=>{
     const links=[],verified=[],gaps=new Set(),dependencies=new Set();
-    for(const {id,digest} of relays.all(org,refs.sessionId,refs.historyId??null,turn,refs.sessionSeq)){
+    for(const {id,digest,seq} of relays.all(org,refs.sessionId,refs.historyId??null,turn,refs.sessionSeq)){
       if(!cache.has(id)){
-        const other=nonempty(digest)&&reused.get(org,digest,id);
-        const receipt=nonempty(digest)&&digest!=='unverified'&&!other&&admission.get(org,digest);
+        const legacy=nonempty(digest)&&digest!=='unverified';
+        const other=legacy&&reused.get(org,digest,id);
+        // Older snapshots did not recognize sequence-addressed reviews. Use
+        // only the proof for this exact, uniquely consumed message.
+        const scoped=replay?.(org,'router',{...refs,nativeTurn:turn,sessionSeq:seq})?.scopedReview;
+        const receipt=!other && (scoped?.relayId===id ? scoped : legacy && admission.get(org,digest));
         const current=nonempty(receipt?.ticket)&&nonempty(receipt?.proof)&&ticket.get(org,receipt.ticket);
-        const link=current?.proofs&&JSON.parse(current.proofs).includes(receipt.proof)&&/^work:([^:]+):(.+)$/.exec(current.trace_id);
+        const keys=current?.proofs && JSON.parse(current.proofs);
+        let proof=receipt?.proof;
+        if (keys && receipt?.id && !keys.includes(proof)) {
+          // Legacy native deliveries can lack a scoped request row.
+          const record=readRecord(receipt.id);
+          const checked=record && reviewAdmission(record,record);
+          if (checked?.reviewAdmission===digest && checked.reviewKey===proof && checked.reviewTicket===receipt.ticket) {
+            const card=JSON.parse(record.input.text);
+            const core=readRecord(current.id);
+            if (core && card.parallel_producers) proof=reviewProofs(core,card).get(proof);
+          }
+        }
+        const link=keys && keys.includes(proof) && /^work:([^:]+):(.+)$/.exec(current.trace_id);
         // Retain the identities of both positive and negative evidence. A
         // replaced duplicate relay can restore a previously rejected link.
-        cache.set(id,{match:link&&{link,ticket:receipt.ticket,proof:receipt.proof},
+        cache.set(id,{match:link&&{link,ticket:receipt.ticket,proof},
           ids:[id,other?.id,receipt?.id,current?.id].filter(Boolean)});
       }
       const {match,ids}=cache.get(id);
@@ -1186,6 +1210,10 @@ function initializeAttribution(db) {
       json_extract(refs,'$.historyId'),json_extract(refs,'$.nativeTurn'),json_extract(refs,'$.sessionSeq'))
       WHERE event='turn/start' AND json_type(refs,'$.attribution')='object';
     INSERT OR IGNORE INTO metadata VALUES ('attribution-dirty','1');
+    -- Revisit previously clean archives once, even if no new events arrive.
+    UPDATE metadata SET value='1' WHERE key='attribution-dirty'
+      AND NOT EXISTS (SELECT 1 FROM metadata WHERE key='delegation-attribution-v3');
+    INSERT OR IGNORE INTO metadata VALUES ('delegation-attribution-v3','1');
     ${['history_roots','history_segments'].flatMap(table=>['INSERT','DELETE','UPDATE'].map(action=>
       `CREATE TRIGGER IF NOT EXISTS attribution_${table}_${action} AFTER ${action} ON ${table}
         BEGIN UPDATE metadata SET value='1' WHERE key='attribution-dirty' AND value='0'; END;`)).join('\n')}
@@ -1233,28 +1261,73 @@ function eligibleAttribution(alias, ticket, includeShared=false) {
       AND ${target} IS NOT ? ${includeShared?"AND NOT EXISTS(SELECT 1 FROM json_each(a.envelope,'$.traces') WHERE value=?)":''}))`;
 }
 
+// Scope can disprove a link, never establish one. This also covers older
+// candidates that identify their work only through an authenticated trigger.
+function matchesRouterScope(session,org,trace,delegationId) {
+  if (!session.startsWith('router/')) return true;
+  const scope=/^router\/([^/]+)\/([^/]+)\/e[1-9]\d*$/.exec(session);
+  if (!scope) return false;
+  try {
+    const work=decodeURIComponent(scope[2]);
+    return decodeURIComponent(scope[1])===org && (work===trace.split(':').slice(2).join(':') || work===delegationId);
+  } catch { return false; }
+}
+
+// snapshot_entries points to the latest observation only. Keep each epoch's
+// own request identity, accepting missing fields from older formats but never
+// allowing a newer snapshot to reverse a conflict.
+function scopedRequest(org,refs,record,indexed,prior) {
+  const owner=operationAttribution(record.attribution,org,'router',refs);
+  const prefix='snapshot:instance:'+org+':router/request:';
+  const requestKey=record.requestKey??indexed?.slice(prefix.length),{attempt,routerRequestSeq}=record;
+  if (!owner || prior===null || !Number.isSafeInteger(routerRequestSeq) || routerRequestSeq<1 ||
+      indexed!==undefined && indexed!==prefix+requestKey ||
+      requestKey!==undefined && (typeof requestKey!=='string' || !/^router:request:[a-f0-9]{32}$/.test(requestKey)) ||
+      attempt!==undefined && attempt!==1 && attempt!==2) return null;
+  if (prior && (['workRef','ticketId','assignmentId'].some(k=>owner[k]!==prior[k]) ||
+      prior.routerRequestSeq!==routerRequestSeq || prior.requestKey && requestKey && prior.requestKey!==requestKey ||
+      prior.attempt && attempt && prior.attempt!==attempt)) return null;
+  return {...owner,routerRequestSeq,requestKey:requestKey??prior?.requestKey,attempt:attempt??prior?.attempt};
+}
+
+function cardTicket(card,form) {
+  let id;
+  if (card?.ticket_ended!==undefined) {
+    if (form!=='notice' || card.kind!==undefined) return null;
+    id=typeof card.ticket_ended==='string' ? card.ticket_ended : card.ticket_ended?.ticket_id;
+  } else if (['worker_report','worker_attention','worker_help','department_ready'].includes(card?.kind)) {
+    if (form!=='relay') return null;
+    id=card.ticket?.ticket_id??card.ticket_id;
+  } else return;
+  return nonempty(id) && (card.ticket_id===undefined || card.ticket_id===id) ? id : null;
+}
+
 // Validate immutable producer identities before extracting structured cards.
 // Timestamps alone, prose, tool arguments and "most recent ticket" are never
 // sufficient evidence. A second consumption in another history is ambiguous.
 function historicalInputs(db) {
-  const tickets=new Map(),triggers=new Map(),deliveries=new Map(),native=new Map(),daily=new Map(),scoped=new Map();
+  const readRecord=reviewRecordReader(db);
+  const tickets=new Map(),delegations=new Map(),triggers=new Map();
+  const deliveries=new Map(),native=new Map(),daily=new Map(),scoped=new Map();
   const put=(map,k,v)=>{
     if (!map.has(k)) map.set(k,v);
     else if (JSON.stringify(map.get(k))!==JSON.stringify(v)) map.set(k,null);
   };
   const traceKey=(org,id)=>keyOf(org,id);
   const lookup=(map,org,id)=>nonempty(id) && map.get(traceKey(org,id));
-  const snapshots=db.prepare(`SELECT organization_id AS org,trace_id AS trace,event,refs,detail FROM entries
+  const snapshotKey=db.prepare('SELECT key FROM snapshot_entries WHERE entry_id=?');
+  const snapshots=db.prepare(`SELECT id,organization_id AS org,trace_id AS trace,event,refs,detail FROM entries
     WHERE event IN (${replaySources}) AND event IN ('core/ticket/snapshot','gateway/command/snapshot','gateway/deliveries/snapshot',
       'instance/native-delivery/snapshot','instance/router/request/snapshot')
     ORDER BY id`);
-  for (const {org,trace,event,refs,detail} of snapshots.iterate()) {
+  for (const {id,org,trace,event,refs,detail} of snapshots.iterate()) {
     const r=JSON.parse(refs), record=parseDetail(detail).record;
     if (!record) continue;
     if (event==='instance/router/request/snapshot') {
-      const a=operationAttribution(record.attribution,org,'router',r);
-      if(a && record.sessionId===r.sessionId && record.nativeRequestId===r.nativeRequestId)
-        put(scoped,keyOf(org,record.sessionId,record.nativeRequestId),a);
+      if(record.sessionId===r.sessionId && record.nativeRequestId===r.nativeRequestId && nonempty(r.nativeRequestId)) {
+        const request=keyOf(org,record.sessionId,record.nativeRequestId);
+        scoped.set(request,scopedRequest(org,r,record,snapshotKey.get(id)?.key,scoped.get(request)));
+      }
     } else if (event==='instance/native-delivery/snapshot') {
       if (!verifiedDelivery(record) || record.id!==r.deliveryId || record.input.sessionId!==r.sessionId) continue;
       const {sessionId,requestId,text,mode,attribution}=record.input;
@@ -1270,10 +1343,14 @@ function historicalInputs(db) {
         works:[...new Set(record.events.map(e=>e.workRef))]});
     } else if (event==='core/ticket/snapshot' && nonempty(record.id) && record.id===r.ticketId && /^work:[^:]+:.+/.test(trace)) {
       const k=traceKey(org,record.id),old=tickets.get(k);
-      if (old===null || old && old.trace!==trace) {tickets.set(k,null);continue;}
+      const basis=record.mandate?.basis;
+      const delegationId=basis?.via==='delegation' && nonempty(basis.delegation?.delegationId)
+        ? basis.delegation.delegationId : undefined;
+      if (delegationId) put(delegations,traceKey(org,delegationId),{trace,ticketId:record.id});
+      if (old===null || old && (old.trace!==trace || old.delegationId!==delegationId)) {tickets.set(k,null);continue;}
       const assignments=old?.assignments??new Set();
       if (Array.isArray(record.assignments)) for (const a of record.assignments) if (a?.id) assignments.add(a.id);
-      tickets.set(k,{trace,ticketId:record.id,assignments});
+      tickets.set(k,{trace,ticketId:record.id,assignments,delegationId,entryId:id,reviewKeys:r.reviewKeys});
       if (record.origin?.triggerId) put(triggers,traceKey(org,record.origin.triggerId),{trace,ticketId:record.id});
     } else if (event==='gateway/command/snapshot' && record.id===r.commandId && record.workRef &&
         trace==='work:'+org+':'+record.workRef && record.consumption?.outcome==='applied' &&
@@ -1289,8 +1366,55 @@ function historicalInputs(db) {
       }
     }
   }
-  const delegated=delegatedCandidateReader(db),review=routerReviewReader(db,true);
-  const receipts=new Map(),turns=new Map(),owner=historyReader(db).owner;
+  // The first native retry address omits the prior sequence. For an old
+  // unindexed row, corroborate its complete request key with the successor.
+  const scopeKey=(a,key)=>keyOf(a.instanceId,a.workRef,a.ticketId,a.assignmentId,key);
+  const latest=new Map();
+  for (const row of scoped.values()) if (row?.requestKey) {
+    const scope=scopeKey(row,row.requestKey);
+    latest.set(scope,Math.max(latest.get(scope)??0,row.routerRequestSeq));
+  }
+  const hasSuccessor=(request,key)=>latest.get(scopeKey(request,key))>request.routerRequestSeq;
+  // The child routes by delegation ID, while the verified ticket points at
+  // its ancestor's work. Resolve both forms through the same ticket checks.
+  const fromEnvelopes=(org,claims,trigger)=>{
+    if (trigger===null) return;
+    const works=new Set();
+    let ticketId=trigger?.ticketId,assignmentId;
+    for (const claim of claims) {
+      if (!claim) return;
+      const alias=lookup(delegations,org,claim.workRef);
+      if (alias===null) return;
+      for (const id of [claim.ticketId,alias?.ticketId]) {
+        if (id && ticketId && ticketId!==id) return;
+        ticketId??=id;
+      }
+      if (claim.assignmentId && assignmentId && assignmentId!==claim.assignmentId) return;
+      assignmentId??=claim.assignmentId;
+      if (claim.workRef) works.add(claim.workRef);
+    }
+    const ticket=lookup(tickets,org,ticketId);
+    if (ticket===null || ticket && trigger && (ticket.trace!==trigger.trace ||
+        trigger.request && ticket.delegationId!==trigger.request.delegationId)) return;
+    if (!ticket && trigger) {
+      const work=trigger.trace.split(':').slice(2).join(':');
+      for (const ref of works) if (ref!==work && ref!==trigger.request?.delegationId) return;
+      return {...trigger,ticketId,assignmentId};
+    }
+    if (!ticket) return works.size===1 ? {trace:'work:'+org+':'+[...works][0],ticketId,assignmentId} : undefined;
+    const workRef=ticket.trace.split(':').slice(2).join(':');
+    for (const work of works) if (work!==ticket.delegationId && work!==workRef) return;
+    if (assignmentId && !ticket.assignments.has(assignmentId)) return;
+    return {...ticket,assignmentId};
+  };
+  // A rebuild must not rely on a previous replay's derived evidence.
+  const delegated=delegatedCandidateReader(db),review=routerReviewReader(db,true,null);
+  const triggerLink=(org,id)=>{
+    if (!nonempty(id)) return null;
+    const hit=lookup(triggers,org,id);
+    return hit===undefined ? delegated(org,id) : hit;
+  };
+  const receipts=new Map(),turns=new Map(),parallelLayouts=new Map(),owner=historyReader(db).owner;
   const inputs=db.prepare(`SELECT id,organization_id AS org,role,event,at,refs,detail FROM entries
     WHERE event IN (${replaySources}) AND role IN ('router','jarvis') AND event IN ('turn/start','user/message') ORDER BY id`);
   for(const row of inputs.iterate()){
@@ -1309,17 +1433,18 @@ function historicalInputs(db) {
     const explicit=eventAttribution(event,org,role,r) ??
       (dailyRequest || entry.start ? operationAttribution(r.attribution,org,role,r) : undefined);
     if(entry.start && !explicit){turns.get(key).push(entry);continue;}
-    const add=(value,assignmentId)=>{
-      if (!value?.trace || !/^work:[^:]+:.+/.test(value.trace)) {entry.unknown=true;return;}
-      entry.links.push({trace:value.trace,ticketId:value.ticketId,assignmentId});
+    const add=(value,assignmentId=value?.assignmentId)=>{
+      // Older trigger records can predate a later conflict on the same ticket.
+      const ticket=lookup(tickets,org,value?.ticketId);
+      const delegationId=ticket?.delegationId??value?.request?.delegationId;
+      if (!value?.trace || !/^work:[^:]+:.+/.test(value.trace) || ticket===null ||
+          ticket && ticket.trace!==value.trace ||
+          role==='router' && !matchesRouterScope(session,org,value.trace,delegationId)) {entry.unknown=true;return;}
+      entry.links.push({trace:value.trace,ticketId:value.ticketId,assignmentId,delegationId});
     };
-    const fromEnvelope=a=>{
-      const ticket=lookup(tickets,org,a.ticketId);
-      if(ticket===null || ticket && (a.workRef && ticket.trace.split(':').slice(2).join(':')!==a.workRef ||
-          a.assignmentId && !ticket.assignments.has(a.assignmentId)))entry.unknown=true;
-      else add(ticket || (a.workRef && {trace:'work:'+org+':'+a.workRef,ticketId:a.ticketId}),a.assignmentId);
-    };
-    if(explicit)fromEnvelope(explicit);
+    // The relay and notice paths always check the native receipt, even with an explicit owner.
+    const routerDelivery=role==='router' && source.kind==='dsh-superagent' && !entry.start;
+    if(explicit && !routerDelivery)add(fromEnvelopes(org,[explicit]));
     else if (dailyRequest) {
       const matches=daily.get(keyOf(org,r.conversationId,r.userMessageId))??[];
       for (const match of matches) if (match.at>=event.time) add(match);
@@ -1341,32 +1466,55 @@ function historicalInputs(db) {
           const match=/^dsh-superagent:(.+)$/.exec(data.id??'');
           const request=match && keyOf(org,session,match[1]);
           const ack=match && native.get(request);
-          const envelope=operationAttribution(ack?.attribution,org,role)??scoped.get(request);
+          const saved=scoped.get(request);
+          const claims=[ack?.attribution,event.attribution,data.attribution,source.attribution]
+            .filter(value=>value!=null).map(value=>operationAttribution(value,org,role));
+          if(saved)claims.push(saved);
           let card;
           try{card=JSON.parse(text);}catch{/* Plain notices do not identify work. */}
           if (!ack || ack.body!==digest(text) || source.form==='relay' && ack.mode!=='steer' ||
               source.form==='notice' && (!ack.mode || typeof ack.mode!=='object') || !['notice','relay'].includes(source.form) ||
-              scoped.get(request)===null || ack.attribution && scoped.has(request) &&
-              !operationAttribution(ack.attribution,org,role,scoped.get(request))) entry.unknown=true;
-          else if(envelope)fromEnvelope(envelope);
-          else if(source.form==='relay' && ['candidate','resume_candidate'].includes(card?.kind)) {
-            for(const c of [card,...(Array.isArray(card.batch)?card.batch:[])]) {
-              const id=c?.trigger_id;
-              const hit=lookup(triggers,org,id);
-              add(hit || (nonempty(id) && delegated(org,id)));
+              saved===null) entry.unknown=true;
+          else if(card?.kind==='result_review') {
+            const ticket=lookup(tickets,org,card.ticket_id);
+            if (!ticket || !ticket.assignments.has(card.assignment_id) || source.form!=='relay') {
+              entry.unknown=true;
+              turns.get(key).push(entry);
+              continue;
             }
-          } else if(source.form==='relay' && card?.kind==='result_review') {
-            const proof=review(org,{...r,sessionSeq:seq+1},turn);
-            if (!proof.verified.some(v=>v.ticket===card.ticket_id && v.relayId===row.id))entry.unknown=true;
-            else add(lookup(tickets,org,card.ticket_id),card.assignment_id);
+            claims.push({ticketId:card.ticket_id,assignmentId:card.assignment_id});
+            const link=fromEnvelopes(org,claims);
+            add(link);
+            if (saved) {
+              const cardKey=link && scopedReviewProof(r,data,card,saved,hasSuccessor);
+              const proof=cardKey && reviewProofs(readRecord(ticket.entryId),card).get(cardKey);
+              if (!proof || !Array.isArray(ticket.reviewKeys) || !ticket.reviewKeys.includes(proof)) entry.unknown=true;
+              else entry.scopedReview={relayId:row.id,ticket:link.ticketId,proof};
+            } else {
+              const proof=review(org,{...r,sessionSeq:seq+1},turn);
+              if (!proof.verified.some(v=>v.ticket===card.ticket_id && v.relayId===row.id)) entry.unknown=true;
+            }
+            // A quoted heading can permit two internally consistent splits.
+            // All admitted copies of one immutable review must agree.
+            if (!entry.unknown && Array.isArray(card.parallel_producers)) {
+              entry.parallelReview=keyOf(org,card.ticket_id,card.assignment_id,card.review_id);
+              put(parallelLayouts,entry.parallelReview,card.parallel_producers.map(p=>p?.summary_range_utf16));
+            }
+          } else if(['candidate','resume_candidate'].includes(card?.kind)) {
+            if (source.form!=='relay' || card.ticket_ended!==undefined ||
+                card.batch!==undefined && !Array.isArray(card.batch)) entry.unknown=true;
+            for(const c of [card,...(Array.isArray(card.batch)?card.batch:[])]) {
+              const hit=triggerLink(org,c?.trigger_id);
+              add(claims.length ? fromEnvelopes(org,claims,hit) : hit);
+            }
           } else {
-            const id=source.form==='notice'?card?.ticket_ended?.ticket_id:
-              card?.kind==='worker_report'?card.ticket?.ticket_id:
-              ['worker_help','department_ready','worker_attention'].includes(card?.kind)?card.ticket_id:null;
-            if(!id && source.form==='notice')continue;
-            const ticket=lookup(tickets,org,id);
-            if(card?.assignment_id && !ticket?.assignments.has(card.assignment_id))entry.unknown=true;
-            else add(ticket,card?.assignment_id);
+            const ticketId=cardTicket(card,source.form);
+            if (ticketId===undefined && !claims.length && source.form==='notice') continue;
+            if (ticketId===null) entry.unknown=true;
+            if (ticketId) claims.push({ticketId,assignmentId:card.assignment_id});
+            const trigger=ticketId && card.trigger_id!==undefined
+              ? triggerLink(org,card.trigger_id) : undefined;
+            add(fromEnvelopes(org,claims,trigger));
           }
         } else entry.unknown=true;
       }
@@ -1382,8 +1530,9 @@ function historicalInputs(db) {
     // had begun. Never relabel work already done when a steer arrives late.
     let unknown=false,previous;
     for (const input of ordered) {
-      if(input.start && !input.links.length)continue;
-      unknown ||= !!input.unknown || !!input.receipt && receipts.get(input.receipt)!==1;
+      if(input.start && !input.links.length && !input.unknown)continue;
+      unknown ||= !!input.unknown || !!input.receipt && receipts.get(input.receipt)!==1 ||
+        parallelLayouts.get(input.parallelReview)===null;
       for (const link of input.links) {
         const old=works.get(link.trace);
         if (old?.ticketId && link.ticketId && old.ticketId!==link.ticketId)unknown=true;
@@ -1396,7 +1545,8 @@ function historicalInputs(db) {
       const workRef=value?.trace.split(':').slice(2).join(':');
       const attribution=value && operationAttribution({instanceId:org,role,workRef,ticketId:value.ticketId,
         assignmentId:value.assignmentId},org,role);
-      const envelope=attribution ? {attribution} : unknown ? {bucket:'unattributed'} : {bucket:'shared',traces:[...works.keys()]};
+      const envelope=attribution ? {attribution,delegationId:value.delegationId,scopedReview:input.scopedReview} :
+        unknown ? {bucket:'unattributed'} : {bucket:'shared',traces:[...works.keys()]};
       previous=[org,role,session,history,turn,first,Number.MAX_SAFE_INTEGER,attribution?value.trace:null,JSON.stringify(envelope)];
       ranges.set(keyOf(...previous.slice(0,6)),previous);
     }
@@ -1586,7 +1736,10 @@ function modelUsageReader(db) {
       if (refs.ticketId && refs.ticketId!==binding.ticketId)reviews.gaps.push('conflicting-ticket');
       else refs.ticketId=binding.ticketId;
     }
-    if (binding && refs.workRef && refs.workRef!==binding.workRef) reviews.gaps.push('conflicting-work');
+    if (binding && refs.workRef && refs.workRef!==binding.workRef) {
+      if (refs.workRef===resolved.delegationId) refs.workRef=binding.workRef;
+      else reviews.gaps.push('conflicting-work');
+    }
     const related=Array.isArray(refs.relatedWorkRefs) && !resolved ? refs.relatedWorkRefs : [];
     const workRefs=attributed&&!unresolved?[...new Set([refs.workRef,...related,linked?.[2],...reviews.links.map(match=>match[2])].filter(validKey))]:[];
     const owners=new Set([linked?.[1],...reviews.links.map(match=>match[1])].filter(Boolean));

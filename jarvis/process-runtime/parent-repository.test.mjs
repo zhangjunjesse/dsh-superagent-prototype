@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { SystemControl } from './control.mjs';
-import { fetchGithubSnapshot } from './parent-repository.mjs';
+import { fetchGithubSnapshot, parentRepositoryCachePresent, readParentRepository } from './parent-repository.mjs';
 
 const exec = promisify(execFile);
 const artifacts = resolve('.artifacts/parent-repository/unit');
@@ -76,12 +76,436 @@ async function setup(t, overrides = {}, longPath = false) {
   };
   bind();
   return { get control() { return control; }, source, options, local, commit, transfers, queries, proxyQueries, userGitConfig,
-    async reopen() { await control.close(); control = new SystemControl({}, options); bind(); },
+    async reopen(extra = {}) { await control.close(); control = new SystemControl({}, { ...options, ...extra }); bind(); },
     get stateDir() { return control.stateDirectory('testing'); } };
 }
 const read = fixture => fixture.control.management('testing', { method: 'GET', path: 'parent-repository' }).then(result => result.body);
 const save = (fixture, revision, parentId = 'department', repo = repository) =>
   fixture.control.management('testing', { method: 'PUT', path: 'parent-repository', body: { revision, parentId, repository: repo } }).then(result => result.body);
+
+function missingSelection(fixture, id = 'testing', commit = '9'.repeat(40)) {
+  const record = { revision: 7, selected: { parentId: 'department', repository, commit } };
+  writeFileSync(join(fixture.control.stateDirectory(id), 'parent-repository.json'), JSON.stringify(record));
+  return record;
+}
+
+test('a missing parent snapshot is visible, repaired at the verified HEAD, and never refreshed while present', async t => {
+  const fixture = await setup(t), repos = fixture.control.parentRepositories;
+  const before = missingSelection(fixture);
+  const missing = await read(fixture);
+  assert.equal(missing.cacheMissing, true);
+  assert.deepEqual(await repos.ensureCache('other'), { repaired: false, reason: 'unselected' });
+  assert.deepEqual(missing.selected, before.selected);
+  assert.equal(fixture.transfers.length, 0, 'reading a selection never fetches');
+  assert.equal((await repos.ensureCache('testing')).repaired, true);
+  const result = await read(fixture);
+  assert.deepEqual(result, { revision: 8, selected: { ...before.selected, commit: fixture.commit }, parent: missing.parent });
+  const cache = join(fixture.stateDir, 'parent-repositories', fixture.commit);
+  assert.equal(await git(['--git-dir', cache, 'show', 'HEAD:source.txt'], fixture.stateDir), 'fixed source');
+  assert.equal(await git(['--git-dir', cache, 'rev-parse', '--is-bare-repository'], fixture.stateDir), 'true');
+  assert.deepEqual(readdirSync(join(fixture.stateDir, 'parent-repositories')), [fixture.commit]);
+  const queries = fixture.queries.length;
+  assert.deepEqual(await repos.ensureCache('testing'), { repaired: false, reason: 'present' });
+  assert.equal(fixture.queries.length, queries);
+  assert.equal(fixture.transfers.length, 1);
+  assert.deepEqual(await read(fixture), result);
+});
+
+test('startup restores a missing snapshot only after the upgrade checks release execution', async t => {
+  const fixture = await setup(t);
+  const before = missingSelection(fixture);
+  await fixture.reopen({ executionHeld: true });
+  await fixture.control.initialization;
+  assert.equal(fixture.queries.length, 0);
+  assert.equal(existsSync(join(fixture.stateDir, 'parent-repositories')), false);
+  await fixture.control.releaseExecutionHold();
+  await fixture.control.parentRepositoryRecovery;
+  assert.equal((await read(fixture)).revision, before.revision + 1);
+  assert.equal(fixture.transfers.length, 1);
+  await fixture.reopen();
+  await fixture.control.initialization;
+  assert.equal((await read(fixture)).selected.commit, fixture.commit);
+  assert.equal(fixture.transfers.length, 1);
+});
+
+for (const action of ['autoWakeInstance', 'start', 'restart']) {
+  test(`${action} retries an offline startup repair without waiting for the download`, { timeout: 15000 }, async t => {
+    let attempts = 0;
+    const release = Promise.withResolvers();
+    const fixture = await setup(t, { fetch: async options => {
+      if (++attempts === 1) throw new Error('offline');
+      await release.promise;
+      return fetchGithubSnapshot(options);
+    } });
+    const before = missingSelection(fixture);
+    await fixture.reopen();
+    const { control, stateDir } = fixture;
+    await control.initialization;
+    assert.deepEqual((await control.parentRepositoryRecovery).failed.map(row => row.id), ['testing']);
+    assert.equal(attempts, 1);
+    try {
+      if (action === 'autoWakeInstance') await control.autoWakeInstance('testing');
+      else await control.action('testing', action, control.revision, { view: 'topology' });
+      assert.equal(control.manager.instance('testing').phase, 'running');
+      assert.deepEqual(readParentRepository(stateDir), before);
+      assert.equal(attempts, 2);
+    } finally { release.resolve(); }
+    const deadline = Date.now() + 8000;
+    while (readParentRepository(stateDir).revision === before.revision && Date.now() < deadline) await delay(25);
+    assert.deepEqual(readParentRepository(stateDir), { revision: before.revision + 1, selected: { ...before.selected, commit: fixture.commit } });
+    assert.equal(await git(['--git-dir', join(stateDir, 'parent-repositories', fixture.commit), 'show', 'HEAD:source.txt'], stateDir), 'fixed source');
+    await control.autoWakeInstance('testing');
+    assert.equal(attempts, 2, 'an intact cache never triggers another fetch');
+  });
+}
+
+test('corrupt HEAD, a wrong snapshot ref and empty objects are detected and replaced with verified data', async t => {
+  const fixture = await setup(t), { stateDir, commit, control } = fixture;
+  const { selected } = await save(fixture, 0);
+  const cache = join(stateDir, 'parent-repositories', commit), head = join(cache, 'HEAD'), objects = join(cache, 'objects');
+  for (const damage of [
+    () => writeFileSync(head, ''),
+    () => writeFileSync(head, '1'.repeat(40) + '\n'),
+    () => writeFileSync(head, 'ref: refs/heads/main\n'),
+    () => writeFileSync(join(cache, 'refs', 'parent-repository', 'snapshot'), '2'.repeat(40) + '\n'),
+    () => { rmSync(objects, { recursive: true }); mkdirSync(objects); },
+  ]) {
+    const before = await read(fixture);
+    damage();
+    assert.equal(parentRepositoryCachePresent(stateDir, selected), false);
+    assert.equal((await read(fixture)).cacheMissing, true);
+    const summary = await control.parentRepositories.repairMissingCaches();
+    assert.deepEqual(summary.failed, []);
+    assert.deepEqual(summary.repaired, [{ id: 'testing', commit }]);
+    assert.deepEqual(await read(fixture), { ...before, revision: before.revision + 1 });
+    assert.equal(await git(['--git-dir', cache, 'show', 'HEAD:source.txt'], stateDir), 'fixed source');
+    assert.deepEqual(await control.parentRepositories.ensureCache('testing'), { repaired: false, reason: 'present' });
+  }
+});
+
+test('manual save repairs a corrupt cache for the same commit without accepting unsafe files', async t => {
+  const fixture = await setup(t), { stateDir, commit } = fixture;
+  const before = await save(fixture, 0), cache = join(stateDir, 'parent-repositories', commit);
+  writeFileSync(join(cache, 'HEAD'), '');
+  const alternates = join(cache, 'objects', 'info', 'alternates');
+  mkdirSync(join(cache, 'objects', 'info'), { recursive: true });
+  writeFileSync(alternates, join(fixture.local, '.git', 'objects'));
+  await assert.rejects(save(fixture, before.revision), { status: 409 });
+  assert.equal(readParentRepository(stateDir).revision, before.revision);
+  rmSync(alternates);
+  const result = await save(fixture, before.revision);
+  assert.deepEqual(result, { ...before, revision: before.revision + 1 });
+  assert.equal(parentRepositoryCachePresent(stateDir, result.selected), true);
+  assert.equal(await git(['--git-dir', cache, 'show', 'HEAD:source.txt'], stateDir), 'fixed source');
+});
+
+test('in-place HEAD damage during final validation keeps the verified download available for recovery', async t => {
+  const fixture = await setup(t), { control, stateDir, commit } = fixture;
+  const { selected } = await save(fixture, 0);
+  const cache = join(stateDir, 'parent-repositories', commit);
+  const before = missingSelection(fixture);
+  const management = control.manager.management;
+  let reads = 0;
+  control.manager.management = async (...args) => {
+    const response = await management(...args);
+    if (++reads === 2) writeFileSync(join(cache, 'HEAD'), '');
+    return response;
+  };
+  const result = await control.parentRepositories.ensureCache('testing');
+  assert.deepEqual(result, { repaired: true, commit });
+  assert.equal(parentRepositoryCachePresent(stateDir, selected), true);
+  assert.deepEqual(readParentRepository(stateDir), { revision: before.revision + 1, selected });
+  assert.equal(fixture.transfers.length, 2, 'one initial save and one recovery download');
+  assert.equal(await git(['--git-dir', cache, 'show', 'HEAD:source.txt'], stateDir), 'fixed source');
+  assert.ok(!readdirSync(join(stateDir, 'parent-repositories')).some(name => name.startsWith('.fetch-')));
+});
+
+test('snapshot presence resolves detached and packed refs, honors loose overrides and never follows linked refs or packs', async t => {
+  const fixture = await setup(t, {}, true), { stateDir, commit } = fixture;
+  const { selected } = await save(fixture, 0);
+  const cache = join(stateDir, 'parent-repositories', commit), head = join(cache, 'HEAD');
+  const present = () => parentRepositoryCachePresent(stateDir, selected);
+  const ref = 'refs/parent-repository/snapshot', packed = join(cache, 'packed-refs');
+  await git(['--git-dir', cache, 'pack-refs', '--all'], stateDir);
+  assert.ok(!existsSync(join(cache, ref)));
+  assert.equal(present(), true);
+  mkdirSync(join(cache, 'refs', 'parent-repository'), { recursive: true });
+  writeFileSync(join(cache, ref), '3'.repeat(40) + '\n');
+  assert.equal(present(), false, 'a stale loose ref shadows the packed value');
+  rmSync(join(cache, ref));
+  const packDir = join(cache, 'objects', 'pack');
+  const idx = join(packDir, readdirSync(packDir).find(name => name.endsWith('.idx')));
+  for (const path of [packed, join(cache, 'refs', 'parent-repository'), idx, packDir]) {
+    const backup = path + '.saved';
+    renameSync(path, backup);
+    const file = path === packed || path === idx;
+    if (path !== join(cache, 'refs', 'parent-repository')) assert.equal(present(), false);
+    if (!file || process.platform !== 'win32') {
+      symlinkSync(backup, path, process.platform === 'win32' ? 'junction' : undefined);
+      assert.equal(present(), false);
+      await assert.rejects(fixture.control.parentRepositories.ensureCache('testing'), { status: 409 });
+      rmSync(path, { recursive: true });
+    }
+    renameSync(backup, path);
+    assert.equal(present(), true);
+  }
+  writeFileSync(packed, '4'.repeat(40) + ' ' + ref + '\n');
+  assert.equal(present(), false);
+  writeFileSync(head, commit + '\n');
+  assert.equal(present(), true);
+  writeFileSync(head, commit + ' '.repeat(1024));
+  assert.equal(present(), false);
+  writeFileSync(head, commit + '\n');
+  rmSync(join(cache, 'objects'), { recursive: true });
+  cpSync(join(fixture.local, '.git', 'objects'), join(cache, 'objects'), { recursive: true });
+  assert.equal(present(), true, 'loose objects do not need a pack');
+  const bucket = join(cache, 'objects', commit.slice(0, 2)), object = join(bucket, commit.slice(2));
+  for (const path of process.platform === 'win32' ? [bucket] : [bucket, object]) {
+    const backup = path + '.saved';
+    renameSync(path, backup);
+    symlinkSync(backup, path, process.platform === 'win32' ? 'junction' : undefined);
+    assert.equal(present(), false, 'the selected loose object must not be read through a link');
+    rmSync(path, { recursive: true });
+    renameSync(backup, path);
+  }
+});
+
+test('a detached HEAD still requires a physical refs directory and recovery never follows a linked one', async t => {
+  const fixture = await setup(t), { stateDir, commit, control } = fixture;
+  const before = await save(fixture, 0), cache = join(stateDir, 'parent-repositories', commit);
+  const refs = join(cache, 'refs'), outside = join(stateDir, 'saved-refs');
+  const present = () => parentRepositoryCachePresent(stateDir, before.selected);
+  writeFileSync(join(cache, 'HEAD'), commit + '\n');
+  const detached = present();
+  renameSync(refs, outside);
+  const missing = present();
+  symlinkSync(outside, refs, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual([detached, missing, present()], [true, false, false]);
+  assert.equal((await read(fixture)).cacheMissing, true);
+  await assert.rejects(control.parentRepositories.ensureCache('testing'), { status: 409 });
+  assert.equal(readParentRepository(stateDir).revision, before.revision);
+  assert.equal(readFileSync(join(outside, 'parent-repository', 'snapshot'), 'utf8').trim(), commit);
+  rmSync(refs, { recursive: true });
+  assert.deepEqual(await control.parentRepositories.ensureCache('testing'), { repaired: true, commit });
+  assert.deepEqual(await read(fixture), { ...before, revision: before.revision + 1 });
+});
+
+test('unrelated loose objects cannot hide a lost selected commit or prevent its recovery', async t => {
+  const fixture = await setup(t), { stateDir, commit, control, local } = fixture;
+  const before = await save(fixture, 0), cache = join(stateDir, 'parent-repositories', commit);
+  const objects = join(cache, 'objects'), bucket = join(objects, commit.slice(0, 2));
+  const selected = join(bucket, commit.slice(2)), present = () => parentRepositoryCachePresent(stateDir, before.selected);
+  rmSync(objects, { recursive: true });
+  cpSync(join(local, '.git', 'objects'), objects, { recursive: true });
+  assert.deepEqual(readdirSync(join(objects, 'pack')), []);
+  assert.equal(present(), true);
+  rmSync(selected);
+  const blob = await git(['rev-parse', 'HEAD:source.txt'], local);
+  assert.equal(await git(['--git-dir', cache, 'cat-file', '-t', blob], stateDir), 'blob');
+  assert.equal(present(), false);
+  assert.equal((await read(fixture)).cacheMissing, true);
+  assert.deepEqual(await control.parentRepositories.ensureCache('testing'), { repaired: true, commit });
+  assert.deepEqual(await read(fixture), { ...before, revision: before.revision + 1 });
+  assert.equal(await git(['--git-dir', cache, 'show', 'HEAD:source.txt'], stateDir), 'fixed source');
+  assert.deepEqual(await control.parentRepositories.ensureCache('testing'), { repaired: false, reason: 'present' });
+});
+
+test('a fresh snapshot whose HEAD differs from the selected commit cannot be published', async t => {
+  const fixture = await setup(t, { fetch: async options => {
+    const commit = await fetchGithubSnapshot(options);
+    writeFileSync(join(options.target, 'HEAD'), 'ref: refs/heads/main\n');
+    return commit;
+  } });
+  const before = missingSelection(fixture);
+  await assert.rejects(fixture.control.parentRepositories.ensureCache('testing'), { status: 409 });
+  assert.deepEqual(readParentRepository(fixture.stateDir), before);
+  assert.deepEqual(readdirSync(join(fixture.stateDir, 'parent-repositories')), []);
+});
+
+test('presence requires the physical private directory, HEAD file and objects directory without links', async t => {
+  const fixture = await setup(t), { stateDir } = fixture;
+  const { selected } = await save(fixture, 0);
+  const root = join(stateDir, 'parent-repositories'), cache = join(root, selected.commit);
+  const present = () => parentRepositoryCachePresent(stateDir, selected);
+  assert.ok(present());
+  assert.equal(parentRepositoryCachePresent(stateDir, null), false);
+  assert.equal(parentRepositoryCachePresent(stateDir, { commit: '../' + selected.commit }), false);
+  for (const path of [join(cache, 'HEAD'), join(cache, 'objects'), cache, root]) {
+    const backup = path + '.saved';
+    renameSync(path, backup);
+    assert.equal(present(), false);
+    if (process.platform !== 'win32' || path !== join(cache, 'HEAD')) {
+      symlinkSync(backup, path, process.platform === 'win32' ? 'junction' : undefined);
+      assert.equal(present(), false);
+      assert.equal((await read(fixture)).cacheMissing, true);
+      rmSync(path, { recursive: true });
+    }
+    renameSync(backup, path);
+    assert.ok(present());
+  }
+});
+
+test('one sweep isolates invalid and offline departments and shares a single verified new HEAD across stale siblings', async t => {
+  const fixture = await setup(t), { control } = fixture;
+  const siblings = ['broken', 'offline', 'testing2'];
+  await control.save({ revision: control.revision, nodes: [...control.nodes,
+    ...siblings.map(id => ({ id, name: id, parent: 'department', kind: 'instance', model }))] });
+  const broken = join(control.stateDirectory('broken'), 'parent-repository.json');
+  writeFileSync(broken, 'invalid');
+  for (const id of ['offline', 'testing', 'testing2']) missingSelection(fixture, id);
+  const run = control.parentRepositories.run;
+  control.parentRepositories.run = input => input.argv.includes('fetch') &&
+    input.argv.some(arg => arg.includes('offline')) ? Promise.reject(new Error('private-sentinel')) : run(input);
+  const summary = await control.parentRepositories.repairMissingCaches();
+  assert.deepEqual(summary.failed.map(item => item.id), ['broken', 'offline']);
+  assert.doesNotMatch(JSON.stringify(summary), /sentinel|parent-only-gh/);
+  assert.deepEqual(summary.skipped.map(item => item.id), ['department', 'other']);
+  assert.deepEqual(summary.repaired, ['testing', 'testing2'].map(id => ({ id, commit: fixture.commit })));
+  assert.equal(fixture.transfers.length, 1);
+  assert.equal(readFileSync(broken, 'utf8'), 'invalid');
+  for (const id of ['testing', 'testing2']) {
+    const dir = control.stateDirectory(id);
+    assert.equal(readParentRepository(dir).revision, 8);
+    assert.equal(await git(['--git-dir', join(dir, 'parent-repositories', fixture.commit), 'show', 'HEAD:source.txt'], dir), 'fixed source');
+  }
+  assert.deepEqual(readdirSync(join(control.stateDirectory('offline'), 'parent-repositories')), []);
+  control.parentRepositories.run = run;
+  const retry = await control.parentRepositories.repairMissingCaches();
+  assert.deepEqual(retry.repaired, [{ id: 'offline', commit: fixture.commit }]);
+  assert.equal(readParentRepository(fixture.stateDir).revision, 8);
+});
+
+test('a pinned sibling wins over a newer HEAD, but tampered sibling objects cannot enter the cache', async t => {
+  const fixture = await setup(t), { control } = fixture;
+  await control.save({ revision: control.revision, nodes: [...control.nodes,
+    { id: 'second', name: '二部', parent: 'department', kind: 'instance', model }] });
+  await save(fixture, 0);
+  writeFileSync(join(fixture.local, 'source.txt'), 'new HEAD');
+  await git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'advance'], fixture.local);
+  const head = await git(['rev-parse', 'HEAD'], fixture.local);
+  const second = control.stateDirectory('second'), before = missingSelection(fixture, 'second', fixture.commit);
+  const repos = control.parentRepositories;
+  assert.equal((await repos.ensureCache('second')).commit, fixture.commit);
+  assert.equal(fixture.proxyQueries.length, 1, 'no remote lookup for the exact pin');
+  assert.deepEqual(readParentRepository(second), { ...before, revision: 8 });
+  const cache = join(second, 'parent-repositories');
+  rmSync(cache, { recursive: true });
+  const config = join(fixture.stateDir, 'parent-repositories', fixture.commit, 'config');
+  writeFileSync(config, readFileSync(config, 'utf8') + '\n[credential]\n\thelper = !injected\n');
+  await assert.rejects(repos.ensureCache('second', { refreshToHead: false }), { status: 409 });
+  assert.deepEqual(readParentRepository(second), { ...before, revision: 8 });
+  assert.deepEqual(readdirSync(cache), []);
+  assert.equal((await repos.ensureCache('second')).commit, head);
+  assert.deepEqual(readdirSync(cache), [head]);
+  assert.equal(await git(['--git-dir', join(cache, head), 'show', 'HEAD:source.txt'], second), 'new HEAD');
+});
+
+test('repair checks the current parent, active connection, repository and CLI before using a missing selection', async t => {
+  const fixture = await setup(t), { control, source } = fixture;
+  const before = missingSelection(fixture), original = structuredClone(source.value);
+  for (const value of [{ ...original, enabled: false }, { enabled: true, config: { ...original.config, repository: 'other/repo' } },
+    { enabled: true, config: { repository, cli: ' ' } }]) {
+    source.value = value;
+    await assert.rejects(control.parentRepositories.ensureCache('testing'), { status: 409 });
+    assert.deepEqual(readParentRepository(fixture.stateDir), before);
+  }
+  source.value = original;
+  await control.save({ revision: control.revision, update: { id: 'testing', changes: { parent: 'other' } } });
+  const queries = fixture.queries.length;
+  await assert.rejects(control.parentRepositories.ensureCache('testing'), { status: 409 });
+  assert.equal(fixture.queries.length, queries);
+  assert.equal(fixture.transfers.length, 0);
+  assert.deepEqual(readParentRepository(fixture.stateDir), before);
+});
+
+test('repair excludes competing saves but local revocation wins before publication', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const fixture = await setup(t, { fetch: async options => {
+    const commit = await fetchGithubSnapshot(options);
+    entered.resolve();
+    await release.promise;
+    return commit;
+  } });
+  const before = missingSelection(fixture), repos = fixture.control.parentRepositories;
+  const repair = repos.ensureCache('testing');
+  await entered.promise;
+  try {
+    await assert.rejects(save(fixture, before.revision), { status: 409 });
+    await assert.rejects(repos.ensureCache('testing'), { status: 409 });
+    assert.equal((await save(fixture, before.revision, null, null)).selected, null);
+  } finally { release.resolve(); }
+  await assert.rejects(repair, { status: 409 });
+  assert.deepEqual(readParentRepository(fixture.stateDir), { revision: 8, selected: null });
+  assert.deepEqual(readdirSync(join(fixture.stateDir, 'parent-repositories')), []);
+  assert.equal(fixture.transfers.length, 1);
+  assert.deepEqual(await repos.ensureCache('testing'), { repaired: false, reason: 'unselected' });
+});
+
+test('revocation while waiting for the parent prevents starting a repair download', async t => {
+  const fixture = await setup(t), { manager, parentRepositories } = fixture.control;
+  const before = missingSelection(fixture);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), management = manager.management;
+  manager.management = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return management(...args);
+  };
+  const pending = parentRepositories.ensureCache('testing');
+  await entered.promise;
+  try { await save(fixture, before.revision, null, null); }
+  finally { release.resolve(); }
+  await assert.rejects(pending, { status: 409 });
+  assert.equal(fixture.transfers.length, 0);
+  assert.deepEqual(readParentRepository(fixture.stateDir), { revision: 8, selected: null });
+});
+
+test('a verified repair can replace a leftover empty directory but never follows a linked destination', async t => {
+  const fixture = await setup(t), { stateDir, commit } = fixture;
+  const before = missingSelection(fixture, 'testing', commit);
+  const cache = join(stateDir, 'parent-repositories', commit), outside = join(fixture.options.rootDir, 'outside');
+  mkdirSync(join(stateDir, 'parent-repositories'));
+  mkdirSync(outside);
+  symlinkSync(outside, cache, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(fixture.control.parentRepositories.ensureCache('testing'), { status: 409 });
+  assert.deepEqual(readdirSync(outside), []);
+  assert.deepEqual(readParentRepository(stateDir), before);
+  rmSync(cache, { recursive: true });
+  mkdirSync(cache);
+  assert.equal((await fixture.control.parentRepositories.ensureCache('testing')).commit, commit);
+  assert.equal(await git(['--git-dir', cache, 'show', 'HEAD:source.txt'], stateDir), 'fixed source');
+  assert.deepEqual(readParentRepository(stateDir), { ...before, revision: 8 });
+});
+
+test('recovering missing HEAD or objects keeps the incomplete snapshot separate from the verified replacement', async t => {
+  const fixture = await setup(t), { stateDir, commit } = fixture;
+  await save(fixture, 0);
+  const root = join(stateDir, 'parent-repositories'), cache = join(root, commit);
+  for (const name of ['HEAD', 'objects']) {
+    renameSync(join(cache, name), join(fixture.options.rootDir, name));
+    const before = await read(fixture);
+    assert.equal(before.cacheMissing, true);
+    await fixture.control.parentRepositories.ensureCache('testing');
+    assert.equal((await read(fixture)).revision, before.revision + 1);
+    assert.equal(await git(['--git-dir', cache, 'show', 'HEAD:source.txt'], stateDir), 'fixed source');
+    const backups = readdirSync(root).filter(entry => entry !== commit);
+    assert.ok(backups.some(entry => !existsSync(join(root, entry, name)) && existsSync(join(root, entry, 'config'))));
+    assert.ok(backups.every(entry => !entry.startsWith('.fetch-')));
+  }
+});
+
+test('startup does not wait for Git and closing cancels recovery without publishing', { timeout: 10000 }, async t => {
+  const entered = Promise.withResolvers();
+  const fixture = await setup(t, { fetch: async ({ signal }) => {
+    entered.resolve();
+    await delay(60000, undefined, { signal });
+  } });
+  const before = missingSelection(fixture);
+  await fixture.reopen();
+  await Promise.all([fixture.control.initialization, entered.promise]);
+  await fixture.control.close();
+  assert.deepEqual(readParentRepository(fixture.stateDir), before);
+  assert.deepEqual(readdirSync(join(fixture.stateDir, 'parent-repositories')), []);
+});
 
 test('scoped read offers the exact direct parent without exposing its CLI or changing source settings', async t => {
   const fixture = await setup(t);

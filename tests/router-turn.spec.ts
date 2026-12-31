@@ -1,3 +1,4 @@
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
 import { messageId } from '../src/app/delivery.ts'
@@ -18,6 +19,72 @@ const attempt: SessionEvent<'assistant/attempt'> = {
 }
 const end = (code: string): SessionEvent<'turn/end'> => ({
   type: 'turn/end', seq: SessionSeq(12), time, data: { turn, reason: { kind: 'error', error: { code, message: 'quota reached secret' } } },
+})
+const request = { sessionId: 'router/root/JW-1/e1', requestId: 'review', nativeRequestId: 'review-request', routerRequestSeq: 1 }
+
+it('counts only new activity in the current relay and excludes failed tools, interruptions and replay', () => {
+  const tracker = new RouterTurn(() => 'model', vi.fn(), vi.fn(), request)
+  const touch = vi.fn()
+  const callId = ToolCallId('read')
+  const tool: SessionEvent<'tool/result'> = { type: 'tool/result', seq: SessionSeq(11), time, surfaceOp: 'append',
+    data: { turn, step: 1, message: { id: messageId('output'), role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, content: [] } } }
+  const response: SessionEvent<'assistant/message'> = { type: 'assistant/message', seq: SessionSeq(13), time, surfaceOp: 'append',
+    data: { turn, step: 2, stream: [], message: { id: messageId('assistant'), role: 'assistant',
+      source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '核对中' }] } } }
+  const observe = (event: SessionEvent) => tracker.observe(event, true, touch)
+  observe({ ...start, seq: SessionSeq(4), data: { turn: turn - 1 } })
+  observe({ ...relay, seq: SessionSeq(5), data: { ...relay.data, id: messageId('another') } })
+  observe({ ...tool, seq: SessionSeq(6), data: { ...tool.data, turn: turn - 1 } })
+  expect(touch).not.toHaveBeenCalled()
+  observe(start)
+  observe(relay)
+  expect(touch).toHaveBeenCalledTimes(1)
+  observe(tool)
+  observe(tool)
+  observe({ ...tool, seq: SessionSeq(12), data: { ...tool.data, message: { ...tool.data.message, isError: true } } })
+  observe(response)
+  observe({ ...response, seq: SessionSeq(14), data: { ...response.data, interrupted: true } } satisfies SessionEvent<'assistant/message'>)
+  observe({ ...response, seq: SessionSeq(15), data: { ...response.data,
+    message: { ...response.data.message, content: [{ type: 'text', text: '  ' }] } } } satisfies SessionEvent<'assistant/message'>)
+  observe({ ...response, seq: SessionSeq(16), data: { ...response.data,
+    message: { ...response.data.message, content: [{ type: 'reasoning', text: 'thinking...' }] } } } satisfies SessionEvent<'assistant/message'>)
+  expect(touch).toHaveBeenCalledTimes(3)
+})
+
+it('treats a completed reasoning-only message as an empty response without refreshing the idle timer', () => {
+  const failed = vi.fn(), touch = vi.fn()
+  const tracker = new RouterTurn(() => 'model', failed, failed, request)
+  tracker.observe(start)
+  tracker.observe(relay)
+  tracker.observe({ type: 'assistant/message', seq: SessionSeq(11), time, surfaceOp: 'append',
+    data: { turn, step: 1, stream: [], message: { id: messageId('thinking'), role: 'assistant',
+      source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'reasoning', text: 'thinking...' }] } } }, true, touch)
+  tracker.observe({ ...end(''), data: { turn, reason: { kind: 'completed' } } })
+  expect(touch).not.toHaveBeenCalled()
+  expect(failed).toHaveBeenCalledTimes(1)
+  expect(failed.mock.calls[0]![0]).toMatchObject({ code: 'EMPTY_RESPONSE' })
+})
+
+it('recognizes an expired tool or stream attempt only on an invalidated relay and preserves provider errors', () => {
+  const expired = '这次请求已失效。'
+  const stream: SessionEvent<'assistant/attempt'> = { ...attempt, data: { ...attempt.data,
+    stream: [{ type: 'chunk', time, chunk: { type: 'finish', reason: { kind: 'error', failure: { code: 'UNKNOWN', message: expired } } } }] } }
+  const callId = ToolCallId('read')
+  const tool: SessionEvent<'tool/result'> = { type: 'tool/result', seq: SessionSeq(11), time, surfaceOp: 'append',
+    data: { turn, step: 1, message: { id: messageId('output'), role: 'tool', toolCallId: callId, source: { kind: 'tool', callId },
+      isError: true, content: [{ type: 'text', text: expired }] } } }
+  const receipt = (event: SessionEvent, terminal: SessionEvent, invalidation?: 'timeout' | 'quarantined') => {
+    const result = vi.fn()
+    new RouterTurn(() => 'default', result, result, request, invalidation).restore([start, relay, event, terminal])
+    expect(result).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(result.mock.calls)).not.toContain(expired)
+    return result.mock.calls[0]![0]
+  }
+  expect(receipt(stream, end('UNKNOWN'), 'timeout')).toMatchObject({ code: 'TIMEOUT' })
+  expect(receipt(tool, end('UNKNOWN'), 'quarantined')).toMatchObject({ code: 'TIMEOUT' })
+  expect(receipt(stream, end('UNKNOWN'))).toMatchObject({ code: 'PROVIDER' })
+  expect(receipt(tool, end('FORBIDDEN'), 'timeout')).toMatchObject({ code: 'AUTH' })
+  expect(receipt(attempt, end('UNKNOWN'), 'timeout')).toMatchObject({ code: 'QUOTA' })
 })
 
 it.each(['INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'FORBIDDEN'])('keeps %s terminal despite a previous quota attempt and later model switch', code => {

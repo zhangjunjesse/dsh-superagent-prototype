@@ -367,6 +367,8 @@ export class SystemControl {
     await this.capabilities.recover();
     const root = this.manager.instances.get('root');
     if (this.closing || this.manager.closing) return;
+    // Parent settings reads can queue behind lifecycle work. Never hold startup or a child wake on Git.
+    this.parentRepositoryRecovery = this.parentRepositories.repairMissingCaches();
     const intent = this.rootIntent, node = this.nodes?.find(item => item.id === 'root');
     if (this.closing || !node || !intent?.desiredRunning || !intent.confirmed || this.capabilities.affected('root')) return;
     if (this.autoWakeChildren && Array.isArray(this.nodes)) {
@@ -457,6 +459,12 @@ export class SystemControl {
     if (this.closing || this.manager.closing || this.rootIntent !== intent) return;
     await this.manager.start('root');
   }
+  retryParentRepository(node) {
+    if (this.executionHeld || this.closing || node.id === 'root' || node.kind === 'worker') return;
+    // ensureCache checks the local pin and cache before contacting the parent.
+    // A failed startup download must not prevent a later wake or hold a lifecycle lock.
+    void this.parentRepositories.ensureCache(node.id).catch(() => {});
+  }
   async autoWakeInstance(id, checkSource) {
     this.assertExecutionAllowed();
     checkSource?.();
@@ -512,6 +520,7 @@ export class SystemControl {
           }
         };
         guard();
+        this.retryParentRepository(node);
         await this.manager.start(id, { guard });
       } finally {
         this.invalidateExecutionView(id);
@@ -1528,7 +1537,8 @@ export class SystemControl {
     signal?.throwIfAborted();
     if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
     this.assertRevision(revision);
-    if (!this.nodes?.some(node => node.id === id)) throw new SystemControlError(404, '未找到已保存的 SuperJarvis 实例');
+    const node = this.nodes?.find(item => item.id === id);
+    if (!node) throw new SystemControlError(404, '未找到已保存的 SuperJarvis 实例');
     if (!['start', 'stop', 'restart'].includes(action)) throw new SystemControlError(400, '不支持此实例运行操作');
     if (recoveryId !== undefined && (action !== 'start' || typeof recoveryId !== 'string' || !recoveryId || recoveryId.length > 128))
       throw new SystemControlError(400, '实例恢复参数不正确');
@@ -1574,7 +1584,7 @@ export class SystemControl {
           this.invalidateExecutionView(id);
           if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         }
-        await this.checkExecution(this.nodes.find(node => node.id === id), action, signal);
+        await this.checkExecution(node, action, signal);
         signal?.throwIfAborted();
         if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         if (id === 'root') intent = this.saveRootIntent(true, this.rootIntent?.desiredRunning === true && this.rootIntent.confirmed === true);
@@ -1582,6 +1592,7 @@ export class SystemControl {
       // Model checks and draining an earlier owner can each outlive an
       // ancestor. Check here before dispatch and again before child startup.
       guard();
+      if (action !== 'stop') this.retryParentRepository(node);
       await this.manager[action](id, action === 'stop' ? undefined : { manual: true, ...(signal || ancestors.length ? { guard } : {}) });
       signal?.throwIfAborted();
       const runtime = this.manager.status().instances.find(instance => instance.instanceId === id);

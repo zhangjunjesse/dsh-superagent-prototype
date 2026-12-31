@@ -501,9 +501,11 @@ it.each(['running', 'completed', 'failed'] as const)('parks a completed sibling 
     if (status === 'completed') {
       // Older owners cleared attention but kept the question's report state.
       const ticket = h.current()
+      expect(latestAssignment(ticket)!.resultReviews?.at(-1)?.answeredTriggerId).toBe('reply')
       latestAssignment(ticket)!.report!.state = 'blocked'
       h.store.tickets.save(ticket)
     }
+    if (status === 'failed') expect(h.assignment().resultReviews?.at(-1)?.answeredTriggerId).toBeUndefined()
     const restarted = await pair.restart(h)
     await restarted.proxy.tick()
     expect(operations('qa')).toEqual([])

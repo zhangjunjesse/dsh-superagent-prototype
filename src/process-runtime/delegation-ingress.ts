@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
-import { workerHelpSnapshot } from '../core/worker-help.ts'
+import { isForwardedHelp, workerHelpSnapshot } from '../core/worker-help.ts'
 import { dispatchAcceptance } from '../core/dispatch.ts'
 import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewRecovering, type Assignment, type DelegationAuthority, type Mandate, type Trigger, type Ticket } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
@@ -345,13 +345,12 @@ export class InboundDelegations {
       if (row.request.taskContext?.materialMode !== 'pull') return structuredClone(declared)
       if (!this.allowedTools(row).includes('read') || !this.originalSubmit(id, row)) return []
       if (!localConsumer) return structuredClone(declared)
-      const routed = ticket.workerHelp?.forwarded ?? []
       // Only the verified command on this exact parent edge can add references.
       // The owning parent and producer must independently authorize every actual transfer.
       const additions = Object.values(row.commands).flatMap(command => {
         const reply = command.request.help
         if (command.helpReceipt !== 'applied' || !reply || command.request.operation !== 'help'
-            || (forwarded ? reply.id !== forwarded.id || reply.revision !== forwarded.revision : routed.includes(reply.id))
+            || (forwarded ? reply.id !== forwarded.id || reply.revision !== forwarded.revision : isForwardedHelp(ticket, reply.id))
             || command.hash !== fingerprint(command.request) || !sameDelegationParent(row.request, command.request)
             || !ticket.workerHelp?.requests.some(item => item.id === reply.id && item.revision >= reply.revision)) return []
         return reply.artifacts ?? []
@@ -378,7 +377,7 @@ export class InboundDelegations {
   isUpstreamMaterial(ticket: Ticket, artifact: ArtifactReference) {
     const same = (item: ArtifactReference) => artifactIdentity(item) === artifactIdentity(artifact)
     if (this.handoff(ticket, true).some(same)) return true
-    return ticket.inputs.some(input => input.kind === 'worker-help' && ticket.workerHelp?.forwarded?.includes(input.answer.id)
+    return ticket.inputs.some(input => input.kind === 'worker-help' && isForwardedHelp(ticket, input.answer.id)
       && this.handoff(ticket, true, input.answer).some(same))
   }
   private submission(row: Incoming) {

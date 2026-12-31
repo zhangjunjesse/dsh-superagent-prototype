@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
-import type { ExecutorNativePort, NativeSessionEvent } from '../app/runtime-ports.ts'
+import { isRouterActivity, type ExecutorNativePort, type NativeSessionEvent } from '../app/runtime-ports.ts'
 import { prepareCommand } from '../infra/command-line.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, untilQuiet } from './background.ts'
@@ -38,6 +38,10 @@ export function localExecutorNative(ctx: Context, ownsSession?: (sessionId: stri
       const owns = (id: string) => !ownsSession || ownsSession(id)
       const userAborts = new Set<string>()
       const disposers = [
+        ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+          if (agent.id.startsWith('router/') && isRouterActivity(frame) && owns(agent.id))
+            listener({ kind: 'activity', sessionId: agent.id })
+        }),
         ctx.on('agent/status', ({ agent, status }) => {
           if (!owns(agent.id)) return
           // A shutdown can end several steps, including ones awakened by draining children.
