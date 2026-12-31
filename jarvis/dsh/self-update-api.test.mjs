@@ -1562,3 +1562,162 @@ test('the verification poll reconciles the committed result without an open tab 
   await nextTurn();
   assert.equal(released, 2);
 });
+
+test('onVerificationReleased runs afterRelease only after write freeze clears, and skips on failure or early close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { update, storeApi } = service(t);
+  storeApi.data.transaction = { id: 'tx-1', phase: 'releasing' };
+  let resumed = 0, afterCount = 0;
+  update.onVerificationReleased(async () => { resumed++; }, undefined, () => { afterCount++; });
+  await nextTurn();
+  assert.equal(resumed, 1);
+  assert.equal(update.verificationState(), 'ready');
+  assert.equal(update.isWriteFrozen(), true);
+  assert.equal(afterCount, 0);
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.equal(afterCount, 0);
+  storeApi.data.transaction.phase = 'completed';
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.equal(afterCount, 1);
+
+  const failing = service(t);
+  failing.storeApi.data.transaction = { id: 'tx-2', phase: 'releasing' };
+  let failAfter = 0;
+  failing.update.onVerificationReleased(async () => { throw new Error('boom'); }, undefined, () => { failAfter++; });
+  await nextTurn();
+  failing.storeApi.data.transaction.phase = 'completed';
+  t.mock.timers.tick(500);
+  await nextTurn();
+  assert.equal(failing.update.verificationState(), 'failed');
+  assert.equal(failAfter, 0);
+
+  const closing = service(t);
+  closing.storeApi.data.transaction = { id: 'tx-3', phase: 'releasing' };
+  let closeAfter = 0;
+  closing.update.onVerificationReleased(async () => {}, undefined, () => { closeAfter++; });
+  await nextTurn();
+  await closing.update.close();
+  closing.storeApi.data.transaction.phase = 'completed';
+  t.mock.timers.tick(500);
+  await nextTurn();
+  assert.equal(closeAfter, 0);
+});
+
+test('onVerificationReleased reconciles state.json crash window via resolveSelfUpdatePaths, stops when needsRecovery flips, and logs afterRelease errors', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const home = temporaryHome(t), storeApi = storeFixture();
+  const transactionFile = join(home, 'transaction.json'), stateFile = join(home, 'state.json');
+  storeApi.resolveSelfUpdatePaths = () => ({ transactionFile, stateFile });
+  const replace = (file, value) => {
+    writeFileSync(file + '.new', JSON.stringify(value));
+    renameSync(file + '.new', file);
+  };
+  replace(transactionFile, { id: 'tx-crash', phase: 'releasing' });
+  replace(stateFile, {});
+  storeApi.data.transaction = { id: 'tx-crash', phase: 'releasing' };
+  const { update } = service(t, { storeApi, homePath: home });
+
+  let afterCount = 0;
+  update.onVerificationReleased(async () => {}, undefined, () => { afterCount++; });
+  await nextTurn();
+  assert.equal(update.isWriteFrozen(), true);
+  assert.equal(afterCount, 0);
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.equal(afterCount, 0);
+
+  // Worker crashes after writing state.json lastResult while transaction.json remains at 'releasing'.
+  let summaryCalls = 0;
+  storeApi.data.lastResult = { id: 'res-crash', resultId: 'res-crash', txId: 'tx-crash', status: 'completed', action: 'apply', needsRecovery: false };
+  storeApi.readSelfUpdateSummary = () => {
+    summaryCalls++;
+    replace(transactionFile, { id: 'tx-crash', phase: 'completed' });
+    storeApi.data.transaction = { id: 'tx-crash', phase: 'completed' };
+    return { available: true, lastResult: storeApi.data.lastResult, needsRecovery: false };
+  };
+  replace(stateFile, { lastResult: storeApi.data.lastResult });
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.ok(summaryCalls >= 1);
+  assert.equal(update.isWriteFrozen(), false);
+  assert.equal(afterCount, 1);
+
+  // needsRecovery flipping to true while waiting aborts polling without firing afterRelease even if phase later completes.
+  const aborted = service(t);
+  aborted.storeApi.data.transaction = { id: 'tx-rec', phase: 'releasing' };
+  let abortedAfter = 0;
+  aborted.update.onVerificationReleased(async () => {}, undefined, () => { abortedAfter++; });
+  await nextTurn();
+  aborted.storeApi.data.lastResult = { id: 'res-rec', resultId: 'res-rec', needsRecovery: true };
+  t.mock.timers.tick(250);
+  await nextTurn();
+  aborted.storeApi.data.transaction.phase = 'completed';
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.equal(abortedAfter, 0);
+
+  // Rejected Promise returned from afterRelease is caught and logged via logger.warn without breaking verification state.
+  const logged = service(t), warns = [];
+  logged.update.runtime = { ctx: { logger: { warn: (...args) => warns.push(args) } } };
+  logged.storeApi.data.transaction = { id: 'tx-reject', phase: 'releasing' };
+  logged.update.onVerificationReleased(async () => {}, undefined, () => Promise.reject(new Error('repo sync failed')));
+  await nextTurn();
+  logged.storeApi.data.transaction.phase = 'completed';
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.equal(warns.length, 1);
+  assert.match(String(warns[0][0]), /repo sync failed/);
+  assert.equal(logged.update.verificationState(), 'ready');
+  assert.equal(logged.update.needsRecovery(), false);
+});
+
+test('index.mjs apply defers SystemControl manager.syncRepoRegistry until selfUpdate releasing write freeze clears', { timeout: 15000 }, async t => {
+  const { mkdirSync } = await import('node:fs');
+  const home = temporaryHome(t), rootDir = join(home, 'system');
+  mkdirSync(rootDir, { recursive: true });
+  const storeApi = storeFixture();
+  storeApi.data.transaction = { id: 'tx-wire', phase: 'verifying' };
+  const { update } = service(t, { storeApi, homePath: home });
+  const effects = [], agents = new Map(), noop = () => () => {}, warnings = [];
+  agents.list = () => agents.values();
+  const syncStates = [];
+  t.mock.method(ProcessManager.prototype, 'syncRepoRegistry', function () {
+    syncStates.push({ frozen: update.isWriteFrozen(), held: this.executionHeld });
+    return Promise.resolve();
+  });
+  const ctx = {
+    on: noop, get: () => undefined, tools: { get: () => undefined }, agents, agentPresets: {},
+    llm: { resolveCallConfig: async () => ({}) }, logger: { info: () => {}, warn: value => warnings.push(value) },
+    effect: callback => effects.push(callback()), sessionPersistence: { flush: async () => {} },
+    connection: { requestRejection: () => undefined },
+    webServer: { host: '127.0.0.1', port: 4318, register: () => () => {} },
+    sessionController: {
+      modelCatalog: async () => ({ groups: [], default: { provider: 'fixture', model: 'fixture' } }),
+      resolveAgent: async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } },
+      create: async ({ sessionId }) => {
+        const agent = { id: sessionId, cancel() {}, whenIdle: async () => {}, session: { snapshotEvents: () => [] },
+          ctx: { on: noop, tools: { schemas: () => [], guard: noop }, systemPrompt: { section: noop } } };
+        agents.set(sessionId, agent);
+        return agent;
+      },
+    },
+  };
+  t.after(async () => {
+    for (const dispose of effects.reverse()) await dispose();
+  });
+
+  await apply(ctx, { stateDir: home, workspace: home, systemManagement: { rootDir }, selfUpdate: update });
+  assert.equal(syncStates.length, 0);
+
+  storeApi.data.transaction.phase = 'releasing';
+  await t.waitFor(() => assert.equal(update.verificationState(), 'ready', warnings.join(', ')), { timeout: 10000 });
+  await update.releasing;
+  assert.equal(syncStates.filter(call => !call.frozen).length, 0);
+  const beforeUnfreeze = syncStates.length;
+
+  storeApi.data.transaction.phase = 'completed';
+  await t.waitFor(() => assert.ok(syncStates.length > beforeUnfreeze), { timeout: 5000 });
+  assert.ok(syncStates.slice(beforeUnfreeze).some(call => call.frozen === false && call.held === false));
+});

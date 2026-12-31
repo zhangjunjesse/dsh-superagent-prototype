@@ -1658,3 +1658,225 @@ test('live compatibility preflight skips unconfigured homes, blocks on broken sk
   rmSync(join(rootWs, '.jarvis-workspace-root'));
   assert.throws(() => checkLiveHomeCompatibility(home, snap), err => err.code === 'LIVE_COMPATIBILITY_FAILED' && /workspace/.test(err.message));
 });
+
+test('recoverInterruptedUpdate keepCurrentData preserves newer live SQLite records only for paused SELF_UPDATE_NEWER_RECORDS applies', async t => {
+  const f = installed(t);
+  const plugin = join(f.home, 'profiles/test-profile/node_modules/dsh-superagent');
+  const dbPath = join(f.home, 'jarvis-state/main.sqlite');
+  mkdirSync(dirname(dbPath), { recursive: true });
+  let hdb = new DatabaseSync(dbPath);
+  hdb.exec('PRAGMA journal_mode = PERSIST; CREATE TABLE turns (id TEXT PRIMARY KEY); INSERT INTO turns VALUES (\'before\');');
+  hdb.close();
+  const tx = createTransaction(f.home, f.args);
+  const backupId = 'backup-' + tx.id;
+  createPrecisionBackup(f.home, backupId, { fromReleaseId: tx.fromReleaseId });
+  hdb = new DatabaseSync(dbPath);
+  hdb.exec("INSERT INTO turns VALUES ('after');");
+  hdb.close();
+  rmSync(f.currentLink);
+  symlinkSync(f.candidate.snapshotPath, f.currentLink, 'dir');
+
+  const newerTx = { ...tx, workerPid: 99_999_999, phase: 'failed', interruptedPhase: 'releasing', action: 'apply',
+    backupId, switchAttempted: true, candidateStartAttempted: true, candidatePid: 99_999_991,
+    code: 'SELF_UPDATE_NEWER_RECORDS', result: { code: 'SELF_UPDATE_NEWER_RECORDS', status: 'failed' } };
+  writeJsonAtomic(f.transactionFile, newerTx);
+  writeJsonAtomic(f.stateFile, { ...readJson(f.stateFile), needsRecovery: true,
+    lastResult: { txId: tx.id, action: 'apply', status: 'failed', code: 'SELF_UPDATE_NEWER_RECORDS', needsRecovery: true } });
+
+  // CLI option is strictly limited to `recover`.
+  assert.equal(operator(f.home, 'apply', '--release', f.candidate.releaseId, '--keep-current-data', '--json').status, 1);
+
+  // Default recovery (without keepCurrentData) still refuses with SELF_UPDATE_NEWER_RECORDS.
+  const rf = { ...f, db: dbPath, tx, backupId, plugin };
+  await assert.rejects(recoverInterruptedUpdate(f.home, recoveryChecks(rf)), { code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Rejected when restore-journal.json exists, when code differs, or when tx action is rollback.
+  writeJsonAtomic(f.restoreJournalFile, { backupId, status: 'restoring', startedAt: new Date().toISOString() });
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...recoveryChecks(rf), keepCurrentData: true }), { status: 409 });
+  rmSync(f.restoreJournalFile);
+
+  writeJsonAtomic(f.transactionFile, { ...newerTx, action: 'rollback' });
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...recoveryChecks(rf), keepCurrentData: true }), { status: 409 });
+
+  writeJsonAtomic(f.transactionFile, { ...newerTx, code: 'OTHER_ERR', result: { code: 'OTHER_ERR', status: 'failed' } });
+  writeJsonAtomic(f.stateFile, { ...readJson(f.stateFile), needsRecovery: true,
+    lastResult: { txId: tx.id, action: 'apply', status: 'failed', code: 'OTHER_ERR', needsRecovery: true } });
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...recoveryChecks(rf), keepCurrentData: true }), { status: 409 });
+
+  // Restore exact SELF_UPDATE_NEWER_RECORDS failure state and verify keepCurrentData recovers cleanly while keeping live records.
+  writeJsonAtomic(f.transactionFile, newerTx);
+  writeJsonAtomic(f.stateFile, { ...readJson(f.stateFile), needsRecovery: true,
+    lastResult: { txId: tx.id, action: 'apply', status: 'failed', code: 'SELF_UPDATE_NEWER_RECORDS', needsRecovery: true } });
+  const deps = recoveryChecks(rf);
+  const result = await recoverInterruptedUpdate(f.home, { ...deps, keepCurrentData: true });
+  assert.equal(result.status, 'recovered');
+  assert.equal(result.activeReleaseId, tx.fromReleaseId);
+  assert.equal(result.keptCurrentData, true);
+  assert.equal(readSelfUpdateState(f.home).needsRecovery, false);
+  for (const link of [plugin, f.currentLink]) assert.equal(realpathSync(link), f.legacy);
+  const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+  assert.deepEqual(checkDb.prepare('SELECT id FROM turns ORDER BY id').all().map(r => r.id), ['after', 'before']);
+  checkDb.close();
+});
+
+test('recoverInterruptedUpdate keepCurrentData preserves WAL sidecars, prints clear CLI summary, stops running owner, and enforces strict preconditions', { timeout: 45_000 }, async t => {
+  const { createServer } = await import('node:http');
+  const f = installed(t);
+  const plugin = join(f.home, 'profiles/test-profile/node_modules/dsh-superagent');
+  const dbPath = join(f.home, 'jarvis-state/main.sqlite');
+  mkdirSync(dirname(dbPath), { recursive: true });
+  let db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE turns (id TEXT PRIMARY KEY); INSERT INTO turns VALUES ('before');");
+  db.close();
+  const tx = createTransaction(f.home, f.args);
+  const backupId = 'backup-' + tx.id;
+  createPrecisionBackup(f.home, backupId, { fromReleaseId: tx.fromReleaseId });
+  db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; INSERT INTO turns VALUES ('after');");
+  const walBefore = existsSync(dbPath + '-wal');
+  db.close();
+  assert.equal(walBefore, true);
+
+  rmSync(f.currentLink);
+  symlinkSync(f.candidate.snapshotPath, f.currentLink, 'dir');
+
+  const newerTx = { ...tx, workerPid: 99_999_999, phase: 'failed', interruptedPhase: 'releasing', action: 'apply',
+    backupId, switchAttempted: true, candidateStartAttempted: true, candidatePid: 99_999_991,
+    code: 'SELF_UPDATE_NEWER_RECORDS', result: { txId: tx.id, code: 'SELF_UPDATE_NEWER_RECORDS', status: 'failed' } };
+  const newerState = { ...readJson(f.stateFile), needsRecovery: true,
+    lastResult: { txId: tx.id, action: 'apply', status: 'failed', code: 'SELF_UPDATE_NEWER_RECORDS', needsRecovery: true } };
+  writeJsonAtomic(f.transactionFile, newerTx);
+  writeJsonAtomic(f.stateFile, newerState);
+
+  // CLI strictness: --keep-current-data only allowed once on recover.
+  for (const args of [
+    ['status', '--keep-current-data', '--json'],
+    ['rollback', '--keep-current-data', '--json'],
+    ['recover', '--keep-current-data', '--keep-current-data', '--json'],
+  ]) {
+    assert.equal(operator(f.home, ...args).status, 1);
+  }
+
+  // Non-boolean keepCurrentData rejects with 400.
+  const rf = { ...f, db: dbPath, tx, backupId, plugin };
+  const baseChecks = recoveryChecks(rf);
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...baseChecks, keepCurrentData: 'yes' }), { status: 400 });
+
+  // Mismatched state.lastResult.txId with empty tx code rejects cleanly with 409.
+  writeJsonAtomic(f.transactionFile, { ...newerTx, code: undefined, result: { status: 'failed' } });
+  writeJsonAtomic(f.stateFile, { ...newerState, lastResult: { ...newerState.lastResult, txId: 'other-tx' } });
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...baseChecks, keepCurrentData: true }), { status: 409 });
+
+  // restoredBackupId or recorded recovery.dataRestored: true rejects with 409.
+  writeJsonAtomic(f.transactionFile, { ...newerTx, restoredBackupId: backupId });
+  writeJsonAtomic(f.stateFile, newerState);
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...baseChecks, keepCurrentData: true }), { status: 409 });
+
+  writeJsonAtomic(f.transactionFile, newerTx);
+  writeJsonAtomic(f.stateFile, { ...newerState, recovery: { releaseId: tx.fromReleaseId, txId: tx.id, backupId, dataRestored: true } });
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...baseChecks, keepCurrentData: true }), { status: 409 });
+
+  // Non-undo interruptedPhase ('stopping') rejects with 409.
+  writeJsonAtomic(f.transactionFile, { ...newerTx, interruptedPhase: 'stopping' });
+  writeJsonAtomic(f.stateFile, newerState);
+  await assert.rejects(recoverInterruptedUpdate(f.home, { ...baseChecks, keepCurrentData: true }), { status: 409 });
+
+  // Restore valid tx/state, simulate running owner needing stopService, and verify WAL rows survive recovery.
+  writeJsonAtomic(f.transactionFile, newerTx);
+  writeJsonAtomic(f.stateFile, newerState);
+  writeJsonAtomic(join(f.home, 'runtime.json'), { pid: 88_888_888, startedAt: new Date().toISOString() });
+  let stopped = false, stopCalls = 0;
+  const recovered = await recoverInterruptedUpdate(f.home, {
+    ...recoveryChecks(rf),
+    inspectState: async () => stopped
+      ? { status: 'stopped', processes: [] }
+      : { status: 'running', pid: 88_888_888, processes: [{ pid: 88_888_888 }] },
+    stopService: async () => { stopCalls++; stopped = true; rmSync(join(f.home, 'runtime.json'), { force: true }); return { status: 'stopped' }; },
+    keepCurrentData: true,
+  });
+  assert.equal(stopCalls, 1);
+  assert.equal(recovered.status, 'recovered');
+  assert.equal(recovered.keptCurrentData, true);
+  assert.equal(readSelfUpdateState(f.home).needsRecovery, false);
+  const readDb = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const rows = readDb.prepare('SELECT id FROM turns ORDER BY id').all().map(row => row.id);
+    assert.deepEqual(rows, ['after', 'before']);
+  } finally {
+    readDb.close();
+  }
+
+  // Real CLI non-JSON output test with lightweight mock DSH HTTP server.
+  const cliFixture = installed(t);
+  const dshDir = join(cliFixture.home, 'mock-dsh');
+  mkdirSync(join(dshDir, 'lib'), { recursive: true });
+  writeJsonAtomic(join(dshDir, 'package.json'), { name: 'mock-dsh', type: 'module' });
+  const srv = createServer((_, res) => res.end('ok'));
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const freePort = srv.address().port;
+  await new Promise(resolve => srv.close(resolve));
+  writeJsonAtomic(join(cliFixture.home, 'launch.json'), {
+    profile: 'test-profile', nodePath: process.execPath, port: freePort, dshPackage: dshDir,
+  });
+  writeFileSync(join(dshDir, 'lib/bin.js'), [
+    "import { existsSync, readFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    "import { createServer } from 'node:http';",
+    'export function runCli() {',
+    '  const home = process.env.DSH_HOME;',
+    "  const { port } = JSON.parse(readFileSync(join(home, 'launch.json'), 'utf8'));",
+    "  const token = 'A'.repeat(43);",
+    '  const server = createServer((req, res) => {',
+    "    if (req.url?.startsWith('/?token=')) {",
+    "      res.writeHead(303, { location: '/', 'set-cookie': 'dsh-auth-test=ok; Path=/' });",
+    '      return res.end();',
+    '    }',
+    "    if (req.url?.startsWith('/jarvis/api/health')) {",
+    "      const rtFile = join(home, 'runtime.json');",
+    "      const rt = existsSync(rtFile) ? JSON.parse(readFileSync(rtFile, 'utf8')) : null;",
+    "      res.writeHead(200, { 'content-type': 'application/json' });",
+    "      return res.end(JSON.stringify({ ok: true, app: 'jarvis', runtime: 'dsh', ready: true, pid: process.pid, startedAt: rt?.startedAt, releaseId: null, verificationState: 'ready', needsRecovery: false }));",
+    '    }',
+    "    if (req.url?.startsWith('/jarvis/api/system')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ nodes: [], processes: { instances: [] } })); }",
+    "    if (req.url?.startsWith('/jarvis/api/state')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ csrf: 'test' })); }",
+    "    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });",
+    "    res.end('<!doctype html><html><body>ok</body></html>');",
+    '  });',
+    "  server.listen(port, '127.0.0.1', () => console.log('dsh web: http://127.0.0.1:' + port + '/?token=' + token));",
+    "  return new Promise(resolve => process.once('SIGTERM', () => server.close(() => { resolve(); process.exit(0); })));",
+    '}',
+  ].join('\n'));
+  t.after(() => {
+    try {
+      const rt = join(cliFixture.home, 'runtime.json');
+      if (existsSync(rt)) process.kill(readJson(rt).pid, 'SIGTERM');
+    } catch {}
+  });
+  const cliDb = join(cliFixture.home, 'jarvis-state/main.sqlite');
+  mkdirSync(dirname(cliDb), { recursive: true });
+  const initCliDb = new DatabaseSync(cliDb);
+  initCliDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('a');");
+  initCliDb.close();
+  const cliTx = createTransaction(cliFixture.home, cliFixture.args);
+  const cliBackupId = 'backup-' + cliTx.id;
+  createPrecisionBackup(cliFixture.home, cliBackupId, { fromReleaseId: cliTx.fromReleaseId });
+  const mutCliDb = new DatabaseSync(cliDb);
+  mutCliDb.exec("INSERT INTO t VALUES ('b');");
+  mutCliDb.close();
+  rmSync(cliFixture.currentLink);
+  symlinkSync(cliFixture.candidate.snapshotPath, cliFixture.currentLink, 'dir');
+  writeJsonAtomic(cliFixture.transactionFile, { ...cliTx, workerPid: 99_999_999, phase: 'failed', interruptedPhase: 'releasing',
+    action: 'apply', backupId: cliBackupId, switchAttempted: true, candidateStartAttempted: true, candidatePid: 99_999_991,
+    code: 'SELF_UPDATE_NEWER_RECORDS', result: { txId: cliTx.id, code: 'SELF_UPDATE_NEWER_RECORDS', status: 'failed' } });
+  writeJsonAtomic(cliFixture.stateFile, { ...readJson(cliFixture.stateFile), needsRecovery: true,
+    lastResult: { txId: cliTx.id, action: 'apply', status: 'failed', code: 'SELF_UPDATE_NEWER_RECORDS', needsRecovery: true } });
+
+  const cliOut = spawnSync(process.execPath, [
+    fileURLToPath(new URL('../../scripts/self-update-control.mjs', import.meta.url)),
+    'recover', '--keep-current-data', '--home', cliFixture.home,
+  ], { encoding: 'utf8', timeout: 35_000 });
+  assert.ifError(cliOut.error);
+  assert.equal(cliOut.status, 0, cliOut.stderr);
+  assert.match(cliOut.stdout, /恢复完成/);
+  assert.match(cliOut.stdout, /已保留备份后写入的当前数据/);
+});
