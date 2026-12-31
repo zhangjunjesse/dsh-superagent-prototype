@@ -910,3 +910,22 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
   3. **死锁自愈重启与超时诊断保留**：`recoverInterruptedUpdate()` 在覆盖写 `state.needsRecovery = true` 前，对非遗留基准且尚未持久化恢复标记的运行宿主按 `owner.pid` 只读探活 `/jarvis/api/health`，结合持久化 `needsRecovery` / `lastResult.needsRecovery` / `tx.result.needsRecovery` 对卡在失败验证态的非遗留宿主执行安全停机重启（免惊扰健康 `split: false` 或遗留基准宿主）；`verifyService()` 维护 `lastBlockerReason` 与 `timedOutLast`（仅在未跨超时的 `releasing` 健康样本清零），在验证与发布两阶段自然超时或末尾截断超时退化后仍输出真实卡点部门/集团原因。
 - **验证与盲审结果**：`pnpm typecheck && pnpm build`、`node --test` 5 套回归（[self-update-worker.test.mjs](../../jarvis/dsh/self-update-worker.test.mjs)、[self-update.test.mjs](../../jarvis/dsh/self-update.test.mjs)、[self-update-api.test.mjs](../../jarvis/dsh/self-update-api.test.mjs)、[v2-self-update.test.mjs](../../jarvis/v2-self-update.test.mjs)、[plain-language-copy.test.mjs](../../jarvis/plain-language-copy.test.mjs)，共 286/286 通过，含新增子部门 0-DB 样本修复 `t-qa` 与 R1–R3 全边界复现）、`control.test.mjs --test-name-pattern="restoreRuntime"`（2/2 通过）、`verify-v2-redesign-gate.mjs --batch all`（73/73，0 问题）与 `rsi-package-health.mjs` 全通过；Gemini Pro 三轮独立只读对抗盲审于第 3 轮复核正式签收 **`APPROVED`**（0 P0 / 0 P1 / 0 P2）。
 
+
+## 2026-12-30 系统升级的待确认列表和误降级
+
+- 旧版 `bab5b45` 登记时只对相同提交和摘要去重，成功切换后只删除这次安装的包。网页与命令行沿用残留列表，首张卡片可能把旧包标为最新。真实状态副本上复现 5 条，旧包 `be56edcf` 来自上一版。
+- [自升级状态](../../jarvis/dsh/self-update.mjs)统一解析当前版本和待确认条件。最新一次成功启用时间优先于同一快照的历史时间。登记前先处理意外退出，登记只保留新包和在途目标。发起升级时先核对登记及适用范围，再校验文件。成功切换清空列表，其他结果和恢复按确认过的版本筛选。清理随状态写回和快照保留策略执行，失败不撤销新包登记。
+- 三个独立副本复审后重跑反例。切换未确认时，按新链接清理曾让自动退回后的重试返回 404，按新链接登记又会取代原候选。清理现以已确认版本为准，拒绝在临时版本上登记。备份写完但编号尚未保存时曾出现 ENOENT，现等备份阶段结束再回收。已结束且不需恢复的任务不再长期占用被取代的快照。旧包登记、手动退回时间和中断恢复用例均复验通过。
+- [网页](../../jarvis/public/self-update.js)与摘要统一处理空白基线，空列表不提示可直接升级。弹窗打开后旧包被替换，申请安装返回 404，重新检查只读取新列表。对应回归在 `pnpm run test:self-update` 的 [状态](../../jarvis/dsh/self-update.test.mjs)、[更新任务](../../jarvis/dsh/self-update-worker.test.mjs)和[界面](../../jarvis/self-update-ui.test.mjs)测试。完整验证边界见[专项验收](acceptance-criteria.md#待确认版本专项验收)。
+
+第二轮复审把七组反例纳入行为测试。
+
+| 触发条件 | 防复发约束与可观察结果 |
+| --- | --- |
+| 创建时间为空或无效 | 两端按顺序取有效的 `createdAt`、`stagedAt`。优先核对显式基线。旧接口返回无基线且时间已过期的包时，仅显示说明。已知启用时间而候选无可靠时间时，不标“最新版本”。 |
+| 过期清单替换有效包 | 登记和发起升级共用适用条件。过期清单返回 409，未改变原清单文件。 |
+| 恢复前的健康探测尚未返回 | 先检查两个链接再读清单。链接分裂、目标已消失或与确认版本不符时拒绝登记，清理保护两处目标和确认版的候选。正常等待任务期间仍能登记。 |
+| 等待期间登记新包后取消，系统时间回拨 | 详情用 `stagedOrder: 'registration'` 声明新登记的包在前，不修改历史包格式。没有标记的旧响应按有效时间排序。取消请求结束后重读详情，迟到的旧回复不能覆盖。 |
+| 切回页面后摘要重新报出旧数量 | 当前版本、活动阶段和过滤前数量一致才沿用过滤结果。确认恢复只清除旧警告，连续切回两次仍隐藏无效提醒。实际增减按新数量更新。 |
+| 把可选检查的跳过状态当成升级失败 | 按钮和空闲提示共用判断。页面展示的 `typecheck`、`build`、`plainLanguage`、`smoke` 四项必需检查如失败、跳过、不可用或待执行，均禁止网页升级。附加检查仅在明确失败时阻止升级。跳过 Chrome、未安装 Chrome 或空工作区跳过兼容性检查时，符合其他条件的包仍可升级。只能在终端切换的版本仍不显示升级按钮。 |
+| 打包创建目录和清理并发 | [准备更新](../../jarvis/dsh/self-update-stage.mjs)在 `.tmp` 目录写好进程标记后才改名。发布失败保留重名目录。清理扫描前后，若打包失败已自行删除目录，首次清理仍删除其余过期包。 |

@@ -235,7 +235,66 @@ export function acquireUpdateLock(homePath) {
 
 function loadState(paths) {
   const state = readJson(paths.stateFile, {});
-  return { staged: [], history: [], lastResult: null, ...state };
+  return { history: [], lastResult: null, ...state, staged: Array.isArray(state.staged) ? state.staged : [] };
+}
+
+function applyTarget(tx) {
+  return active(tx) && tx.action === 'apply' ? tx.targetReleaseId : undefined;
+}
+
+function inspectReleaseLinks(homePath, paths, state) {
+  // Recovery probes the service before publishing its recovery record. Check
+  // both names before trusting a temporary (possibly incomplete) manifest.
+  const targets = new Set();
+  let split = false;
+  for (const link of [paths.currentLink, packageLink(homePath)]) {
+    const info = stat(link);
+    if (!info) continue; // Older installations may have just one link.
+    if (info.isSymbolicLink() && !existsSync(link)) {
+      split = true;
+      targets.add(resolve(dirname(link), readlinkSync(link)));
+    } else targets.add(realpathSync(link));
+  }
+  if (split || targets.size > 1) return { targets, split: true, detected: null };
+  const detected = detectRunningRelease(homePath);
+  split = Boolean(state.currentReleaseId && detected?.releaseId && state.currentReleaseId !== detected.releaseId);
+  return { targets, split, detected };
+}
+
+function hasStagedBaseline(entry) {
+  return typeof entry.stagedFromReleaseId === 'string' && entry.stagedFromReleaseId.trim() !== '';
+}
+
+function parseTime(value) {
+  if (typeof value === 'string' ? !value.trim() : !Number.isFinite(value)) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? time : null;
+}
+
+function parseReleaseTime(entry) {
+  return parseTime(entry.createdAt) ?? parseTime(entry.stagedAt);
+}
+
+function expiredRelease() {
+  return problem(409, '这个待更新版本已过期，不再适用于当前运行版本。请重新准备新版本。');
+}
+
+function isStagedReleaseActive(entry, current, { activeTx } = {}) {
+  if (!entry?.releaseId) return false;
+  // The links may already point at the candidate while the worker is verifying it.
+  if (entry.releaseId === applyTarget(activeTx)) return true;
+  if (current?.releaseId) {
+    if (entry.releaseId === current.releaseId) return false;
+    if (hasStagedBaseline(entry)) return entry.stagedFromReleaseId === current.releaseId;
+  }
+  // Older manifests have no baseline. Only retire them on positive evidence.
+  const appliedTime = parseTime(current?.appliedAt);
+  const stagedTime = parseReleaseTime(entry);
+  return appliedTime === null || stagedTime === null || stagedTime > appliedTime;
+}
+
+function activeStagedReleases(staged, current, { activeTx } = {}) {
+  return (Array.isArray(staged) ? staged : []).filter(entry => isStagedReleaseActive(entry, current, { activeTx }));
 }
 
 function saveTx(paths, tx) {
@@ -259,8 +318,10 @@ function complete(paths, tx, result) {
     const current = { ...tx.targetRelease, appliedAt: finishedAt };
     lastResult.activeReleaseId = current.releaseId;
     Object.assign(state, { previousReleaseId: previous.releaseId, previous, currentReleaseId: current.releaseId, current });
-    state.staged = state.staged.filter(entry => entry.releaseId !== current.releaseId);
+    state.staged = [];
     state.history.push({ ...current, ...lastResult, backupId: tx.backupId });
+  } else {
+    state.staged = activeStagedReleases(state.staged, tx.fromRelease ?? state.current);
   }
   if (result.needsRecovery) state.needsRecovery = true;
   // state.json is the commit point. If the worker dies between renames the next
@@ -308,7 +369,7 @@ function reconcile(paths) {
   });
 }
 
-function readRecords(homePath) {
+function readRecords(homePath, packageRoot) {
   const paths = resolveSelfUpdatePaths(homePath);
   let transaction = readJson(paths.transactionFile);
   let state = loadState(paths);
@@ -317,7 +378,9 @@ function readRecords(homePath) {
     state = loadState(paths);
   }
   if (state.recovery) state.needsRecovery = true;
-  return { state, transaction };
+  const current = resolveCurrentRelease(paths, state, detectRunningRelease(homePath, packageRoot));
+  const staged = activeStagedReleases(state.staged, current, { activeTx: transaction });
+  return { paths, state, transaction, current, staged };
 }
 
 function knownRelease(paths, state, id) {
@@ -337,25 +400,30 @@ function knownRelease(paths, state, id) {
   return { ...manifest, ...known, snapshotPath, isLegacyBaseline: false };
 }
 
+function resolveCurrentRelease(paths, state, detected) {
+  if (!detected) {
+    const id = state.currentReleaseId ?? state.current?.releaseId;
+    return knownRelease(paths, state, id) ?? (id ? { releaseId: id } : null);
+  }
+  const saved = state.current?.releaseId === detected.releaseId ? state.current : null;
+  // Reapplying a snapshot does not rewrite its immutable manifest.
+  return { ...saved, ...detected, appliedAt: saved?.appliedAt ?? detected.appliedAt ?? null };
+}
+
 export function readSelfUpdateState(homePath, { packageRoot } = {}) {
-  const { state, transaction } = readRecords(homePath);
-  const paths = resolveSelfUpdatePaths(homePath);
-  const detected = detectRunningRelease(homePath, packageRoot);
-  const current = detected ? { ...(detected.releaseId === state.currentReleaseId && state.current), ...detected,
-    appliedAt: detected.appliedAt ?? (state.current?.releaseId === detected.releaseId ? state.current.appliedAt : null) }
-    : knownRelease(paths, state, state.currentReleaseId);
+  const { paths, state, transaction, current, staged } = readRecords(homePath, packageRoot);
   return {
     available: true, current, previous: knownRelease(paths, state, state.previousReleaseId),
     needsRecovery: !!(state.needsRecovery || state.lastResult?.needsRecovery || stat(paths.restoreJournalFile)),
-    staged: state.staged, history: state.history, transaction, lastResult: state.lastResult,
+    // Registration prepends new choices. Wall clocks can move backwards.
+    staged, stagedOrder: 'registration', history: state.history, transaction, lastResult: state.lastResult,
   };
 }
 
 export function readSelfUpdateSummary(homePath, { packageRoot } = {}) {
-  const { state, transaction } = readRecords(homePath);
-  const currentReleaseId = detectRunningRelease(homePath, packageRoot)?.releaseId ?? state.currentReleaseId ?? null;
+  const { state, transaction, current, staged } = readRecords(homePath, packageRoot);
   return {
-    available: true, currentReleaseId, pendingCount: state.staged.length, needsRecovery: Boolean(state.needsRecovery),
+    available: true, currentReleaseId: current?.releaseId ?? null, pendingCount: staged.length, needsRecovery: Boolean(state.needsRecovery),
     activePhase: active(transaction) ? transaction.phase : null,
     activeTxId: active(transaction) ? transaction.id ?? transaction.txId : null,
     lastResult: state.lastResult?.dismissed ? null : state.lastResult,
@@ -365,14 +433,28 @@ export function readSelfUpdateSummary(homePath, { packageRoot } = {}) {
 export function registerStagedRelease(homePath, manifest) {
   requireId(manifest.releaseId);
   return withMetadata(homePath, paths => {
+    const tx = reconcile(paths);
+    const state = loadState(paths);
+    const { detected, split } = inspectReleaseLinks(homePath, paths, state);
+    if (split) {
+      throw problem(409, '正在确认切换后的版本，请等本次更新结束后再准备新版本。');
+    }
+    const current = resolveCurrentRelease(paths, state, detected);
+    if (manifest.releaseId === current?.releaseId) throw problem(409, '这个版本已经在使用。');
+    if (current?.releaseId && hasStagedBaseline(manifest) && manifest.stagedFromReleaseId !== current.releaseId) {
+      throw problem(409, '当前运行的版本已改变，请基于当前版本重新准备更新。');
+    }
+    if (!isStagedReleaseActive(manifest, current)) throw expiredRelease();
     if (manifest.snapshotPath !== join(paths.releasesDir, manifest.releaseId, 'snapshot') || manifest.isLegacyBaseline) {
       throw problem(400, '只能登记已检查的版本目录。');
     }
     checkRelease(homePath, manifest);
-    const state = loadState(paths);
-    const duplicate = state.staged.find(item => item.commit === manifest.commit && item.integritySha256 === manifest.integritySha256);
+    const target = applyTarget(tx);
+    const duplicate = state.staged.find(item => item?.releaseId && item.commit === manifest.commit &&
+      item.integritySha256 === manifest.integritySha256);
+    let reusable = false;
     if (duplicate) {
-      let reusable = duplicate.stagedFromReleaseId === manifest.stagedFromReleaseId &&
+      reusable = isStagedReleaseActive(duplicate, current) && duplicate.stagedFromReleaseId === manifest.stagedFromReleaseId &&
         duplicate.dependencyKey === manifest.dependencyKey &&
         // A copy staged against another updater must not hide that this one cannot switch to it.
         Boolean(duplicate.requiresUpdaterBootstrap) === Boolean(manifest.requiresUpdaterBootstrap) &&
@@ -383,11 +465,14 @@ export function registerStagedRelease(homePath, manifest) {
         try { checkRelease(homePath, knownRelease(paths, state, duplicate.releaseId)); }
         catch { reusable = false; }
       }
-      state.staged = state.staged.filter(item => item.releaseId !== duplicate.releaseId);
-      if (reusable) manifest = duplicate;
+      if (!reusable && duplicate.releaseId === target) {
+        throw problem(409, '正在切换到这个版本，请等待本次更新结束后再重新准备。');
+      }
     }
-    if (state.staged.some(item => item.releaseId === manifest.releaseId)) throw problem(409, '这个版本编号已经使用。');
-    state.staged.unshift(manifest);
+    if (reusable) manifest = duplicate;
+    else if (state.staged.some(item => item?.releaseId === manifest.releaseId)) throw problem(409, '这个版本编号已经使用。');
+    const preserved = target && target !== manifest.releaseId ? state.staged.filter(item => item?.releaseId === target) : [];
+    state.staged = [manifest, ...preserved];
     writeJsonAtomic(paths.stateFile, state);
     return manifest;
   });
@@ -430,15 +515,16 @@ export function createTransaction(homePath, {
       if (installed && state.current?.integritySha256 && installed.integritySha256 !== state.current.integritySha256) {
         throw problem(409, '当前版本的清单已经改变，请先检查原版本是否完整。');
       }
-      const fromRelease = installed
-        ? { ...(state.current?.releaseId === id && state.current), ...installed, appliedAt: state.current?.appliedAt ?? installed.appliedAt }
-        : knownRelease(paths, state, id);
+      const fromRelease = resolveCurrentRelease(paths, state, installed);
       targetReleaseId ??= action === 'rollback' ? state.previousReleaseId : undefined;
       requireId(targetReleaseId);
-      if (id === targetReleaseId) throw problem(409, '这个版本已经在使用。');
-      if (action === 'rollback' && state.previousReleaseId !== targetReleaseId) throw problem(409, '只能回到上一个版本。');
-      if (action === 'apply' && !state.staged.some(item => item.releaseId === targetReleaseId)) {
-        throw problem(404, '找不到已通过检查的待更新版本。');
+      if (action === 'apply') {
+        const stagedEntry = state.staged.find(item => item?.releaseId === targetReleaseId);
+        if (!stagedEntry) throw problem(404, '找不到已通过检查的待更新版本。');
+        if (!isStagedReleaseActive(stagedEntry, fromRelease)) throw expiredRelease();
+      } else {
+        if (id === targetReleaseId) throw problem(409, '这个版本已经在使用。');
+        if (state.previousReleaseId !== targetReleaseId) throw problem(409, '只能回到上一个版本。');
       }
       const targetRelease = knownRelease(paths, state, targetReleaseId);
       if (action === 'apply' && targetRelease?.isLegacyBaseline) throw problem(400, '请使用回退操作恢复原版本。');
@@ -2198,9 +2284,12 @@ function directories(dir, manifestName, dateField) {
       && (manifestName !== 'release-manifest.json' || !item.name.endsWith('-meta')))
     .map(item => {
       const path = join(dir, item.name);
+      // A failed stage can remove its directory after the scan.
+      const info = stat(path);
+      if (!info?.isDirectory()) return null;
       const manifest = readJson(join(path, manifestName));
-      return { id: item.name, path, time: Date.parse(manifest?.[dateField]) || stat(path).mtimeMs };
-    }).sort((a, b) => b.time - a.time || b.id.localeCompare(a.id));
+      return { id: item.name, path, time: Date.parse(manifest?.[dateField]) || info.mtimeMs };
+    }).filter(Boolean).sort((a, b) => b.time - a.time || b.id.localeCompare(a.id));
 }
 
 export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBackups = 5 } = {}) {
@@ -2208,17 +2297,29 @@ export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBac
   return withMetadata(homePath, paths => {
     const state = loadState(paths);
     const tx = readJson(paths.transactionFile);
+    // Between switching the links and committing state.json the worker may still
+    // restore the last confirmed release. Never retire its retryable choices.
+    const { detected, split, targets } = inspectReleaseLinks(homePath, paths, state);
+    const unsettled = split || active(tx) || state.needsRecovery || state.lastResult?.needsRecovery || state.recovery ||
+      stat(paths.restoreJournalFile);
+    const current = resolveCurrentRelease(paths, state, unsettled && state.currentReleaseId ? null : detected);
+    const validStaged = activeStagedReleases(state.staged, current, { activeTx: tx });
+    if (validStaged.length !== state.staged.length) {
+      state.staged = validStaged;
+      writeJsonAtomic(paths.stateFile, state);
+    }
     const releases = directories(localPath(homePath, paths.releasesDir), 'release-manifest.json', 'stagedAt');
-    const backups = directories(localPath(homePath, paths.backupsDir), 'backup-manifest.json', 'createdAt');
+    // A new backup can already be visible before the worker publishes its ID.
+    const backups = tx?.phase === 'backing_up' ? [] :
+      directories(localPath(homePath, paths.backupsDir), 'backup-manifest.json', 'createdAt');
     const protectedIds = new Set([
       state.currentReleaseId, state.previousReleaseId, state.current?.releaseId, state.previous?.releaseId,
-      tx?.targetReleaseId, tx?.fromReleaseId, ...state.staged.map(item => item.releaseId ?? item),
+      ...validStaged.map(item => item.releaseId),
     ]);
+    if (unsettled && tx) protectedIds.add(tx.targetReleaseId).add(tx.fromReleaseId);
     const protectedBackups = new Set([readJson(paths.restoreJournalFile)?.backupId, state.recovery?.backupId,
       state.previous?.backupId, state.current?.backupId, tx?.backupId, tx?.restoreBackupId]);
-    for (const link of [paths.currentLink, packageLink(homePath)]) {
-      if (existsSync(link)) protectedIds.add(basename(dirname(realpathSync(link))));
-    }
+    for (const target of targets) protectedIds.add(basename(dirname(target)));
     for (const release of releases.slice(0, keepReleases)) protectedIds.add(release.id);
     for (const { id, path } of releases) {
       if (defaultIsPidAlive(readJson(join(path, '.staging.json'))?.pid)) protectedIds.add(id);
@@ -2234,7 +2335,7 @@ export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBac
     }
     for (const { id, path } of releases) {
       if (protectedIds.has(id)) continue;
-      rmSync(path, { recursive: true });
+      rmSync(path, { recursive: true, force: true });
       rmSync(path + '-meta', { recursive: true, force: true });
     }
     for (const { id, path } of backups.slice(keepBackups)) {
@@ -2266,6 +2367,7 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
   };
   const record = changes => withMetadata(home, files => {
     const current = loadState(files);
+    if (changes.current) current.staged = activeStagedReleases(current.staged, changes.current);
     writeJsonAtomic(files.stateFile, { ...current, ...changes });
   });
   try {

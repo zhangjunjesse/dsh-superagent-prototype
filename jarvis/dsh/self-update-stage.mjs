@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -16,8 +16,8 @@ import { buildEnv, latestLaunchUrl, readLaunchConfig, redactTokens, startService
 import * as dependencyStore from './dependency-store.mjs';
 import {
   SELF_UPDATE_DIR_NAME, UPDATER_PROTECTED_FILES, computeDependencyHash, computeSnapshotIntegrity, detectRunningRelease,
-  registerStagedRelease, resolveNode24Executable, resolveRuntimePaths, resolveSelfUpdatePaths, verifyNode24Executable,
-  verifySnapshotIntegrity, writeJsonAtomic,
+  pruneOldReleasesAndBackups, registerStagedRelease, resolveNode24Executable, resolveRuntimePaths, resolveSelfUpdatePaths,
+  verifyNode24Executable, verifySnapshotIntegrity, writeJsonAtomic,
 } from './self-update.mjs';
 
 const packageHealth = fileURLToPath(new URL('../../scripts/rsi-package-health.mjs', import.meta.url));
@@ -594,11 +594,14 @@ export async function stageRelease({
   const releaseId = `rel-${Date.now()}-${metadata.commit.slice(0, 12)}-${randomUUID().slice(0, 8)}`;
   const releaseDir = join(releasesDir, releaseId), metaDir = releaseDir + '-meta';
   const snapshotPath = join(releaseDir, 'snapshot');
-  const marker = join(releaseDir, '.staging.json');
-  let keep = false;
-  mkdirSync(releaseDir);
+  const stagingInitDir = releaseDir + '.tmp';
+  let published = false, keep = false;
+  // Pruning ignores .tmp directories. Publish only once the live PID is visible.
+  mkdirSync(stagingInitDir);
   try {
-    writeJsonAtomic(marker, { pid: process.pid });
+    writeJsonAtomic(join(stagingInitDir, '.staging.json'), { pid: process.pid });
+    renameSync(stagingInitDir, releaseDir);
+    published = true;
     const { files, integritySha256, ...dependencies } = assembleSnapshot(sourceDir, snapshotPath, current, nodePath, { rootDir, releaseId });
     const protectedFiles = protectedChanges(snapshotPath, current, allowUpdaterSelfEdit);
     if (!isDeepStrictEqual(metadata.protectedChanges, protectedFiles) || dependencies.dependencyHash !== metadata.dependencyHash ||
@@ -644,8 +647,13 @@ export async function stageRelease({
     keep = staged.releaseId === releaseId;
     return staged;
   } finally {
-    if (keep) rmSync(marker, { force: true });
-    else {
+    if (!published) {
+      rmSync(stagingInitDir, { recursive: true, force: true });
+    } else if (keep) {
+      rmSync(join(releaseDir, '.staging.json'), { force: true });
+      try { pruneOldReleasesAndBackups(homePath); }
+      catch (error) { console.warn('新版本已准备好，清理旧版本时出错。', redactTokens(error.message)); }
+    } else {
       rmSync(releaseDir, { recursive: true, force: true });
       rmSync(metaDir, { recursive: true, force: true });
       dependencyStore.pruneDependencyStore(rootDir, new Set(), releaseId);

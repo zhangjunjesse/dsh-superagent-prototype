@@ -207,6 +207,202 @@ test('右侧菜单按待确认数量提醒，空闲不轮询，重新显示页�
   assert.match(banner.textContent, /服务已切换到新版本，刷新页面即可使用最新界面/);
 });
 
+test('详情里只有当前版本和基于其他版本准备的旧包时，清除提醒并显示空列表', async t => {
+  const { id, entry, dot, dialog, button } = await page(t, { staged: [
+    { ...candidate, stagedFromReleaseId: 'rel-1' }, { ...candidate, releaseId: current.releaseId },
+  ] });
+  assert.equal(id('self-update-menu-badge').textContent, '2');
+  entry.click();
+  await settle();
+  assert.equal(dialog().querySelector('.su-release'), null);
+  assert.doesNotMatch(dialog().textContent, /最新版本|可以直接升级/);
+  assert.match(dialog().textContent, /目前没有待确认的新版本/);
+  assert.equal(button('立即升级并重启'), undefined);
+  assert.equal(id('self-update-menu-badge').hidden, true);
+  assert.equal(dot.hidden, true);
+});
+
+test('缺少有效基线编号的旧记录保持可见，点击已被替换的版本后可以重新检查', async t => {
+  const { id, entry, dialog, server, detail, click, posts } = await page(t, {
+    staged: [{ ...candidate, stagedFromReleaseId: ' ' }],
+  });
+  entry.click();
+  await settle();
+  assert.equal(id('self-update-menu-badge').textContent, '1');
+  assert.ok(dialog().querySelector('.su-release'));
+  detail.staged = [{ ...candidate, releaseId: 'rel-4', title: '新准备的版本' }];
+  server.reject = 404;
+  await click('立即升级并重启');
+  assert.match(dialog().textContent, /找不到这个待更新版本/);
+  await click('重新检查');
+  assert.match(dialog().textContent, /新准备的版本/);
+  assert.equal(posts.length, 1);
+});
+
+test('创建时间早于或等于当前版本启用时间的首个候选仍可查看，但不标为最新版本', async t => {
+  for (const dates of [{ stagedAt: '2026-12-25T01:00:00Z' }, { createdAt: current.appliedAt }]) {
+    const { entry, dialog } = await page(t, { staged: [{ ...candidate, ...dates }] });
+    entry.click();
+    await settle();
+    assert.ok(dialog().querySelector('.su-release'));
+    assert.equal(dialog().querySelector('.su-latest'), null);
+    assert.doesNotMatch(dialog().textContent, /最新版本/);
+  }
+});
+
+test('旧服务返回的过期包能查看但不能升级，创建时间无效时仍检查准备时间', async t => {
+  for (const [createdAt, stagedAt, running] of [['', '2025-01-01', inactive], ['bad', current.appliedAt, busy],
+    [current.appliedAt, candidate.stagedAt, inactive]]) {
+    const { ui, dialog } = await page(t, { running, staged: [
+      { ...candidate, stagedFromReleaseId: ' ', createdAt, stagedAt },
+    ] });
+    await ui.open();
+    const card = dialog().querySelector('.su-release');
+    assert.match(card.textContent, /请重新检查可用版本/);
+    assert.doesNotMatch(card.textContent, /最新版本|立即升级|自动升级|立即暂停并升级/);
+    assert.doesNotMatch(dialog().textContent, /可以直接升级/);
+  }
+});
+
+test('启用时间有效时缺少日期不能标为最新，时间无效时按有效准备时间排序', async t => {
+  for (const createdAt of [undefined, '', 'bad', false]) {
+    const { ui, dialog } = await page(t, { staged: [{ ...candidate, createdAt, stagedAt: '' }] });
+    await ui.open();
+    assert.ok(dialog().querySelector('.su-release'));
+    assert.equal(dialog().querySelector('.su-latest'), null);
+    assert.doesNotMatch(dialog().textContent, /最新版本/);
+  }
+  const older = { ...candidate, releaseId: 'older', title: '较早的版本', stagedAt: '2025-01-01' };
+  for (const appliedAt of ['bad', null, current.appliedAt]) {
+    const { ui, dialog, detail } = await page(t, { staged: [older, { ...candidate, createdAt: 'bad' }] });
+    detail.current = { ...current, appliedAt };
+    await ui.open();
+    assert.equal(dialog().querySelector('.su-release h4').textContent, candidate.title);
+    assert.equal(dialog().querySelector('.su-latest h4').textContent, candidate.title);
+  }
+});
+
+test('取消等待后立刻刷新版本和提醒，时钟回拨时保留服务端登记顺序', async t => {
+  const { ui, dialog, click, detail, id, reads, posts } = await page(t, { running: busy });
+  await ui.open();
+  await click('等当前任务完成后自动升级');
+  const next = { ...candidate, releaseId: 'rel-4', title: '后准备的版本', createdAt: '2026-12-25T12:00:00Z' };
+  detail.stagedOrder = 'registration';
+  detail.staged = [next, candidate];
+  const before = reads.length;
+  await click('取消升级');
+  assert.deepEqual(reads.slice(before), ['self-update']);
+  assert.equal(id('self-update-menu-badge').textContent, '2');
+  assert.deepEqual([...dialog().querySelectorAll('.su-release h4')].map(node => node.textContent), [next.title, candidate.title]);
+  assert.equal(dialog().querySelector('.su-latest h4').textContent, next.title);
+  assert.equal(dialog().querySelectorAll('.su-latest').length, 1);
+  await click('等当前任务完成后自动升级');
+  assert.equal(posts.at(-1).body.releaseId, next.releaseId);
+});
+
+test('第一份详情还没返回就取消时，迟到的旧详情不能覆盖更新后的列表', async t => {
+  const transaction = { id: 'tx1', action: 'apply', mode: 'drain', phase: 'draining' };
+  const { entry, server, click, detail, dialog, id, posts } = await page(t, { transaction });
+  const old = Response.json(detail);
+  let sendOld;
+  server.read = () => new Promise(resolve => { sendOld = resolve; });
+  entry.click();
+  await settle();
+  delete server.read;
+  detail.staged = [{ ...candidate, title: '新登记的版本', releaseId: 'rel-4' }, candidate];
+  await click('取消升级');
+  sendOld(old);
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(id('self-update-menu-badge').textContent, '2');
+  assert.match(dialog().textContent, /新登记的版本/);
+  assert.doesNotMatch(dialog().textContent, /正在重启服务|取消升级/);
+});
+
+test('时钟回拨至启用前时明确基于当前版本的包仍可升级，较早登记的包也不能标为最新', async t => {
+  const next = { ...candidate, releaseId: 'rel-4', title: '后来登记', stagedFromReleaseId: current.releaseId, createdAt: '2025-01-01' };
+  const { ui, detail, dialog, button } = await page(t, { staged: [next, candidate] });
+  detail.stagedOrder = 'registration';
+  await ui.open();
+  assert.equal(dialog().querySelector('.su-release h4').textContent, next.title);
+  assert.equal(dialog().querySelector('.su-latest'), null);
+  assert.ok(button('立即升级并重启', dialog().querySelector('.su-release')));
+});
+
+test('连续切回页面时旧服务的摘要不会恢复已过滤的提醒，数量改变后正常更新', async t => {
+  const { w, d, id, dot, ui, dialog, advance, reads, detail } = await page(t, {
+    staged: [{ ...candidate, stagedFromReleaseId: 'rel-1' }], needsRecovery: false,
+  });
+  await ui.open();
+  dialog().querySelector('.su-close').click();
+  const revisit = async () => {
+    await advance(15_000);
+    d.dispatchEvent(new w.Event('visibilitychange'));
+    await settle();
+    assert.equal(reads.at(-1), 'state');
+  };
+  for (let i = 0; i < 2; i++) {
+    await revisit();
+    assert.ok(id('self-update-menu-badge').hidden && dot.hidden);
+  }
+  detail.staged = [candidate, { ...candidate, releaseId: 'rel-4' }];
+  await revisit();
+  assert.equal(id('self-update-menu-badge').textContent, '2');
+  detail.staged = [];
+  await revisit();
+  assert.ok(dot.hidden);
+  detail.staged = [candidate];
+  await revisit();
+  assert.equal(id('self-update-menu-badge').hidden, false);
+});
+
+test('恢复确认后再次读取同一份旧摘要，不再提示恢复也不重新显示已过滤的提醒', async t => {
+  const { ui, id, dot, detail, dialog, server, banner } = await page(t, {
+    staged: [{ ...candidate, stagedFromReleaseId: 'rel-1' }], needsRecovery: true,
+  });
+  detail.needsRecovery = true;
+  await ui.open();
+  dialog().querySelector('.su-close').click();
+  server.needsRecovery = false;
+  for (let i = 0; i < 2; i++) {
+    await ui.refreshSummary();
+    assert.ok(banner.hidden);
+    assert.ok(id('self-update-menu-badge').hidden && dot.hidden);
+  }
+});
+
+test('没有可从网页升级的版本时不提示可以直接升级', async t => {
+  const incomplete = [
+    { typecheck: 'unavailable' }, { build: false }, { plainLanguage: 'failed' },
+    { smoke: { status: 'skipped' } }, { smoke: 'pending' },
+    { packageHealth: 'failed' }, { chrome: 'failed' }, { liveCompatibility: { status: 'failed' } },
+    { runningUpdater: false }, { chrome: 'skipped', smoke: 'skipped' },
+  ].map(checks => ({ checks: { ...candidate.checks, ...checks } }));
+  for (const change of [{ requiresUpdaterBootstrap: true }, ...incomplete]) {
+    const { ui, dialog, button } = await page(t, { staged: [{ ...candidate, ...change }] });
+    await ui.open();
+    assert.match(dialog().textContent, /当前没有正在执行的任务/);
+    assert.doesNotMatch(dialog().textContent, /可以直接升级/);
+    assert.equal(button('立即升级并重启'), undefined);
+  }
+});
+
+for (const [name, status] of [
+  ['chrome', 'skipped'], ['chrome', 'unavailable'], ['liveCompatibility', 'skipped'],
+  ['runningUpdater', 'skipped'], ['packageHealth', 'pending'],
+]) {
+  test(`可选检查 ${name} 为 ${status} 时仍可从网页直接升级`, async t => {
+    const checks = { ...candidate.checks, [name]: status };
+    const { ui, dialog, click, posts } = await page(t, { staged: [{ ...candidate, checks }] });
+    await ui.open();
+    assert.match(dialog().textContent, /当前没有正在执行的任务，可以直接升级/);
+    await click('立即升级并重启');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].route, 'self-update/apply');
+    assert.deepEqual(posts[0].body, { releaseId: candidate.releaseId, mode: 'immediate', confirmBusy: false });
+  });
+}
+
 test('只能用新版命令切换的版本不显示升级按钮，误点时显示原因而不是笼统提示', async t => {
   const blocked = { ...candidate, requiresUpdaterBootstrap: true, checks: { ...candidate.checks, runningUpdater: false } };
   const { entry, dialog, button } = await page(t, { staged: [blocked] });

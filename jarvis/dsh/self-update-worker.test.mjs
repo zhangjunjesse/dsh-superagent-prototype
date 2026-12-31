@@ -137,6 +137,25 @@ function fixture(t, { customState = false } = {}) {
     getTx, state, data, queue, rollback, links, calls, signals, live, deps, run };
 }
 
+function addOldChoices(f, ...otherChoices) {
+  const state = readJson(f.paths.stateFile);
+  state.staged.push({ releaseId: 'obsolete', stagedFromReleaseId: 'past' }, ...otherChoices);
+  writeJsonAtomic(f.paths.stateFile, state);
+}
+
+test('completed apply and manual rollback retire all choices, even those prepared on the restored baseline', async t => {
+  const f = fixture(t);
+  const original = { releaseId: 'prepared-before-switch', stagedFromReleaseId: f.fromReleaseId };
+  addOldChoices(f, original);
+  assert.equal((await f.run(f.queue())).phase, 'completed');
+  assert.deepEqual(readJson(f.paths.stateFile).staged, []);
+  addOldChoices(f, original);
+  assert.equal((await f.run(f.rollback())).phase, 'completed');
+  assert.deepEqual(readJson(f.paths.stateFile).staged, []);
+  assert.equal(readSelfUpdateSummary(f.home).pendingCount, 0);
+  f.links(f.baseline);
+});
+
 test('apply waits for a fresh zero and confirmed root recovery, verifies both links and commits a restorable backup', async t => {
   const f = fixture(t);
   writeJsonAtomic(join(f.stateDir, 'root-runtime-intent.json'), { desiredRunning: true, confirmed: true });
@@ -367,12 +386,14 @@ for (const confirmBusy of [false, true, undefined]) {
 
 test('stop timeout preserves the old owner, files, and staged release and never escalates', async t => {
   const f = fixture(t);
+  addOldChoices(f);
   const result = await f.run(f.queue(), { stopService: async () => { throw new Error('stop timeout'); } });
   assert.equal(result.phase, 'failed');
   assert.equal(f.state().lastResult.error, 'stop timeout');
   assert.equal(f.state().lastResult.failedPhase, 'stopping');
   assert.equal(f.state().lastResult.needsRecovery, false);
   assert.equal(f.state().staged.length, 1);
+  assert.deepEqual(readJson(f.paths.stateFile).staged.map(item => item.releaseId), [f.targetReleaseId]);
   assert.equal(f.live.has(readJson(f.runtimeFile).pid), true);
   assert.equal(result.backupId, undefined);
   assert.deepEqual(f.signals, []);
@@ -845,6 +866,7 @@ test('a failure during link replacement is compensated before the old service re
 
 test('a candidate startup timeout kills only the captured child, restores SQLite and the old service, and redacts logs', async t => {
   const f = fixture(t);
+  addOldChoices(f);
   const result = await f.run(f.queue(), {
     startService: async (home, opts) => {
       if (f.getTx().phase === 'rolling_back') {
@@ -868,6 +890,8 @@ test('a candidate startup timeout kills only the captured child, restores SQLite
   const { lastResult, history, staged } = f.state();
   assert.deepEqual(history, []);
   assert.equal(staged.length, 1);
+  assert.equal(staged[0].releaseId, f.targetReleaseId);
+  assert.deepEqual(readJson(f.paths.stateFile).staged, staged);
   assert.equal(lastResult.status, 'rolled_back');
   assert.equal(lastResult.failedPhase, 'starting');
   assert.equal(lastResult.restoredReleaseId, f.fromReleaseId);
