@@ -151,24 +151,31 @@ export async function verifyService(home, release, started, expectRoot, deps = {
     paths = resolveRuntimePaths(home), isPidAlive = defaultIsPidAlive, fetchImpl = globalThis.fetch,
     expectedChildren = [], recovering = false,
     verifyTimeoutMs = 60_000, releaseTimeoutMs = deps.verifyTimeoutMs !== undefined ? Math.min(30_000, verifyTimeoutMs) : 180_000,
+    probeTimeoutMs = 5_000,
     minSoakMs = 10_000, pollMs = 300, delay: sleep = delay, now = () => performance.now(),
   } = deps;
   const { pid } = started;
   const base = `http://127.0.0.1:${readLaunchConfig(home).port}/jarvis/`;
-  let deadline = now() + verifyTimeoutMs, releasing = false;
+  const managedRecovery = !beginRelease && !release.isLegacyBaseline;
+  const effectiveVerifyTimeoutMs = managedRecovery && deps.verifyTimeoutMs === undefined ? releaseTimeoutMs : verifyTimeoutMs;
+  let deadline = now() + effectiveVerifyTimeoutMs, releasing = false;
   const get = async path => {
     let response;
+    const signal = AbortSignal.timeout(Math.max(1, Math.min(probeTimeoutMs, Math.ceil(deadline - now()))));
     try {
-      response = await fetchImpl(base + path, {
-        redirect: 'error', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, Math.ceil(deadline - now())))),
-      });
+      response = await fetchImpl(base + path, { redirect: 'error', signal });
       // Recovery errors can arrive as HTTP 503. Preserve the body for the
       // hard failure check, but only HTTP 200 can count as a healthy sample.
       if (path) return { ok: response.status === 200, health: await response.json() };
-      if (response.status !== 200) return;
+      if (response.status !== 200) return false;
       return /^text\/html(?:;|$)/i.test(response.headers.get('content-type')) && /<html(?:\s|>)/i.test(await response.text());
-    } catch {
-      // A transient request error may clear before the verification deadline.
+    } catch (error) {
+      // Non-200 HTTP headers are already definitive failures even if the body stalls.
+      if (response && response.status !== 200) return path ? { ok: false } : false;
+      // Distinguish client-side probe timeouts from connection drops or external aborts.
+      if (error?.name === 'TimeoutError' || (error?.name === 'AbortError' && signal.aborted)) {
+        return path ? { transientTimeout: true } : 'timeout';
+      }
     } finally {
       await response?.body?.cancel?.().catch(() => {});
     }
@@ -176,12 +183,11 @@ export async function verifyService(home, release, started, expectRoot, deps = {
   const checkPid = () => {
     if (!Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) throw new Error('服务启动后意外退出。');
   };
-  const managedRecovery = !beginRelease && !release.isLegacyBaseline;
-  let reason, firstHealthyAt, healthySamples = 0, expectsReady = false;
+  let reason, firstHealthyAt, healthySamples = 0, expectsReady = false, soakTimeouts = 0;
   const owner = readJson(join(home, 'runtime.json'));
   do {
     checkPid();
-    const { ok, health } = await get('api/health') ?? {};
+    const { ok, health, transientTimeout } = await get('api/health') ?? {};
     if (health?.verificationState === 'failed' || health?.needsRecovery === true) {
       throw new Error('服务未能恢复正常运行，请检查启动日志。');
     }
@@ -189,6 +195,7 @@ export async function verifyService(home, release, started, expectRoot, deps = {
     // pending handover, only an explicit ready can finish operator recovery.
     if (managedRecovery && health?.verificationState !== undefined) expectsReady = true;
     reason = '服务没有正常响应';
+    let pageTimedOut = false;
     if (ok && health?.ready === true) {
       if (health.releaseId !== release.releaseId && (!release.isLegacyBaseline || health.releaseId != null)) {
         throw new Error('服务报告的版本与所选版本不一致。');
@@ -202,14 +209,22 @@ export async function verifyService(home, release, started, expectRoot, deps = {
       }
       if ((expectsReady || (releasing && health.verificationState !== undefined)) && health.verificationState !== 'ready') {
         reason = '服务还没有恢复正常运行';
-      } else if (!await get('')) reason = '无法打开贾维斯页面';
-      else if ((expectRoot || wantsRoot(home, paths)) && !rootRunning(paths, pid, runtime?.startedAt, releasing || managedRecovery)) reason = '集团没有恢复运行';
-      // The held process may only start root. Child startup happens during
-      // release. Legacy recovery without a handover still needs the same proof.
-      else if (releasing || !beginRelease || (recovering &&
-          (health.verificationState === undefined || health.verificationState === 'ready'))) {
-        reason = childReadiness(paths, expectedChildren, pid, runtime?.startedAt ?? started.startedAt, isPidAlive);
-      } else reason = null;
+      } else {
+        const page = await get('');
+        if (page === 'timeout') {
+          pageTimedOut = true;
+          reason = '无法打开贾维斯页面';
+        } else if (!page) {
+          reason = '无法打开贾维斯页面';
+        } else if ((expectRoot || wantsRoot(home, paths)) && !rootRunning(paths, pid, runtime?.startedAt, releasing || managedRecovery)) {
+          reason = '集团没有恢复运行';
+        // The held process may only start root. Child startup happens during
+        // release. Legacy recovery without a handover still needs the same proof.
+        } else if (releasing || !beginRelease || (recovering &&
+            (health.verificationState === undefined || health.verificationState === 'ready'))) {
+          reason = childReadiness(paths, expectedChildren, pid, runtime?.startedAt ?? started.startedAt, isPidAlive);
+        } else reason = null;
+      }
     }
     checkPid();
     const sampledAt = now();
@@ -225,6 +240,13 @@ export async function verifyService(home, release, started, expectRoot, deps = {
         releasing = true;
         deadline = now() + releaseTimeoutMs;
         continue;
+      }
+    } else if (transientTimeout || pageTimedOut) {
+      if (healthySamples > 0) {
+        soakTimeouts++;
+        if (soakTimeouts >= 2) throw new Error(`服务启动后未能持续运行，${reason}。`);
+        // Measure uninterrupted soak from the next healthy sample.
+        firstHealthyAt = undefined;
       }
     } else if (healthySamples) {
       throw new Error(`服务启动后未能持续运行，${reason}。`);
