@@ -14,7 +14,7 @@ import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { lockSync } from 'proper-lockfile';
 import { pruneDependencyStore, verifyDependencyLease } from './dependency-store.mjs';
 import {
-  acquireLock, defaultIsPidAlive, inspectState, psField, redactTokens, resolveNode24Executable,
+  acquireLock, defaultIsPidAlive, inspectState, psField, readLaunchConfig, redactTokens, resolveNode24Executable,
   startSecond, startService, stopService, verifyNode24Executable,
 } from './macos-control.mjs';
 
@@ -24,6 +24,7 @@ export const SELF_UPDATE_DIR_NAME = 'self-update';
 export const UPDATER_PROTECTED_FILES = Object.freeze([
   'jarvis/dsh/dependency-store.mjs', 'jarvis/dsh/server-log-filter.mjs',
   'jarvis/dsh/model-discovery.mjs', 'jarvis/operation-logs/redact.mjs', 'jarvis/vault.mjs',
+  'jarvis/process-runtime/delegation-activity.mjs',
   'jarvis/dsh/self-update.mjs', 'jarvis/dsh/self-update-stage.mjs', 'jarvis/dsh/self-update-worker.mjs',
   'jarvis/dsh/self-update-service.mjs', 'jarvis/dsh/macos-control.mjs', 'jarvis/dsh/launch-local.mjs',
   'jarvis/dsh/setup-local.mjs', 'jarvis/dsh/local-shutdown.mjs', 'scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs',
@@ -674,6 +675,14 @@ export function resolveRuntimePaths(homePath, configHome = homePath) {
     ...(externalHubInProfile(home, { stateDir, rootDir }, hub) && { externalHubDir: checkedDir(home, hub) }),
     ...(gateway && { gatewayStateDir: checkedDir(home, gateway.stateDir) }),
     ...(config.workspace && { workspace: config.workspace }) };
+}
+
+export function autoWakeChildrenEnabled(homePath) {
+  const home = resolve(homePath);
+  const launch = readJson(localPath(home, 'launch.json'), {});
+  const profile = validateProfile(launch.profile ?? 'jarvis');
+  const { jarvis: config = {} } = profileConfig(home, profile, launch);
+  return config.systemManagement !== false && config.systemManagement?.autoWakeChildren !== false;
 }
 
 export function sameRuntimePaths(a, b, { legacyBackup = false } = {}) {
@@ -2241,7 +2250,7 @@ export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBac
 export async function recoverInterruptedUpdate(homePath, deps = {}) {
   const home = resolve(homePath);
   const paths = resolveSelfUpdatePaths(home);
-  const { verifyService, wantsRoot } = await import('./self-update-worker.mjs');
+  const { restorableExpectedChildren, verifyService, wantsRoot } = await import('./self-update-worker.mjs');
   const { inspectState: inspect = inspectState, startService: start = startService,
     stopService: stop = stopService, isPidAlive = defaultIsPidAlive, keepCurrentData = false } = deps;
   if (typeof keepCurrentData !== 'boolean') throw problem(400, '恢复参数不正确。');
@@ -2315,6 +2324,24 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
         throw problem(409, '仅当更新因备份后存在新记录而暂停且未开始覆盖恢复时，才允许保留当前数据恢复。');
       }
     }
+    let needsRestart = !release.isLegacyBaseline &&
+      (state.needsRecovery === true || state.lastResult?.needsRecovery === true ||
+        (interrupted && tx.result?.needsRecovery === true));
+    let preHealth = null;
+    if (!release.isLegacyBaseline && !needsRestart) {
+      // Probe before setting state.needsRecovery = true so a healthy running host
+      // is not mistaken for an in-memory releaseFailed instance.
+      const probeFetch = deps.fetchImpl ?? globalThis.fetch;
+      let res;
+      try {
+        const port = readLaunchConfig(home).port;
+        res = await probeFetch(`http://127.0.0.1:${port}/jarvis/api/health`, {
+          redirect: 'error', signal: AbortSignal.timeout(3_000),
+        });
+        preHealth = await res.json().catch(() => null);
+      } catch { /* Fall through to inspectState / verifyService. */ }
+      finally { await res?.body?.cancel?.().catch(() => {}); }
+    }
     const recovery = { releaseId, txId: tx?.id, backupId, dataRestored, startedAt: now(), trackedPids: prior?.trackedPids ?? [],
       workspaceDirs: [...new Set([...(journal?.workspaceDirs ?? []), ...(prior?.workspaceDirs ?? []),
         ...(interrupted && tx.workspaceDirs || [])])] };
@@ -2351,7 +2378,12 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     let trackedPids = mergeRuntimeWriters(recovery.trackedPids, interrupted ? tx.trackedPids ?? [] : [],
       interrupted && tx.candidatePid ? [{ pid: tx.candidatePid, role: 'host' }] : []);
     const additionalPids = changed ? collectRuntimeWriterPids(home, current, deps) : [];
-    if (owner.status === 'running' && (split || (backupId && !dataRestored))) {
+    if (owner.status === 'running' && !release.isLegacyBaseline && !split && !(backupId && !dataRestored) && !needsRestart
+        && Number.isSafeInteger(owner.pid) && owner.pid > 0 && preHealth?.pid === owner.pid
+        && (preHealth?.verificationState === 'failed' || preHealth?.needsRecovery === true)) {
+      needsRestart = true;
+    }
+    if (owner.status === 'running' && (split || (backupId && !dataRestored) || needsRestart)) {
       if (!owner.pid || readJson(join(home, 'runtime.json'))?.pid !== owner.pid) throw writerError('无法确认正在运行的服务身份。');
       trackedPids = mergeRuntimeWriters(trackedPids, collectRuntimeWriterPids(home, runtimePaths, deps));
       recovery.trackedPids = mergeRuntimeWriters(trackedPids, additionalPids);
@@ -2387,6 +2419,7 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       checkDatabases(layout, layout.list());
     }
     const expectRoot = wantsRoot(home, runtimePaths);
+    const expectedChildren = interrupted ? restorableExpectedChildren(home, runtimePaths, tx.expectedChildren) : [];
     assertOwner();
     if (owner.status === 'stopped') {
       owner = await start(home, {
@@ -2416,8 +2449,7 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       // the temporary failure flag set by this inspection.
       record({ needsRecovery: undefined });
     }
-    await verifyService(home, release, owner, expectRoot, { ...deps, paths: runtimePaths,
-      expectedChildren: interrupted ? tx.expectedChildren : [] });
+    await verifyService(home, release, owner, expectRoot, { ...deps, paths: runtimePaths, expectedChildren });
     assertOwner();
     if (!matches() || stat(paths.restoreJournalFile) || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) {
       throw writerError('恢复期间版本或数据记录发生变化，请重新核对。');

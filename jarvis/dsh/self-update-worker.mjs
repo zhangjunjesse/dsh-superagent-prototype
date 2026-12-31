@@ -1,17 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { COPY_SEED_FAILED_FILE } from '../../lib/process-runtime.js';
+import { hasRecoverableWork, selectRestorableChildren } from '../process-runtime/delegation-activity.mjs';
 import { verifyDependencyLease } from './dependency-store.mjs';
 import {
   acquireLock, defaultIsPidAlive, defaultProbePort, inspectState, readLaunchConfig, redactTokens, startService, stopService,
 } from './macos-control.mjs';
 import {
-  acquireUpdateLock, assertHubOwnership, atomicSwitchReleaseLink, clearDrainProbe, collectRuntimeWriterPids, createPrecisionBackup, finishTransaction,
-  mergeRuntimeWriters, mutateTransaction, pruneOldReleasesAndBackups, readJson, resolveNode24Executable, resolveSelfUpdatePaths,
-  resolveRuntimePaths, restorePrecisionBackup, sameRuntimePaths, switchWithBackupCheck, verifyPrecisionBackup,
-  verifySnapshotIntegrity, waitForRuntimeWriters, workspaceDirectories,
+  acquireUpdateLock, assertHubOwnership, atomicSwitchReleaseLink, autoWakeChildrenEnabled, clearDrainProbe, collectRuntimeWriterPids,
+  createPrecisionBackup, finishTransaction, mergeRuntimeWriters, mutateTransaction, pruneOldReleasesAndBackups, readJson,
+  resolveNode24Executable, resolveSelfUpdatePaths, resolveRuntimePaths, restorePrecisionBackup, sameRuntimePaths,
+  switchWithBackupCheck, verifyPrecisionBackup, verifySnapshotIntegrity, waitForRuntimeWriters, workspaceDirectories,
 } from './self-update.mjs';
 
 const describe = error => redactTokens(error?.message ?? String(error));
@@ -80,8 +82,61 @@ function idleProbe(home, paths, tx, ops) {
 }
 
 export function wantsRoot(home, paths = resolveRuntimePaths(home)) {
-  const intent = readJson(join(paths.rootDir, 'root-runtime-intent.json'));
-  return intent?.desiredRunning === true && intent.confirmed === true;
+  const file = safeRegularFile(paths.rootDir, ['root-runtime-intent.json']);
+  if (file.kind !== 'file') return false;
+  try {
+    const intent = JSON.parse(readFileSync(file.path, 'utf8'));
+    return intent?.desiredRunning === true && intent.confirmed === true
+      && (intent.version === undefined || intent.version === 1)
+      && (intent.instanceId === undefined || intent.instanceId === 'root')
+      && (intent.at === undefined || (typeof intent.at === 'string' && Number.isFinite(Date.parse(intent.at))));
+  } catch {
+    return false;
+  }
+}
+
+function validRootRuntimeIntent(paths) {
+  const file = safeRegularFile(paths.rootDir, ['root-runtime-intent.json']);
+  if (file.kind !== 'file') return false;
+  try {
+    const intent = JSON.parse(readFileSync(file.path, 'utf8'));
+    return intent?.version === 1 && intent.instanceId === 'root' && intent.desiredRunning === true
+      && intent.confirmed === true && typeof intent.at === 'string' && Number.isFinite(Date.parse(intent.at));
+  } catch {
+    return false;
+  }
+}
+
+function safeRegularFile(root, segments) {
+  let dir = root;
+  for (let i = 0; i < segments.length; i++) {
+    dir = join(dir, segments[i]);
+    const entry = lstatSync(dir, { throwIfNoEntry: false });
+    if (i < segments.length - 1) {
+      if (!entry) return { kind: 'missing' };
+      if (entry.isSymbolicLink() || !entry.isDirectory()) return { kind: 'unsafe' };
+    } else {
+      if (!entry) return { kind: 'missing' };
+      if (entry.isSymbolicLink() || !entry.isFile()) return { kind: 'unsafe' };
+      return { kind: 'file', path: dir };
+    }
+  }
+  return { kind: 'unsafe' };
+}
+
+function safeStateDir(rootDir, id) {
+  if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(id)) return null;
+  let dir = rootDir;
+  for (const seg of ['instances', id, 'state']) {
+    dir = join(dir, seg);
+    const entry = lstatSync(dir, { throwIfNoEntry: false });
+    if (entry && (entry.isSymbolicLink() || !entry.isDirectory())) return null;
+  }
+  return dir;
+}
+
+function hasCopySeedFailed(stateDir) {
+  return lstatSync(join(stateDir, COPY_SEED_FAILED_FILE), { throwIfNoEntry: false }) !== undefined;
 }
 
 function rootRunning(paths, pid, startedAt, releasing) {
@@ -120,6 +175,118 @@ function runningChildren(paths, owner) {
   }
   if (managed && (ids.size !== config.nodes.length || config.nodes.some(node => !ids.has(node.id)))) throw invalid();
   return running.sort();
+}
+
+export function restorableExpectedChildren(home, paths, candidateIds) {
+  if (!Array.isArray(candidateIds) || !candidateIds.length) return [];
+  const candidates = [...new Set(candidateIds.filter(id => typeof id === 'string' && id !== 'root' && /^[a-z][a-z0-9-]{0,47}$/.test(id)))].sort();
+  if (!candidates.length) return [];
+  const configEntry = safeRegularFile(paths.rootDir, ['system-config.json']);
+  if (configEntry.kind === 'missing') return candidates;
+  if (configEntry.kind === 'unsafe') throw new Error('无法确认组织配置，请检查运行记录。');
+  let config;
+  try {
+    config = JSON.parse(readFileSync(configEntry.path, 'utf8'));
+  } catch {
+    throw new Error('无法确认组织配置，请检查运行记录。');
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config) || !Array.isArray(config.nodes) || !config.nodes.length) {
+    throw new Error('无法确认组织配置，请检查运行记录。');
+  }
+  const nodes = config.nodes.filter(node => node && typeof node.id === 'string' && /^[a-z][a-z0-9-]{0,47}$/.test(node.id));
+  const nodeIds = new Set(nodes.map(node => node.id));
+  let procRows = [], damagedSnapshot = false;
+  const processesEntry = safeRegularFile(paths.rootDir, ['processes.json']);
+  if (processesEntry.kind === 'unsafe') damagedSnapshot = true;
+  else if (processesEntry.kind === 'file') {
+    try {
+      const previous = JSON.parse(readFileSync(processesEntry.path, 'utf8'));
+      if (!Array.isArray(previous?.instances) || previous.instances.some(row => typeof row?.instanceId !== 'string')) {
+        throw new Error('Invalid process status snapshot');
+      }
+      procRows = previous.instances;
+    } catch {
+      damagedSnapshot = true;
+    }
+  }
+  const prevById = new Map();
+  for (const row of procRows) {
+    if (row && !prevById.has(row.instanceId)) prevById.set(row.instanceId, row);
+  }
+  const isExplicitlyStopped = id => {
+    if (id === 'root') return prevById.get('root')?.explicitlyStopped === true;
+    const dir = safeStateDir(paths.rootDir, id);
+    if (!dir) return true;
+    const entry = safeRegularFile(dir, ['child-runtime-intent.json']);
+    if (entry.kind === 'missing') return prevById.get(id)?.explicitlyStopped === true || damagedSnapshot;
+    if (entry.kind === 'unsafe') return true;
+    try {
+      const record = JSON.parse(readFileSync(entry.path, 'utf8'));
+      if (record?.version !== 1 || record.instanceId !== id || typeof record.explicitlyStopped !== 'boolean') return true;
+      return record.explicitlyStopped;
+    } catch {
+      return true;
+    }
+  };
+  const activeCaps = (Array.isArray(config.capabilityApplications) ? config.capabilityApplications : [])
+    .filter(item => item && typeof item === 'object' && !['applied', 'cancelled'].includes(item.state));
+  const activeAffected = new Set(activeCaps.flatMap(item => Array.isArray(item.affected) ? item.affected : []));
+  const expected = new Set();
+  for (const cap of activeCaps) {
+    if (cap.state === 'failed' || !['waiting', 'stopping', 'cancelling', 'committed', 'releasing'].includes(cap.stage)) continue;
+    for (const id of Array.isArray(cap.desiredRunning) ? cap.desiredRunning : []) {
+      if (id !== 'root' && nodeIds.has(id) && !isExplicitlyStopped(id)) expected.add(id);
+    }
+  }
+  if (nodeIds.has('root') && validRootRuntimeIntent(paths) && !activeAffected.has('root') && autoWakeChildrenEnabled(home)) {
+    const hasWork = id => {
+      const dir = safeStateDir(paths.rootDir, id);
+      if (!dir || hasCopySeedFailed(dir)) return false;
+      const dbEntry = safeRegularFile(dir, ['orchestrator.sqlite']);
+      if (dbEntry.kind !== 'file') return false;
+      try {
+        return hasRecoverableWork(dir, undefined, { timeoutMs: 200, throwOnError: true });
+      } catch (error) {
+        const baseCode = error?.errcode != null ? error.errcode & 0xff : null;
+        if (baseCode === 5 || baseCode === 6 ||
+            (error?.errcode == null && error?.code === 'ERR_SQLITE_ERROR' && /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(error?.message))) {
+          return true;
+        }
+        return false;
+      }
+    };
+    const isBlocked = id => {
+      if (activeAffected.has(id)) return true;
+      const dir = safeStateDir(paths.rootDir, id);
+      return !dir || hasCopySeedFailed(dir);
+    };
+    for (const id of selectRestorableChildren({ nodes, isExplicitlyStopped, hasWork, isBlocked })) {
+      expected.add(id);
+    }
+  }
+  for (const id of candidates) {
+    if (!nodeIds.has(id)) continue;
+    const dir = safeStateDir(paths.rootDir, id);
+    if (!dir) continue;
+    const entry = safeRegularFile(dir, ['restart-intent.json']);
+    if (entry.kind === 'missing') continue;
+    if (entry.kind === 'unsafe') {
+      expected.add(id);
+      continue;
+    }
+    try {
+      const intent = JSON.parse(readFileSync(entry.path, 'utf8'));
+      const valid = intent?.version === 1 && intent.instanceId === id && intent.desiredRunning === true
+        && typeof intent.configHash === 'string' && /^[a-f0-9]{64}$/.test(intent.configHash)
+        && ['requested', 'restarting', 'failed', 'complete', 'cancelled'].includes(intent.phase);
+      if (!valid || (['requested', 'restarting'].includes(intent.phase) && !isExplicitlyStopped(id))) {
+        expected.add(id);
+      }
+    } catch {
+      expected.add(id);
+    }
+  }
+  return candidates.filter(id => expected.has(id));
 }
 
 function childReadiness(paths, ids, pid, startedAt, isPidAlive) {
@@ -183,7 +350,7 @@ export async function verifyService(home, release, started, expectRoot, deps = {
   const checkPid = () => {
     if (!Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) throw new Error('服务启动后意外退出。');
   };
-  let reason, firstHealthyAt, healthySamples = 0, expectsReady = false, soakTimeouts = 0;
+  let reason, lastBlockerReason, timedOutLast = false, firstHealthyAt, healthySamples = 0, expectsReady = false, soakTimeouts = 0;
   const owner = readJson(join(home, 'runtime.json'));
   do {
     checkPid();
@@ -229,8 +396,19 @@ export async function verifyService(home, release, started, expectRoot, deps = {
     checkPid();
     const sampledAt = now();
     if (releasing) {
-      if (!reason && sampledAt <= deadline) return;
+      if (!reason) {
+        if (sampledAt <= deadline) return;
+        lastBlockerReason = undefined;
+        timedOutLast = false;
+      } else if (transientTimeout || pageTimedOut) {
+        timedOutLast = true;
+      } else {
+        lastBlockerReason = reason;
+        timedOutLast = false;
+      }
     } else if (!reason) {
+      lastBlockerReason = undefined;
+      timedOutLast = false;
       firstHealthyAt ??= sampledAt;
       healthySamples++;
       if (healthySamples >= 3 && sampledAt - firstHealthyAt >= minSoakMs && sampledAt <= deadline) {
@@ -238,10 +416,14 @@ export async function verifyService(home, release, started, expectRoot, deps = {
         // separate acknowledgement from the very same process before commit.
         if (!beginRelease?.(health)) return;
         releasing = true;
+        reason = undefined;
+        lastBlockerReason = undefined;
+        timedOutLast = false;
         deadline = now() + releaseTimeoutMs;
         continue;
       }
     } else if (transientTimeout || pageTimedOut) {
+      timedOutLast = true;
       if (healthySamples > 0) {
         soakTimeouts++;
         if (soakTimeouts >= 2) throw new Error(`服务启动后未能持续运行，${reason}。`);
@@ -250,10 +432,14 @@ export async function verifyService(home, release, started, expectRoot, deps = {
       }
     } else if (healthySamples) {
       throw new Error(`服务启动后未能持续运行，${reason}。`);
+    } else {
+      lastBlockerReason = reason;
+      timedOutLast = false;
     }
     await sleep(Math.min(pollMs, Math.max(0, deadline - sampledAt)));
   } while (now() < deadline);
-  throw new Error(`验证超时，${reason || '未能确认服务持续运行'}。`);
+  const finalReason = (timedOutLast && lastBlockerReason) || reason || '未能确认服务持续运行';
+  throw new Error(`验证超时，${finalReason}。`);
 }
 
 async function terminateCandidate(child, ops) {
@@ -356,6 +542,7 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
   const launch = async (release, recovering = false) => {
     requireSamePaths();
     const expectRoot = wantsRoot(home, runtimePaths);
+    const expectedChildren = restorableExpectedChildren(home, runtimePaths, tx.expectedChildren);
     verifyLinks(home, profile, release, !switching);
     lockLauncher();
     const started = await ops.startService(home, {
@@ -374,7 +561,7 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
     }
     if (!recovering) change('verifying', { candidatePid: started.pid });
     await verifyService(home, release, started, expectRoot, {
-      ...ops, paths: runtimePaths, expectedChildren: tx.expectedChildren, recovering,
+      ...ops, paths: runtimePaths, expectedChildren, recovering,
     }, health => {
       // During automatic rollback a managed original can be held just like
       // the candidate. Older services have no release handshake to perform.

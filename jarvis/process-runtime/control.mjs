@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { hasRecoverableWork } from './delegation-activity.mjs';
+import { hasRecoverableWork, selectRestorableChildren } from './delegation-activity.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { WORKSPACE_MARKER, ensureWorkspaceBoundary } from './workspace-boundary.mjs';
 import { ProcessManager } from './manager.mjs';
@@ -371,26 +371,11 @@ export class SystemControl {
     if (this.closing || !node || !intent?.desiredRunning || !intent.confirmed || this.capabilities.affected('root')) return;
     if (this.autoWakeChildren && Array.isArray(this.nodes)) {
       const byId = new Map(this.nodes.map(item => [item.id, item]));
-      const toRestore = new Set();
-      for (const candidate of this.nodes) {
-        if (candidate.id === 'root' || this.manager.instances.get(candidate.id)?.explicitlyStopped || !this.hasInFlightWork(candidate.id)) continue;
-        let current = candidate;
-        const seen = new Set();
-        const chain = [];
-        let blockedByExplicitStop = false;
-        while (current && current.id !== 'root' && !seen.has(current.id)) {
-          seen.add(current.id);
-          if (this.manager.instances.get(current.id)?.explicitlyStopped) {
-            blockedByExplicitStop = true;
-            break;
-          }
-          chain.push(current.id);
-          current = current.parent ? byId.get(current.parent) : null;
-        }
-        if (!blockedByExplicitStop) {
-          for (const id of chain) toRestore.add(id);
-        }
-      }
+      const toRestore = selectRestorableChildren({
+        nodes: this.nodes,
+        isExplicitlyStopped: id => this.manager.instances.get(id)?.explicitlyStopped === true,
+        hasWork: id => this.hasInFlightWork(id),
+      });
       const depthOf = id => {
         let depth = 0, current = byId.get(id);
         const seen = new Set();
