@@ -16,7 +16,7 @@ import { lockSync } from 'proper-lockfile';
 import {
   acquireStorageLocks, acquireUpdateLock, atomicSwitchReleaseLink, cancelTransaction, clearDrainProbe, collectRuntimeWriterPids,
   computeDependencyHash, computeSnapshotIntegrity, createPrecisionBackup, createTransaction,
-  detectRunningRelease, dismissLastResult, mutateTransaction, pruneOldReleasesAndBackups,
+  detectRunningRelease, dismissLastResult, finishTransaction, mutateTransaction, pruneOldReleasesAndBackups,
   readJson, readScreenshotAsset, readSelfUpdateState, readSelfUpdateSummary, registerStagedRelease,
   recoverInterruptedUpdate, resolveNode24Executable, resolveRuntimePaths, resolveSelfUpdatePaths, restorePrecisionBackup, spawnUpdateWorker,
   updateTransactionMode, UPDATER_PROTECTED_FILES, verifyPrecisionBackup, verifySnapshotIntegrity, waitForRuntimeWriters, writeDrainProbe, writeJsonAtomic,
@@ -437,6 +437,251 @@ test('interrupted cancellation wins even if a live worker has not yet observed t
   } finally { unlock(); }
 });
 
+test('staging A, B, C retires earlier choices and rejects a reused number with different contents', t => {
+  const { home, args, stateFile } = installed(t);
+  const stage = id => registerStagedRelease(home, { ...release(home, id), stagedFromReleaseId: args.fromReleaseId });
+  stage('A');
+  stage('B');
+  const last = stage('C');
+  assert.deepEqual(readJson(stateFile).staged, [last]);
+  assert.equal(readSelfUpdateSummary(home).pendingCount, 1);
+  assert.throws(() => createTransaction(home, { targetReleaseId: 'B' }), { status: 404 });
+  assert.throws(() => registerStagedRelease(home, { ...last, commit: 'c'.repeat(40) }), { status: 409 });
+  assert.throws(() => registerStagedRelease(home, { ...last, requiresUpdaterBootstrap: true }), { status: 409 });
+  assert.deepEqual(readJson(stateFile).staged, [last]);
+});
+
+test('staging protects an in-flight apply through the link switch until completion retires both choices', t => {
+  const { home, args, stateFile } = installed(t);
+  const stage = id => registerStagedRelease(home, { ...release(home, id), stagedFromReleaseId: args.fromReleaseId });
+  const a = stage('A');
+  const tx = createTransaction(home, { targetReleaseId: 'A' });
+  const b = stage('B');
+  assert.deepEqual(readJson(stateFile).staged, [b, a]);
+  assert.equal(readSelfUpdateSummary(home).pendingCount, 2);
+  const other = release(home, 'copy');
+  put(other.snapshotPath, 'lib/index.js', 'A');
+  assert.throws(() => registerStagedRelease(home, { ...other, stagedFromReleaseId: args.fromReleaseId,
+    integritySha256: a.integritySha256, requiresUpdaterBootstrap: true }),
+    { status: 409, message: '正在切换到这个版本，请等待本次更新结束后再重新准备。' });
+  assert.deepEqual(readJson(stateFile).staged, [b, a]);
+  mutateTransaction(home, tx.id, next => ({ ...next, phase: 'verifying', workerPid: process.pid }));
+  atomicSwitchReleaseLink(home, a.snapshotPath);
+  assert.deepEqual(readSelfUpdateState(home).staged, [a]);
+  assert.equal(readSelfUpdateSummary(home).pendingCount, 1);
+  assert.throws(() => registerStagedRelease(home, { ...release(home, 'C'), stagedFromReleaseId: 'A' }),
+    { status: 409 });
+  pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+  // The new links are visible, but a failed health check could still bring the old baseline back.
+  assert.deepEqual(readJson(stateFile).staged, [b, a]);
+  assert.ok(existsSync(a.snapshotPath));
+  assert.ok(existsSync(b.snapshotPath));
+  finishTransaction(home, tx.id, { status: 'completed' });
+  assert.deepEqual(readJson(stateFile).staged, []);
+});
+
+test('pruning protects an unpublished backup and retryable choices until rollback, then frees a superseded target', t => {
+  const { home, args, candidate, legacy } = installed(t);
+  const tx = createTransaction(home, args);
+  const phase = phase => mutateTransaction(home, tx.id, next => ({ ...next, phase, workerPid: process.pid }));
+  phase('backing_up');
+  const backupId = 'backup-' + tx.id;
+  createPrecisionBackup(home, backupId, { fromReleaseId: tx.fromReleaseId });
+  const next = registerStagedRelease(home, { ...release(home, 'B'), stagedFromReleaseId: tx.fromReleaseId });
+  pruneOldReleasesAndBackups(home, { keepBackups: 0 });
+  assert.equal(verifyPrecisionBackup(home, backupId).fromReleaseId, tx.fromReleaseId);
+  phase('verifying');
+  atomicSwitchReleaseLink(home, candidate.snapshotPath);
+  pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+  atomicSwitchReleaseLink(home, legacy);
+  finishTransaction(home, tx.id, { status: 'rolled_back' });
+  assert.deepEqual(readSelfUpdateState(home).staged, [next, candidate]);
+  registerStagedRelease(home, next);
+  pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+  assert.equal(existsSync(candidate.snapshotPath), false);
+  assert.equal(createTransaction(home, { targetReleaseId: next.releaseId }).phase, 'queued');
+});
+
+function staleChoices(t) {
+  const home = workspace(t), paths = resolveSelfUpdatePaths(home);
+  const current = { ...release(home, 'installed'), appliedAt: '2026-12-30T00:00:00Z' };
+  atomicSwitchReleaseLink(home, current.snapshotPath);
+  const staged = [
+    { ...release(home, 'old-a'), stagedFromReleaseId: 'old', createdAt: '2027-01-01T00:00:00Z' },
+    { ...release(home, 'old-b'), stagedFromReleaseId: 'even-older' },
+    { ...release(home, 'legacy'), stagedAt: current.appliedAt },
+  ];
+  writeJsonAtomic(paths.stateFile, { current, currentReleaseId: current.releaseId, staged });
+  return { home, current, staged, ...paths };
+}
+
+test('invalid creation times cannot mask an expired legacy staging time on read, apply or prune', t => {
+  const { home, current, stateFile } = staleChoices(t);
+  const expired = ['', 'bad', ' ', false, [], null].map((createdAt, i) => ({
+    ...release(home, 'old-' + i), createdAt, stagedAt: i % 2 ? current.appliedAt : '2025-01-01',
+  }));
+  const kept = [
+    { ...release(home, 'fresh'), createdAt: 'bad', stagedAt: '2027-01-01' },
+    { ...release(home, 'unknown'), createdAt: '', stagedAt: false },
+  ];
+  writeJsonAtomic(stateFile, { ...readJson(stateFile), staged: [...expired, ...kept] });
+  assert.deepEqual(readSelfUpdateState(home).staged, kept);
+  assert.equal(readSelfUpdateSummary(home).pendingCount, kept.length);
+  for (const { releaseId } of expired) {
+    assert.throws(() => createTransaction(home, { targetReleaseId: releaseId }), { status: 409 });
+  }
+  pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+  assert.deepEqual(readJson(stateFile).staged, kept);
+  for (const entry of expired) assert.equal(existsSync(entry.snapshotPath), false);
+});
+
+test('expired registrations cannot replace the current choice even with an empty baseline', t => {
+  const { home, current, stateFile } = staleChoices(t);
+  const valid = registerStagedRelease(home, { ...release(home, 'valid'), stagedFromReleaseId: current.releaseId });
+  const before = readFileSync(stateFile);
+  for (const [i, stagedFromReleaseId] of [null, ' ', undefined].entries()) {
+    const stale = { ...release(home, 'expired-' + i), stagedFromReleaseId,
+      createdAt: ['2025-01-01', '', 'bad'][i], stagedAt: current.appliedAt };
+    assert.throws(() => registerStagedRelease(home, stale), {
+      status: 409, message: '这个待更新版本已过期，不再适用于当前运行版本。请重新准备新版本。',
+    });
+    assert.deepEqual(readFileSync(stateFile), before);
+    assert.deepEqual(readSelfUpdateState(home).staged, [valid]);
+  }
+});
+
+test('registration order survives a clock reversal and cancellation of a draining apply', t => {
+  const { home, current, stateFile } = staleChoices(t);
+  const stage = (id, createdAt) => registerStagedRelease(home, {
+    ...release(home, id), stagedFromReleaseId: current.releaseId, createdAt,
+  });
+  const a = stage('A', '2027-02-01');
+  const tx = createTransaction(home, { targetReleaseId: a.releaseId, mode: 'drain' });
+  mutateTransaction(home, tx.id, next => ({ ...next, phase: 'draining', workerPid: process.pid }));
+  const b = stage('B', '2027-01-01');
+  cancelTransaction(home, tx.id);
+  assert.deepEqual(readJson(stateFile).staged, [b, a]);
+  const detail = readSelfUpdateState(home);
+  assert.equal(detail.stagedOrder, 'registration');
+  assert.deepEqual(detail.staged, [b, a]);
+});
+
+test('split links protect confirmed choices before the recovery health probe finishes', async t => {
+  for (const [changed, missing] of [['plugin'], ['current'], ['both'], ['plugin', 'manifest'],
+    ['plugin', 'snapshot'], ['current', 'snapshot']]) {
+    const f = installed(t);
+    const current = release(f.home, 'confirmed'), temporary = release(f.home, 'temporary');
+    atomicSwitchReleaseLink(f.home, current.snapshotPath);
+    writeJsonAtomic(f.stateFile, { current, currentReleaseId: current.releaseId });
+    const valid = registerStagedRelease(f.home, { ...f.candidate, stagedFromReleaseId: current.releaseId });
+    const plugin = join(f.home, 'profiles/test-profile/node_modules/dsh-superagent');
+    for (const link of changed === 'both' ? [plugin, f.currentLink] : [changed === 'plugin' ? plugin : f.currentLink]) {
+      rmSync(link);
+      symlinkSync(temporary.snapshotPath, link, 'dir');
+    }
+    if (missing === 'manifest') rmSync(join(dirname(temporary.snapshotPath), 'release-manifest.json'));
+    if (missing === 'snapshot') rmSync(temporary.snapshotPath, { recursive: true });
+    const deps = recoveryChecks(f, current.releaseId);
+    let probe;
+    await recoverInterruptedUpdate(f.home, { ...deps, fetchImpl: async url => {
+      if (!probe) {
+        probe = { recovery: readJson(f.stateFile).recovery };
+        try {
+          registerStagedRelease(f.home, release(f.home, 'other'));
+        } catch (error) { probe.error = { status: error.status, message: error.message }; }
+        pruneOldReleasesAndBackups(f.home, { keepReleases: 0 });
+        probe.kept = [current, temporary, valid].map(item => existsSync(dirname(item.snapshotPath)));
+        probe.staged = readJson(f.stateFile).staged;
+      }
+      return deps.fetchImpl(url);
+    } });
+    assert.equal(probe.recovery, undefined);
+    assert.deepEqual(probe.kept, [true, true, true], changed);
+    assert.deepEqual(probe.staged, [valid]);
+    assert.deepEqual(probe.error, { status: 409, message: '正在确认切换后的版本，请等本次更新结束后再准备新版本。' });
+    assert.deepEqual(readSelfUpdateState(f.home).staged, [valid]);
+    assert.equal(realpathSync(plugin), realpathSync(current.snapshotPath));
+    assert.equal(realpathSync(f.currentLink), realpathSync(current.snapshotPath));
+  }
+});
+
+test('stale choices disappear on read without rewriting history, then pruning removes only their snapshots', t => {
+  const { home, current, staged, stateFile, releasesDir } = staleChoices(t);
+  const before = readFileSync(stateFile);
+  assert.deepEqual(readSelfUpdateState(home).staged, []);
+  assert.equal(readSelfUpdateSummary(home).pendingCount, 0);
+  assert.deepEqual(readFileSync(stateFile), before);
+  for (let pass = 0; pass < 2; pass++) {
+    pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+    assert.deepEqual(readJson(stateFile).staged, []);
+    assert.ok(existsSync(current.snapshotPath));
+    for (const { releaseId } of staged) {
+      for (const suffix of ['', '-meta']) assert.ok(!existsSync(join(releasesDir, releaseId + suffix)));
+    }
+  }
+});
+
+test('stale choices cannot start apply even with a valid snapshot or a missing snapshot', t => {
+  const { home, staged, transactionFile } = staleChoices(t);
+  rmSync(staged[1].snapshotPath, { recursive: true });
+  for (const { releaseId } of staged) {
+    assert.throws(() => createTransaction(home, { action: 'apply', targetReleaseId: releaseId }),
+      { status: 409, message: '这个待更新版本已过期，不再适用于当前运行版本。请重新准备新版本。' });
+  }
+  assert.equal(existsSync(transactionFile), false);
+});
+
+test('staging rejects the running version and a package prepared against a different version', t => {
+  const { home, current, stateFile, staged } = staleChoices(t);
+  assert.throws(() => registerStagedRelease(home, staged[0]),
+    { status: 409, message: '当前运行的版本已改变，请基于当前版本重新准备更新。' });
+  assert.throws(() => registerStagedRelease(home, current), { status: 409, message: '这个版本已经在使用。' });
+  assert.deepEqual(readJson(stateFile).staged, staged);
+  const legacy = installed(t);
+  assert.throws(() => registerStagedRelease(legacy.home, detectRunningRelease(legacy.home)), { status: 409 });
+});
+
+test('the last confirmed activation overrides a previous appliedAt in the same snapshot manifest', t => {
+  const { home, current, stateFile, staged } = staleChoices(t);
+  writeJsonAtomic(join(dirname(current.snapshotPath), 'release-manifest.json'), { ...current, appliedAt: '2024-01-01T00:00:00Z' });
+  const legacy = { ...staged[2], stagedAt: '2025-01-01T00:00:00Z' };
+  writeJsonAtomic(stateFile, { ...readJson(stateFile), staged: [legacy] });
+  assert.equal(readSelfUpdateState(home).current.appliedAt, current.appliedAt);
+  assert.equal(readSelfUpdateSummary(home).pendingCount, 0);
+  assert.throws(() => createTransaction(home, { targetReleaseId: legacy.releaseId }), { status: 409 });
+});
+
+test('explicit baseline wins over clock skew, and unknown legacy dates remain eligible', t => {
+  const { home, current, stateFile } = staleChoices(t);
+  const old = '2020-01-01T00:00:00Z';
+  const valid = [
+    { ...release(home, 'skew'), createdAt: old, stagedFromReleaseId: current.releaseId },
+    { ...release(home, 'unknown'), stagedAt: 'invalid' }, release(home, 'undated'),
+    { ...release(home, 'new'), stagedAt: '2027-01-01T00:00:00Z' },
+  ];
+  writeJsonAtomic(stateFile, { ...readJson(stateFile), staged: [
+    current, {}, { releaseId: 'past', stagedFromReleaseId: ' ', createdAt: old, stagedAt: '2027-01-01T00:00:00Z' }, ...valid,
+  ] });
+  assert.deepEqual(readSelfUpdateState(home).staged, valid);
+  assert.equal(readSelfUpdateSummary(home).pendingCount, valid.length);
+  pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+  assert.deepEqual(readJson(stateFile).staged, valid);
+  const tx = createTransaction(home, { targetReleaseId: 'skew' });
+  cancelTransaction(home, tx.id);
+  assert.deepEqual(readJson(stateFile).staged, valid);
+});
+
+test('staging after a worker exits preserves the interruption and requires recovery', t => {
+  const { home, args, transactionFile, stateFile } = installed(t);
+  const tx = createTransaction(home, args);
+  writeJsonAtomic(transactionFile, { ...tx, phase: 'starting', workerPid: 99_999_999 });
+  registerStagedRelease(home, release(home, 'another'));
+  const state = readJson(stateFile);
+  assert.equal(state.needsRecovery, true);
+  assert.equal(state.lastResult.txId, tx.id);
+  assert.equal(state.lastResult.status, 'failed');
+});
+
 test('duplicate staging reuses a verified copy but replaces one with a different baseline or corrupt contents', t => {
   const { home, candidate, args } = installed(t);
   function identical(id, base) {
@@ -491,6 +736,76 @@ function stagingSource(t) {
   const base = commit();
   return { home, sourceDir, current: { snapshotPath, commit: base }, commit };
 }
+
+test('staging survives pruning before and after publication and cleans up failed attempts', async t => {
+  const { home, sourceDir } = stagingSource(t);
+  const { releasesDir } = resolveSelfUpdatePaths(home);
+  const options = { sourceDir, homePath: home, allowDirty: true, skipChecks: true, skipStagingBoot: true };
+  // Fail snapshot assembly after publishing, before installing dependencies.
+  const pkg = join(sourceDir, 'package.json');
+  writeJsonAtomic(pkg, { ...readJson(pkg), files: ['unexpected-path'] });
+  const rename = fs.renameSync;
+  let failure, existing, published;
+  const hook = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === join(dirname(to), '.staging.json')) {
+      if (failure === 'marker') throw new Error('marker write failed');
+      pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+      assert.ok(existsSync(from), 'pruning removed the in-progress marker');
+    }
+    if (dirname(to) !== releasesDir) return rename(from, to);
+    if (failure === 'collision') existing = put(to, 'other-release', 'preserve');
+    rename(from, to);
+    pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+    published = readJson(join(to, '.staging.json'))?.pid;
+  });
+  syncBuiltinESMExports();
+  try {
+    failure = 'marker';
+    await assert.rejects(stageRelease(options), /marker write failed/);
+    assert.deepEqual(fs.readdirSync(releasesDir), []);
+    failure = null;
+    await assert.rejects(stageRelease(options), /unexpected-path/);
+    assert.equal(published, process.pid);
+    assert.deepEqual(fs.readdirSync(releasesDir), []);
+    failure = 'collision';
+    await assert.rejects(stageRelease(options), { code: /^(ENOTEMPTY|EEXIST|EPERM)$/ });
+    assert.equal(readFileSync(existing, 'utf8'), 'preserve');
+    assert.equal(fs.readdirSync(releasesDir).length, 1);
+    assert.equal(readSelfUpdateSummary(home).pendingCount, 0);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('pruning continues when a failed stage removes its own directory during the scan', t => {
+  for (const method of ['readdirSync', 'lstatSync']) {
+    const home = workspace(t), { releasesDir } = resolveSelfUpdatePaths(home);
+    const failed = join(releasesDir, 'failed-stage');
+    put(failed, '.staging.json', JSON.stringify({ pid: process.pid }));
+    const old = release(home, 'obsolete');
+    const original = fs[method];
+    let removed = false;
+    const hook = t.mock.method(fs, method, (path, ...options) => {
+      const result = original(path, ...options);
+      if (!removed && path === (method === 'readdirSync' ? releasesDir : failed)) {
+        removed = true;
+        rmSync(failed, { recursive: true });
+      }
+      return result;
+    });
+    syncBuiltinESMExports();
+    try {
+      pruneOldReleasesAndBackups(home, { keepReleases: 0 });
+      assert.ok(removed);
+      assert.equal(existsSync(old.snapshotPath), false);
+      assert.deepEqual(fs.readdirSync(releasesDir), []);
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+});
 
 test('staging compares Git revisions, detects dirty paths and blocks every protected edit unless explicitly authorized', async t => {
   const { home, sourceDir, current, commit } = stagingSource(t);
@@ -776,12 +1091,15 @@ test('recovery repairs split links, resumes a journal and clears the recovery fl
 
 test('interruption during release retains the failure phase and restores the last confirmed database', async t => {
   const f = interruptedUpdate(t, { phase: 'releasing', journal: false });
+  atomicSwitchReleaseLink(f.home, f.candidate.snapshotPath);
   const summary = readSelfUpdateSummary(f.home);
   assert.equal(summary.needsRecovery, true);
   assert.equal(summary.lastResult.failedPhase, 'releasing');
   dismissLastResult(f.home, summary.lastResult.id);
   assert.equal(readSelfUpdateSummary(f.home).needsRecovery, true);
+  pruneOldReleasesAndBackups(f.home, { keepReleases: 0, keepBackups: 0 });
   await recoverInterruptedUpdate(f.home, recoveryChecks(f));
+  assert.deepEqual(readSelfUpdateState(f.home).staged, [f.candidate]);
   assert.equal(message(f.db), 'confirmed');
   assert.equal(readSelfUpdateSummary(f.home).needsRecovery, false);
 });
@@ -806,7 +1124,14 @@ test('recovery uses the committed current release when completion was saved befo
   const f = interruptedUpdate(t, { phase: 'verifying', journal: false });
   writeJsonAtomic(f.stateFile, { ...readJson(f.stateFile), current: f.candidate, currentReleaseId: f.candidate.releaseId,
     lastResult: { txId: f.tx.id, status: 'completed' } });
-  const result = await recoverInterruptedUpdate(f.home, recoveryChecks(f, f.candidate.releaseId));
+  const deps = recoveryChecks(f, f.candidate.releaseId);
+  const valid = { ...release(f.home, 'during-recovery'), stagedFromReleaseId: f.candidate.releaseId };
+  const result = await recoverInterruptedUpdate(f.home, { ...deps, startService: async (...args) => {
+    const owner = await deps.startService(...args);
+    writeJsonAtomic(f.stateFile, { ...readJson(f.stateFile), staged: [valid, f.candidate] });
+    return owner;
+  } });
+  assert.deepEqual(readJson(f.stateFile).staged, [valid]);
   assert.equal(result.activeReleaseId, f.candidate.releaseId);
   assert.equal(readJson(f.transactionFile).phase, 'completed');
   assert.equal(message(f.db), 'partial');

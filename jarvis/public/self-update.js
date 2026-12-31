@@ -71,14 +71,22 @@
     el.append(node('summary', '', label), node('pre', '', text));
     return el;
   }
+  function parseTime(value) {
+    if (typeof value === 'string' ? !value.trim() : !Number.isFinite(value)) return null;
+    const time = Date.parse(value);
+    return Number.isFinite(time) ? time : null;
+  }
+  function parseReleaseTime(entry) {
+    return parseTime(entry.createdAt) ?? parseTime(entry.stagedAt);
+  }
   function date(value) {
-    if (!value) return '';
+    if (value == null) return '';
     const time = new Date(value);
     return Number.isFinite(time.getTime()) ? time.toLocaleString('zh-CN', { hour12: false }) : '';
   }
   function metadata(release, current) {
     const commit = release.commit ?? release.commitHash;
-    const time = date(current ? release.appliedAt : release.createdAt ?? release.stagedAt);
+    const time = date(current ? parseTime(release.appliedAt) : parseReleaseTime(release));
     return node('div', 'su-meta', [
       release.title && release.releaseId, commit && '提交 ' + String(commit).slice(0, 8),
       time && (current ? '启用于 ' : '创建于 ') + time,
@@ -230,7 +238,9 @@
     section.append(group('su-row', node('h3', '', '当前运行情况'),
       node('span', 'su-meta', busy.checkedAt ? '检查时间 ' + date(busy.checkedAt) : '')));
     if (!busy.hasBlockingWork) {
-      section.append(node('span', 'su-pill su-good', canChangeVersion() ?
+      const ready = canChangeVersion() && visibleStaged(view.staged, view.current)
+        .some(release => canApplyReleaseFromWeb(release, view.current));
+      section.append(node('span', 'su-pill su-good', ready ?
         '当前没有正在执行的任务，可以直接升级' : '当前没有正在执行的任务'));
     } else {
       const box = group('su-note su-warn', node('strong', '', busy.chatActive ? '贾维斯正在回复消息' : '当前没有正在回复的消息'));
@@ -251,30 +261,61 @@
       '另有 ' + busy.waitingHumanCount + ' 项等待你回复的任务，升级重启后会自动保留'));
     return section;
   }
+  const requiredChecks = {
+    typecheck: '类型检查', build: '构建编译', plainLanguage: '文案规范', smoke: '隔离启动检查',
+  };
+  function checkResult(key, check) {
+    const status = check?.passed ?? check?.ok ?? check?.status ?? check;
+    if (status === true || status === 'passed') return { passed: true, text: '通过' };
+    if (status === false || status === 'failed') return { blocked: true, text: '未通过' };
+    const required = Object.hasOwn(requiredChecks, key);
+    if (status === 'skipped' || status === 'unavailable') return { blocked: required, text: '未执行' };
+    return { blocked: required && status === 'pending', text: '待确认' };
+  }
   function checkPills(checks) {
     const pills = group('su-checks');
-    for (const [key, label] of Object.entries({
-      typecheck: '类型检查', build: '构建编译', plainLanguage: '文案规范', smoke: '隔离启动检查',
-    })) {
-      const check = checks?.[key];
-      const status = check?.passed ?? check?.ok ?? check?.status ?? check;
-      const pass = status === true || status === 'passed';
-      const fail = status === false || status === 'failed' || status === 'skipped';
-      pills.append(node('span', 'su-pill' + (pass ? ' su-good' : fail ? ' su-bad' : ''),
-        label + (pass ? '通过' : status === 'skipped' ? '未执行' : fail ? '未通过' : '待确认')));
+    for (const [key, label] of Object.entries(requiredChecks)) {
+      const { passed, blocked, text } = checkResult(key, checks?.[key]);
+      pills.append(node('span', 'su-pill' + (passed ? ' su-good' : blocked ? ' su-bad' : ''), label + text));
     }
     return pills;
   }
+  function hasStagedBaseline(entry) {
+    return typeof entry.stagedFromReleaseId === 'string' && entry.stagedFromReleaseId.trim() !== '';
+  }
+  function visibleStaged(staged, current) {
+    return staged.filter(entry => {
+      if (!entry?.releaseId || entry.releaseId === current?.releaseId) return false;
+      return !current?.releaseId || !hasStagedBaseline(entry) || entry.stagedFromReleaseId === current.releaseId;
+    });
+  }
+  function webApplyProblem(release, current) {
+    // Older services may still send expired packages without their original baseline.
+    const appliedTime = parseTime(current?.appliedAt), stagedTime = parseReleaseTime(release);
+    if (!hasStagedBaseline(release) && stagedTime !== null && appliedTime !== null && stagedTime <= appliedTime) {
+      return '这个版本可能已经过期，请重新检查可用版本。';
+    }
+    if (release.requiresUpdaterBootstrap) {
+      return '这个版本无法从网页切换，点升级会在启动这一步失败。请在终端用新版的升级命令完成这次切换。';
+    }
+    if (Object.entries(release.checks ?? {}).some(([key, check]) => checkResult(key, check).blocked)) {
+      return '请等研发部门完成并通过所有检查后再升级。';
+    }
+  }
+  function canApplyReleaseFromWeb(release, current) {
+    return !webApplyProblem(release, current);
+  }
   function releaseCard(release, latest) {
-    const card = node('article', 'su-release' + (latest ? ' su-latest' : ''));
+    const stagedTime = parseReleaseTime(release), appliedTime = parseTime(view.current?.appliedAt);
+    const showLatest = latest && (appliedTime === null || (stagedTime !== null && stagedTime > appliedTime));
+    const card = node('article', 'su-release' + (showLatest ? ' su-latest' : ''));
     const title = group('su-row', node('h4', '', release.title || release.releaseId));
-    if (latest) title.append(node('span', 'su-pill', '最新版本'));
+    if (showLatest) title.append(node('span', 'su-pill', '最新版本'));
     card.append(title, node('p', '', release.summary), metadata(release, false));
     const files = release.changedFiles ?? [];
     const count = '改动了 ' + (release.changedFileCount ?? files.length) + ' 个文件';
     card.append(files.length ? details(count, files.map(item => item.path ?? item).join('\n')) : node('div', 'su-meta', count));
-    const pills = checkPills(release.checks);
-    card.append(pills);
+    card.append(checkPills(release.checks));
     const shots = group('su-shots');
     for (const shot of release.screenshots ?? []) {
       const file = typeof shot === 'string' ? shot : shot.file ?? shot.filename;
@@ -290,9 +331,8 @@
     if (shots.childElementCount) card.append(shots);
     if (!confirmRelease && canChangeVersion()) {
       const apply = options => submit('apply', { releaseId: release.releaseId, ...options });
-      if (pills.querySelector('.su-bad')) card.append(node('p', 'su-alert', '请等研发部门完成并通过所有检查后再升级。'));
-      else if (release.requiresUpdaterBootstrap) card.append(node('p', 'su-alert',
-        '这个版本无法从网页切换，点升级会在启动这一步失败。请在终端用新版的升级命令完成这次切换。'));
+      const reason = webApplyProblem(release, view.current);
+      if (reason) card.append(node('p', 'su-alert', reason));
       else card.append(view.busy.hasBlockingWork ? actions(
         button('等当前任务完成后自动升级', () => apply({ mode: 'drain' }), 'su-primary'),
         button('立即暂停并升级', () => apply({ mode: 'immediate', confirmBusy: true }))) :
@@ -303,8 +343,11 @@
   function stagedSection() {
     const section = node('section');
     section.append(node('h3', '', '待确认的新版本'));
-    const created = item => new Date(item.createdAt ?? item.stagedAt).getTime() || 0;
-    const releases = [...view.staged].sort((a, b) => created(b) - created(a));
+    const releases = visibleStaged(view.staged, view.current);
+    // New services return the last registered package first, even after a clock change.
+    if (view.stagedOrder !== 'registration') {
+      releases.sort((a, b) => (parseReleaseTime(b) ?? -Infinity) - (parseReleaseTime(a) ?? -Infinity));
+    }
     if (!releases.length) section.append(node('p', 'su-meta', '目前没有待确认的新版本。当研发部门完成代码修改并通过打包检查后，新版本会出现在这里。'));
     releases.forEach((release, i) => section.append(releaseCard(release, i === 0)));
     return section;
@@ -566,8 +609,15 @@
     summary.activePhase = summary.activeTxId = null;
   }
   function setSummary(value) {
-    if (!dialog && (value?.needsRecovery === false || value?.lastResult?.status === 'recovered')) view = undefined;
     summary = { ...value };
+    const detailPhase = active(view?.transaction?.phase) ? view.transaction.phase : null;
+    const sameList = view && view.current?.releaseId === summary.currentReleaseId &&
+      detailPhase === (summary.activePhase ?? null) && view.staged.length === summary.pendingCount;
+    if (sameList) summary.pendingCount = visibleStaged(view.staged, view.current).length;
+    const recoveryEnded = (view?.needsRecovery || view?.lastResult?.needsRecovery) &&
+      (summary.needsRecovery === false || summary.lastResult?.status === 'recovered');
+    if (!dialog && !sameList) view = undefined;
+    else if (!dialog && recoveryEnded) view = { ...view, needsRecovery: false, lastResult: summary.lastResult };
     if (summary.lastResult?.status === 'recovered' || needsRecovery()) {
       clearTimeout(reloadTimer);
       notice = undefined;
@@ -611,6 +661,7 @@
     problem = { key: 'error', retry: true, warn: true, local: !watching && !action,
       text: error.status === 409 && error.code === 'SELF_UPDATE_NEEDS_BOOTSTRAP'
         ? '这个版本无法从网页切换，点升级会在启动这一步失败。请在终端用新版的升级命令完成这次切换。' :
+        action === 'apply' && error.status === 404 ? '找不到这个待更新版本，升级未开始。请重新检查可用版本。' :
         error.status === 409 ? '升级状态已改变，请重新检查后再操作。' :
         action ? '还无法确认操作是否成功，请重新检查。' : '暂时无法读取升级信息，请稍后重试。' };
   }
@@ -684,7 +735,7 @@
     const tx = data.transaction;
     const releaseId = health?.releaseId ?? data.current?.releaseId ?? summary.currentReleaseId;
     summary.currentReleaseId = releaseId;
-    summary.pendingCount = data.staged.length;
+    summary.pendingCount = visibleStaged(data.staged, data.current).length;
     if (active(tx?.phase)) {
       monitor(tx);
       return;
@@ -821,6 +872,7 @@
     sessionNotice = undefined;
     busyChanged = false;
     const dismiss = action === 'dismiss-result';
+    let cancelled = false;
     const op = begin(true);
     const submission = !dismiss && action !== 'cancel' ?
       { local: true, action: action === 'switch-mode' ? watching?.action : action,
@@ -837,11 +889,13 @@
         return;
       }
       const tx = response.transaction;
-      view.transaction = tx;
+      if (view) view.transaction = tx;
       if (tx.phase === 'cancelled') {
+        cancelled = true;
         clearWatch();
         forgetDraft();
         summary.lastResult = tx.result;
+        view = undefined;
       } else if (active(tx.phase)) {
         monitor(tx, submission);
         if (scroll) scroll.scrollTop = 0;
@@ -871,6 +925,7 @@
         if (op === request) busyChanged = true;
       } else onError(error, action, submission);
     } finally { finish(op); }
+    if (cancelled && dialog) await read('detail');
   }
 
   function retry() {

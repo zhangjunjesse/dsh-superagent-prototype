@@ -591,3 +591,23 @@ git diff --cached --quiet
    - `node --test jarvis/v2-matter-control.test.mjs jarvis/v2-safe-pause.test.mjs jarvis/v2-ghost-ticket.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/plain-language-copy.test.mjs`：**244/244 通过**（0 失败），覆盖 `resolveMatterSubmission({ readOnly: true })` 无副作用只读核对（含 `adoptedRoot`、`legacy`、异常吞吐、不写 `retired_matter_controls` 与 `0` 次 IPC）、真实 `ConsumptionOutcome`（`unavailable`/`denied`/`conflict`/`ignored`）及 `transport: 'rejected'` 对停工和 `accept_done` 在途等待的自愈释放、绑定摘要与参数一致性守卫、TOCTOU 竞态（`ended` 自动完结/`cancelling` 与短暂 `503` 保持 `waiting`）以及无 `409` 重新发起取消/验收。
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6287` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）。
 2. **独立盲审签发**：Gemini Pro 三轮独立只读对抗审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
+### 待确认版本专项验收
+
+2026-12-30，分支 `fix/self-update-retire-superseded-staged`，基线 `bab5b45`。连续登记只保留最后一个包和在途升级目标。成功升级或手动退回后清空，失败、取消、自动退回及中断恢复后保留适用包。优先核对准备时的版本编号，旧记录缺少编号时仅凭可核实的时间判过期。重复清理必须保留回退和共享依赖。弹窗过滤当前版本及其他基线，旧包不得标为最新。
+
+用 Node 行为测试、构建和临时副本验证。原始五条记录应在只读查询时显示零条，申请安装 `be56edcf` 返回 409，清理后副本列表为空。只复制真实状态文件，所有写入都在隔离环境中进行，不更新 4318。
+
+**第一轮本地结果**　Node v24.24.0，pnpm 11.7.0，临时 HOME。修复前 14 项中 13 项失败，原排序测试通过。定向 19/19，文案 32/32。三个独立副本复审发现的反例已修复并复验。真实状态的临时副本在有无运行链接时均显示 0 条，申请安装旧包返回 409，未创建升级任务。连续清理两次都只保留当前和上一个版本的目录及对应资料，其他状态字段与源文件内容未变。实际命令行和接入 SelfUpdateService 的 JSDOM 弹窗也显示 0 条。
+
+首轮八个指定测试文件共 420 项，419 通过、1 失败、0 跳过，退出码 1。首次运行有 4 项 API 用例因默认目录的数据库只读而失败，临时 HOME 下通过。剩余的 `keepCurrentData preserves WAL sidecars` 用例在 CLI 测试服务监听 `127.0.0.1` 时收到 `EPERM`，基线同样失败。中断的那次运行不计入结果。`pnpm typecheck && pnpm build` 退出码 0。
+
+**第二轮复核**　依据[七组反例](regression-register.md#2026-12-30-系统升级的待确认列表和误降级)新增回归。修复前状态 4 项、网页 6 项、打包 1 项均复现失败。三个独立副本继续复现断开的链接、临时清单缺失、首次读取未完成即取消、确认恢复后重复切回、失败打包目录在扫描期间消失。补齐后定向 14/14，文案 32/32。旧接口按有效时间排序的原用例保持通过。该轮对可选检查的判断有误，第三轮已更正。
+
+第二轮在 `TMPDIR=/private/tmp` 和独立 HOME 下运行八个文件，434 项中 433 通过、1 失败、0 跳过。仅上述 CLI 监听失败，重新从 `git archive main` 取出的基线也报相同错误。部分 API 测试按原有逻辑改用成对数据流传输 HTTP。`pnpm typecheck && pnpm build` 与 `git diff --check main` 退出码均为 0。重跑真实状态副本、命令行及 JSDOM 检查，五条旧记录全部隐藏，旧包返回 409，清理两次结果相同，原文件未变。
+
+**第三轮网页升级复核**　对照[打包清单](../../jarvis/dsh/self-update-stage.mjs)和[命令行提示](../../scripts/self-update-stage.mjs)，仅页面展示的四项检查为必需项。附加检查只有 `false` 或 `failed` 才阻止网页升级，兼容对象形式的结果。回归测试验证 `chrome` 为 `skipped` 或 `unavailable`、`liveCompatibility` 或 `runningUpdater` 为 `skipped`、`packageHealth` 为 `pending` 时，其他条件满足的版本显示“可以直接升级”，点击后只向指定版本提交一次请求。修复前这五项均失败，修复后定向 7/7 通过。
+
+第三轮在临时 HOME 下运行 `node --test jarvis/self-update-ui.test.mjs jarvis/plain-language-copy.test.mjs`，108 项通过，0 失败，0 跳过；主环境（无沙箱端口监听限制，临时 HOME 与 `TMPDIR=/private/tmp`）复跑全部 8 个核心测试文件 **439/439 通过**（含 `keepCurrentData` 本地监听恢复用例，0 失败、0 跳过），统一 7 组 `interrogate` 复现探针与可选检查正例复验全通过。`pnpm typecheck && pnpm build` 与 `git diff --check main` 均通过（退出码 `0`）。
+
+本机 `.artifacts/self-update-retire-evidence/` 保留 `r2-commands.txt`、`blast.mjs`、`copied-ui.mjs` 和 `r2-*.log`、`r3-*.log` 原始输出。合入 `main` 后完成真实打包、Chrome 页面与在线 `4318` 实机验收（本 PR 提交前尚未运行全仓 `pnpm check`，未发布）。
