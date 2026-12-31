@@ -1,21 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { COPY_SEED_FAILED_FILE } from '../../lib/process-runtime.js';
 import { defaultIsPidAlive } from './macos-control.mjs';
 import {
   acquireUpdateLock, atomicSwitchReleaseLink, cancelTransaction, computeSnapshotIntegrity, createPrecisionBackup, createTransaction,
   detectRunningRelease, readJson, readSelfUpdateState, readSelfUpdateSummary, recoverInterruptedUpdate, registerStagedRelease,
-  resolveSelfUpdatePaths, restorePrecisionBackup, spawnUpdateWorker, updateTransactionMode, verifyPrecisionBackup,
-  writeDrainProbe, writeJsonAtomic,
+  resolveRuntimePaths, resolveSelfUpdatePaths, restorePrecisionBackup, spawnUpdateWorker, updateTransactionMode, UPDATER_PROTECTED_FILES,
+  verifyPrecisionBackup, writeDrainProbe, writeJsonAtomic,
 } from './self-update.mjs';
-import { runUpdateTransaction, verifyService } from './self-update-worker.mjs';
+import { restorableExpectedChildren, runUpdateTransaction, verifyService } from './self-update-worker.mjs';
 
 // The service and its HTTP replies are controlled. Both release links, state,
 // transaction locks, SQLite data, backups and recovery run against real files.
@@ -1095,8 +1096,17 @@ for (const failure of ['restore', 'restart', 'health', 'replacement owner']) {
 for (const kind of ['root', 'child']) {
   test('verification preserves redacted ' + kind + ' startup error detail when rollback occurs', async t => {
     const f = fixture(t, { customState: true });
-    writeJsonAtomic(join(f.stateDir, 'root-runtime-intent.json'), { desiredRunning: true, confirmed: true });
+    writeJsonAtomic(join(f.stateDir, 'root-runtime-intent.json'), {
+      version: 1, instanceId: 'root', desiredRunning: true, confirmed: true, at: '2026-12-30T00:00:00Z',
+    });
     if (kind === 'child') {
+      const qaStateDir = join(f.stateDir, 'instances/qa/state');
+      mkdirSync(qaStateDir, { recursive: true });
+      const db = new DatabaseSync(join(qaStateDir, 'orchestrator.sqlite'));
+      try {
+        db.exec('CREATE TABLE IF NOT EXISTS ticket(id TEXT PRIMARY KEY, open INTEGER); CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);');
+        db.prepare('INSERT OR REPLACE INTO ticket VALUES(?, 1)').run('t-qa');
+      } finally { db.close(); }
       writeJsonAtomic(join(f.stateDir, 'system-config.json'), {
         nodes: [{ id: 'root', parent: null }, { id: 'qa', parent: 'root' }],
       });
@@ -1419,5 +1429,314 @@ test('mid-soak transient TimeoutError allows one uninterrupted soak reset while 
       }),
     }), /验证超时/);
     assert.ok(performance.now() - started < 1000);
+  }
+});
+
+test('restorableExpectedChildren matches SystemControl restoreRuntime and recoverRestarts semantics', t => {
+  assert.ok(UPDATER_PROTECTED_FILES.includes('jarvis/process-runtime/delegation-activity.mjs'));
+  const f = fixture(t);
+  const paths = resolveRuntimePaths(f.home);
+  // 1. Unmanaged / synthetic profiles without system-config.json keep all valid child IDs.
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, ['beta', 'root', 'alpha', '../bad', 'alpha']), ['alpha', 'beta']);
+
+  const withDb = (id, fn) => {
+    const dir = join(paths.rootDir, 'instances', id, 'state');
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, 'orchestrator.sqlite'));
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS ticket(id TEXT PRIMARY KEY, open INTEGER); CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);');
+      fn(db);
+    } finally { db.close(); }
+  };
+  const initOrch = (id, openTicket) => withDb(id, db => {
+    db.exec('DELETE FROM ticket; DELETE FROM kv;');
+    if (openTicket) db.prepare('INSERT OR REPLACE INTO ticket VALUES(?, 1)').run('t-' + id);
+  });
+  const nodes = [
+    { id: 'root', parent: null, kind: 'root' },
+    { id: 'parent', parent: 'root', kind: 'instance' },
+    { id: 'busy', parent: 'parent', kind: 'instance' },
+    { id: 'idle', parent: 'root', kind: 'instance' },
+    { id: 'out-delegator', parent: 'root', kind: 'instance' },
+    { id: 'in-delegator', parent: 'root', kind: 'instance' },
+    { id: 'prev-stopped', parent: 'root', kind: 'instance' },
+    { id: 'stopped-parent', parent: 'root', kind: 'instance' },
+    { id: 'stopped-grandchild', parent: 'stopped-parent', kind: 'instance' },
+    { id: 'restarting', parent: 'root', kind: 'instance' },
+  ];
+  for (const n of nodes) {
+    if (n.id !== 'root') initOrch(n.id, ['busy', 'stopped-grandchild', 'prev-stopped'].includes(n.id));
+  }
+  withDb('out-delegator', db => db.prepare('INSERT OR REPLACE INTO kv VALUES(?, ?)').run(
+    'process-delegation:out:d1', JSON.stringify({ finished: false }),
+  ));
+  withDb('in-delegator', db => db.prepare('INSERT OR REPLACE INTO kv VALUES(?, ?)').run(
+    'process-delegation:in:d2', JSON.stringify({ source: 'root', phase: 'queued', request: { operation: 'submit', path: ['root'] } }),
+  ));
+  const intent = (id, explicitlyStopped) => writeJsonAtomic(
+    join(paths.rootDir, 'instances', id, 'state', 'child-runtime-intent.json'),
+    { version: 1, instanceId: id, explicitlyStopped, at: new Date().toISOString() },
+  );
+  for (const id of ['parent', 'busy', 'idle', 'out-delegator', 'in-delegator', 'stopped-grandchild', 'restarting']) intent(id, false);
+  intent('stopped-parent', true);
+  // Omit child-runtime-intent.json for prev-stopped and mark it explicitlyStopped in processes.json.
+  const validRootIntent = { version: 1, instanceId: 'root', desiredRunning: true, confirmed: true, at: '2026-12-30T00:00:00Z' };
+  writeJsonAtomic(join(paths.rootDir, 'root-runtime-intent.json'), validRootIntent);
+  const procs = {
+    hostPid: 100,
+    instances: nodes.map(n => ({ instanceId: n.id, phase: 'running', ...(n.id === 'prev-stopped' && { explicitlyStopped: true }) })),
+  };
+  writeJsonAtomic(join(paths.rootDir, 'processes.json'), procs);
+  const sysCfg = { nodes };
+  writeJsonAtomic(join(paths.rootDir, 'system-config.json'), sysCfg);
+
+  // 2. Includes busy (plus unstopped parent), out-delegator, in-delegator; omits idle, prev-stopped, and stopped-parent subtree.
+  const allCandidates = nodes.filter(n => n.id !== 'root').map(n => n.id);
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['busy', 'in-delegator', 'out-delegator', 'parent']);
+
+  // 3. Corrupt / empty / non-object system-config.json throws rather than degrading to unmanaged.
+  const sysFile = join(paths.rootDir, 'system-config.json');
+  for (const bad of ['{broken', '[]', JSON.stringify({ nodes: [] })]) {
+    writeFileSync(sysFile, bad);
+    assert.throws(() => restorableExpectedChildren(f.home, paths, allCandidates), /无法确认组织配置/);
+  }
+  rmSync(sysFile);
+  symlinkSync(join(paths.rootDir, 'nonexistent-config.json'), sysFile);
+  assert.throws(() => restorableExpectedChildren(f.home, paths, allCandidates), /无法确认组织配置/);
+  rmSync(sysFile);
+  writeJsonAtomic(sysFile, sysCfg);
+
+  // 4. COPY_SEED_FAILED_FILE (even dangling symlink), symlinked orchestrator.sqlite, and SQLITE_BUSY locking.
+  const parentSeedFail = join(paths.rootDir, 'instances', 'parent', 'state', COPY_SEED_FAILED_FILE);
+  symlinkSync(join(paths.rootDir, 'missing-target'), parentSeedFail);
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['busy', 'in-delegator', 'out-delegator']);
+  rmSync(parentSeedFail);
+
+  const busyDbFile = join(paths.rootDir, 'instances', 'busy', 'state', 'orchestrator.sqlite');
+  const lockConn = new DatabaseSync(busyDbFile);
+  try {
+    lockConn.exec('BEGIN EXCLUSIVE');
+    assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['busy', 'in-delegator', 'out-delegator', 'parent']);
+  } finally {
+    lockConn.exec('ROLLBACK');
+    lockConn.close();
+  }
+
+  const busyDbBak = readFileSync(busyDbFile);
+  rmSync(busyDbFile);
+  symlinkSync(join(paths.rootDir, 'instances', 'idle', 'state', 'orchestrator.sqlite'), busyDbFile);
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator']);
+  rmSync(busyDbFile);
+  writeFileSync(busyDbFile, busyDbBak);
+
+  // 5. Symlinked child-runtime-intent.json and dangling-symlink processes.json fail closed.
+  const busyIntent = join(paths.rootDir, 'instances', 'busy', 'state', 'child-runtime-intent.json');
+  rmSync(busyIntent);
+  symlinkSync(join(paths.rootDir, 'missing-intent.json'), busyIntent);
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator']);
+  rmSync(busyIntent);
+  intent('busy', false);
+
+  rmSync(join(paths.rootDir, 'processes.json'));
+  symlinkSync(join(paths.rootDir, 'dangling-processes.json'), join(paths.rootDir, 'processes.json'));
+  rmSync(busyIntent);
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator']);
+  intent('busy', false);
+  rmSync(join(paths.rootDir, 'processes.json'));
+  writeJsonAtomic(join(paths.rootDir, 'processes.json'), procs);
+
+  // 6. capabilityApplications: all active holds block affected nodes/root auto-wake; non-failed waiting/stopping/committed/releasing restore desiredRunning.
+  writeJsonAtomic(sysFile, {
+    nodes,
+    capabilityApplications: [{ id: 'cap-failed-busy', instanceId: 'busy', state: 'failed', stage: 'waiting', affected: ['busy'], desiredRunning: ['busy'] }],
+  });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator', 'parent']);
+  writeJsonAtomic(sysFile, {
+    nodes,
+    capabilityApplications: [{ id: 'cap-failed-root', instanceId: 'root', state: 'failed', stage: 'waiting', affected: ['root'], desiredRunning: ['root'] }],
+  });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), []);
+  writeJsonAtomic(sysFile, {
+    nodes,
+    capabilityApplications: [
+      { id: 'cap-wait-idle', instanceId: 'idle', state: 'waiting', stage: 'waiting', affected: ['idle'], desiredRunning: ['idle'] },
+    ],
+  });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['busy', 'idle', 'in-delegator', 'out-delegator', 'parent']);
+  writeJsonAtomic(sysFile, {
+    nodes,
+    capabilityApplications: [
+      { id: 'cap-wait-root', instanceId: 'root', state: 'waiting', stage: 'waiting', affected: ['root'], desiredRunning: ['root'] },
+    ],
+  });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), []);
+  for (const stage of ['configuring', 'forcing']) {
+    writeJsonAtomic(sysFile, {
+      nodes,
+      capabilityApplications: [
+        { id: 'cap-stage-' + stage, instanceId: 'busy', state: 'applying', stage, affected: ['busy'], desiredRunning: ['busy'] },
+      ],
+    });
+    assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator', 'parent']);
+  }
+  writeJsonAtomic(sysFile, {
+    nodes,
+    capabilityApplications: [
+      { id: 'cap-wait-stopped', instanceId: 'busy', state: 'waiting', stage: 'waiting', affected: ['busy'], desiredRunning: [] },
+    ],
+  });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator', 'parent']);
+  writeJsonAtomic(sysFile, sysCfg);
+
+  // 7. autoWakeChildren: false, systemManagement: false, incomplete root-runtime-intent, or corrupt/SQLITE_BUSY KV vs restart-intent.
+  withDb('idle', db => db.prepare('INSERT OR REPLACE INTO kv VALUES(?, ?)').run('corrupt-key', '{SQLITE_BUSY'));
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['busy', 'in-delegator', 'out-delegator', 'parent']);
+  withDb('idle', db => db.exec('DELETE FROM kv'));
+
+  writeJsonAtomic(join(paths.rootDir, 'instances', 'restarting', 'state', 'restart-intent.json'), {
+    version: 1, instanceId: 'restarting', phase: 'requested', desiredRunning: true, configHash: 'a'.repeat(64),
+  });
+  writeJsonAtomic(join(paths.rootDir, 'instances', 'restarting', 'state', COPY_SEED_FAILED_FILE), { reason: 'ignored-for-restart-intent' });
+  const patchFile = join(f.home, 'profiles/jarvis/cordis.patch.yml');
+  writeJsonAtomic(patchFile, [
+    { insert: [{ id: 'jarvis', name: 'dsh-superagent/jarvis', config: { stateDir: f.dataDir, systemManagement: { autoWakeChildren: false } } }] },
+  ]);
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['restarting']);
+  writeJsonAtomic(patchFile, [
+    { insert: [{ id: 'jarvis', name: 'dsh-superagent/jarvis', config: { stateDir: f.dataDir, systemManagement: false } }] },
+  ]);
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['restarting']);
+  writeJsonAtomic(patchFile, [
+    { insert: [{ id: 'jarvis', name: 'dsh-superagent/jarvis', config: { stateDir: f.dataDir } }] },
+  ]);
+  writeJsonAtomic(join(paths.rootDir, 'root-runtime-intent.json'), { ...validRootIntent, version: 2 });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['restarting']);
+  writeJsonAtomic(join(paths.rootDir, 'root-runtime-intent.json'), { ...validRootIntent, at: 'not-a-date' });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['restarting']);
+  writeJsonAtomic(join(paths.rootDir, 'root-runtime-intent.json'), { version: 1, instanceId: 'root', desiredRunning: true, confirmed: true });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['restarting']);
+
+  // Structurally invalid parseable restart-intent.json or non-file (directory) restart-intent.json surfaces errors even when explicitlyStopped.
+  writeJsonAtomic(join(paths.rootDir, 'instances', 'stopped-parent', 'state', 'restart-intent.json'), {
+    version: 1, instanceId: 'stopped-parent', phase: 'complete', desiredRunning: true, configHash: 'bad',
+  });
+  const idleRestartDir = join(paths.rootDir, 'instances', 'idle', 'state', 'restart-intent.json');
+  mkdirSync(idleRestartDir, { recursive: true });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['idle', 'restarting', 'stopped-parent']);
+  rmSync(join(paths.rootDir, 'instances', 'stopped-parent', 'state', 'restart-intent.json'));
+  rmSync(idleRestartDir, { recursive: true, force: true });
+
+  // 8. Corrupt processes.json and duplicate instanceId first-row precedence when child-runtime-intent.json is absent.
+  writeJsonAtomic(join(paths.rootDir, 'root-runtime-intent.json'), validRootIntent);
+  rmSync(join(paths.rootDir, 'instances', 'busy', 'state', 'child-runtime-intent.json'));
+  writeJsonAtomic(join(paths.rootDir, 'processes.json'), {
+    hostPid: 100,
+    instances: [
+      ...procs.instances.filter(r => r.instanceId !== 'busy'),
+      { instanceId: 'busy', phase: 'running', explicitlyStopped: true },
+      { instanceId: 'busy', phase: 'running', explicitlyStopped: false },
+    ],
+  });
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator', 'restarting']);
+  writeFileSync(join(paths.rootDir, 'processes.json'), '{not-valid-json');
+  assert.deepEqual(restorableExpectedChildren(f.home, paths, allCandidates), ['in-delegator', 'out-delegator', 'restarting']);
+});
+
+test('verifyService preserves previous blocker reason across releasing, pageTimedOut, consecutive deadline timeouts, and soak failures', async t => {
+  const f = fixture(t);
+  const managedRelease = { releaseId: f.fromReleaseId, commit: 'c'.repeat(40), isLegacyBaseline: false };
+  const processes = join(f.stateDir, 'processes.json');
+  const row = (id, state = 'ready') => ({ instanceId: id, phase: 'running', startup: { state } });
+  const htmlOk = () => new Response('<html><body>ok</body></html>', { headers: { 'content-type': 'text/html' } });
+  const healthOk = state => Response.json({ ...readJson(f.runtimeFile), ready: true, releaseId: f.fromReleaseId, verificationState: state });
+
+  // 1. releasing === true preserves '这些部门还没有恢复运行 b' when timeouts exit via trailing sleep() reaching deadline.
+  {
+    writeJsonAtomic(processes, { hostPid: 56780, instances: [row('root')] });
+    let time = 0, released = false, postReleaseHealth = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, expectedChildren: ['b'], minSoakMs: 0, pollMs: 10, verifyTimeoutMs: 30,
+      now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async url => {
+        if (url.endsWith('/api/health')) {
+          if (!released) return healthOk('verifying');
+          postReleaseHealth++;
+          if (postReleaseHealth >= 2) throw new DOMException('timed out', 'TimeoutError');
+          return healthOk('ready');
+        }
+        return htmlOk();
+      },
+    }, () => { released = true; time = 0; return true; }), /验证超时，这些部门还没有恢复运行 b/);
+  }
+
+  // 2. releasing === false (healthySamples === 0) preserves child blocker across pageTimedOut and consecutive health timeouts exiting via sleep().
+  {
+    writeJsonAtomic(processes, { hostPid: 56780, instances: [row('root')] });
+    let time = 0, healthCalls = 0, pageCalls = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, expectedChildren: ['b'], verifyTimeoutMs: 30, minSoakMs: 0, pollMs: 10,
+      now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async url => {
+        if (url.endsWith('/api/health')) {
+          healthCalls++;
+          if (healthCalls >= 3) throw new DOMException('timed out', 'TimeoutError');
+          return healthOk('ready');
+        }
+        pageCalls++;
+        if (pageCalls === 2) throw new DOMException('page timed out', 'TimeoutError');
+        return htmlOk();
+      },
+    }), /验证超时，这些部门还没有恢复运行 b/);
+  }
+
+  // 3. healthySamples > 0 fails immediately on 2nd timeout mid-soak with '未能持续运行'.
+  {
+    writeJsonAtomic(processes, { hostPid: 56780, instances: [row('root'), row('b')] });
+    let time = 0, calls = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, expectedChildren: ['b'], verifyTimeoutMs: 100, minSoakMs: 60, pollMs: 10,
+      now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async url => {
+        if (url.endsWith('/api/health')) {
+          calls++;
+          if (calls === 2 || calls === 3) throw new DOMException('timed out', 'TimeoutError');
+          return healthOk('ready');
+        }
+        return htmlOk();
+      },
+    }), /服务启动后未能持续运行/);
+  }
+
+  // 4. First-poll timeout with no prior blocker reports '验证超时，服务没有正常响应。'.
+  {
+    let time = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, verifyTimeoutMs: 10, minSoakMs: 0, pollMs: 10,
+      now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async () => { time = 10; throw new DOMException('timed out', 'TimeoutError'); },
+    }), /验证超时，服务没有正常响应。/);
+  }
+
+  // 5. Healthy post-deadline releasing sample clears prior blocker and timedOutLast so timeout reports generic overrun.
+  {
+    writeJsonAtomic(processes, { hostPid: 56780, instances: [row('root')] });
+    let time = 0, released = false, postReleaseHealth = 0;
+    await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
+      isPidAlive: f.deps.isPidAlive, expectedChildren: ['b'], minSoakMs: 0, pollMs: 10, verifyTimeoutMs: 30,
+      now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async url => {
+        if (url.endsWith('/api/health')) {
+          if (!released) return healthOk('verifying');
+          postReleaseHealth++;
+          if (postReleaseHealth === 2) throw new DOMException('timed out', 'TimeoutError');
+          if (postReleaseHealth >= 3) {
+            writeJsonAtomic(processes, { hostPid: 56780, instances: [row('root'), row('b')] });
+            time = 35;
+          }
+          return healthOk('ready');
+        }
+        return htmlOk();
+      },
+    }, () => { released = true; time = 0; return true; }), /验证超时，未能确认服务持续运行。/);
   }
 });

@@ -21,13 +21,43 @@ function pending(db, row, request) {
     && Boolean(receipt.ticketId && db.prepare('SELECT 1 FROM ticket WHERE id=? AND open=1').get(receipt.ticketId));
 }
 
+// Collect every non-explicitly-stopped child with recoverable work along with its
+// unstopped ancestor chain so parent routers wake before descendants resume.
+export function selectRestorableChildren({ nodes, isExplicitlyStopped, hasWork, isBlocked = () => false }) {
+  if (!Array.isArray(nodes) || !nodes.length) return [];
+  const byId = new Map(nodes.map(item => [item.id, item]));
+  const toRestore = new Set();
+  for (const candidate of nodes) {
+    if (candidate.id === 'root' || isExplicitlyStopped(candidate.id) || !hasWork(candidate.id)) continue;
+    let current = candidate;
+    const seen = new Set();
+    const chain = [];
+    let blockedByExplicitStop = false;
+    while (current && current.id !== 'root' && !seen.has(current.id)) {
+      seen.add(current.id);
+      if (isExplicitlyStopped(current.id)) {
+        blockedByExplicitStop = true;
+        break;
+      }
+      chain.push(current.id);
+      current = current.parent ? byId.get(current.parent) : null;
+    }
+    if (!blockedByExplicitStop) {
+      for (const id of chain) {
+        if (!isBlocked(id)) toRestore.add(id);
+      }
+    }
+  }
+  return [...toRestore].sort();
+}
+
 // Startup scans the active working set. A parent query may only wake its own binding.
-export function hasRecoverableWork(stateDir, request) {
+export function hasRecoverableWork(stateDir, request, { timeoutMs = 0, throwOnError = false } = {}) {
   const file = join(stateDir, 'orchestrator.sqlite');
   if (existsSync(join(stateDir, COPY_SEED_FAILED_FILE)) || !existsSync(file)) return false;
   let db;
   try {
-    db = new DatabaseSync(file, { readOnly: true });
+    db = new DatabaseSync(file, timeoutMs > 0 ? { readOnly: true, timeout: timeoutMs } : { readOnly: true });
     db.exec('BEGIN');
     if (request) {
       const row = db.prepare('SELECT value FROM kv WHERE key=?').get(`process-delegation:in:${request.delegationId}`);
@@ -41,7 +71,8 @@ export function hasRecoverableWork(stateDir, request) {
       if (pending(db, JSON.parse(row.value))) return true;
     }
     return false;
-  } catch {
+  } catch (error) {
+    if (throwOnError) throw error;
     // An unreadable or incompatible store is not authorization to start an owner.
     return false;
   } finally { db?.close(); }

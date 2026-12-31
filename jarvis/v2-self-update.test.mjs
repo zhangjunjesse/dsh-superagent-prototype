@@ -1125,3 +1125,198 @@ test('rollback verifies sibling native-host startup events when orchestrator tra
   database(standaloneDb, db => db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('2', 'native-transport:events:lonely'));
   assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
 });
+
+test('managed update succeeds when idle pre-update running children remain stopped, and rolls back when restorable child fails', async t => {
+  for (const scenario of ['idle-stays-stopped', 'restorable-child-blocked']) {
+    const f = updateFixture(t);
+    const processes = join(dirname(f.state), 'superjarvis/processes.json');
+    const rootDir = dirname(processes);
+    const nodes = [
+      { id: 'root', parent: null, kind: 'root' },
+      { id: 'parent', parent: 'root', kind: 'instance' },
+      { id: 'busy', parent: 'parent', kind: 'instance' },
+      { id: 'idle', parent: 'root', kind: 'instance' },
+    ];
+    for (const { id } of nodes.slice(1)) {
+      const stateDir = join(rootDir, 'instances', id, 'state');
+      writeJsonAtomic(join(stateDir, 'child-runtime-intent.json'), {
+        version: 1, instanceId: id, explicitlyStopped: false, at: '2026-12-30T00:00:00Z',
+      });
+      database(join(stateDir, 'orchestrator.sqlite'), db => {
+        db.exec('CREATE TABLE IF NOT EXISTS ticket(id TEXT PRIMARY KEY, open INTEGER); CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);');
+        if (id === 'busy') db.prepare('INSERT OR REPLACE INTO ticket VALUES(?, 1)').run('t-busy');
+      });
+    }
+    writeJsonAtomic(join(rootDir, 'system-config.json'), { nodes });
+    writeJsonAtomic(join(rootDir, 'root-runtime-intent.json'), {
+      version: 1, instanceId: 'root', desiredRunning: true, confirmed: true, at: '2026-12-30T00:00:00Z',
+    });
+    let pid = 100, alive = true, clock = 0;
+    const runtime = join(f.home, 'runtime.json');
+    const writeProcs = (instances, hostPid = readJson(runtime)?.pid ?? pid) => writeJsonAtomic(processes, { hostPid, instances });
+    writeProcs(nodes.map(n => child(n.id)));
+    const result = await runUpdateTransaction(f.home, createTransaction(f.home, {
+      mode: 'immediate', fromReleaseId: detectRunningRelease(f.home).releaseId, targetReleaseId: 'candidate',
+    }).id, {
+      nodePath: process.execPath, now: () => clock, delay: async ms => { clock += ms; },
+      minSoakMs: 0, pollMs: 1, verifyTimeoutMs: 50, releaseTimeoutMs: 40,
+      isPidAlive: id => alive && id === pid,
+      stopService: async () => {
+        alive = false;
+        rmSync(runtime, { force: true });
+        writeProcs([]);
+        return { status: 'stopped' };
+      },
+      startService: async (_, { onSpawn }) => {
+        alive = true;
+        onSpawn({ pid: ++pid, kill() { alive = false; } });
+        writeJsonAtomic(runtime, { pid });
+        return { status: 'started', pid };
+      },
+      fetchImpl: async url => {
+        if (!url.endsWith('api/health')) return new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } });
+        const releasing = readJson(f.paths.transactionFile).phase === 'releasing';
+        if (pid === 101 && releasing) {
+          if (scenario === 'idle-stays-stopped') {
+            writeProcs([child('root'), child('parent'), child('busy'), { instanceId: 'idle', phase: 'stopped', sleepReason: 'idle' }]);
+          } else {
+            writeProcs([child('root'), child('parent'), child('busy', 'blocked'), { instanceId: 'idle', phase: 'stopped' }]);
+          }
+        } else {
+          writeProcs([child('root'), child('parent'), child('busy'), { instanceId: 'idle', phase: 'stopped', sleepReason: 'idle' }]);
+        }
+        return Response.json({ ready: true, pid, ...(pid === 101 && { releaseId: 'candidate', verificationState: releasing ? 'ready' : 'verifying' }) });
+      },
+    });
+    assert.equal(result.phase, scenario === 'idle-stays-stopped' ? 'completed' : 'rolled_back', result.error);
+    if (scenario === 'restorable-child-blocked') assert.match(result.error, /部门 busy 启动失败/);
+  }
+});
+
+test('recoverInterruptedUpdate handles persisted, tx, and in-memory releaseFailed needsRestart triggers independently while sparing healthy or legacy owners', async t => {
+  for (const mode of ['state-needs-recovery', 'last-result-needs-recovery', 'tx-result-needs-recovery', 'in-memory-release-failed', 'wrong-pid-failed-probe', 'healthy-split-false', 'legacy-needs-recovery']) {
+    const f = updateFixture(t);
+    const processes = join(dirname(f.state), 'superjarvis/processes.json');
+    const rootDir = dirname(processes);
+    const nodes = [
+      { id: 'root', parent: null, kind: 'root' },
+      { id: 'busy', parent: 'root', kind: 'instance' },
+      { id: 'idle', parent: 'root', kind: 'instance' },
+    ];
+    for (const { id } of nodes.slice(1)) {
+      const stateDir = join(rootDir, 'instances', id, 'state');
+      writeJsonAtomic(join(stateDir, 'child-runtime-intent.json'), {
+        version: 1, instanceId: id, explicitlyStopped: false, at: '2026-12-30T00:00:00Z',
+      });
+      database(join(stateDir, 'orchestrator.sqlite'), db => {
+        db.exec('CREATE TABLE IF NOT EXISTS ticket(id TEXT PRIMARY KEY, open INTEGER); CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);');
+        if (id === 'busy') db.prepare('INSERT OR REPLACE INTO ticket VALUES(?, 1)').run('t-busy');
+      });
+    }
+    writeJsonAtomic(join(rootDir, 'system-config.json'), { nodes });
+    writeJsonAtomic(join(rootDir, 'root-runtime-intent.json'), {
+      version: 1, instanceId: 'root', desiredRunning: true, confirmed: true, at: '2026-12-30T00:00:00Z',
+    });
+
+    let pid = 100, alive = true, stopCalls = 0, startCalls = 0, healthCalls = 0;
+    const runtime = join(f.home, 'runtime.json');
+    const writeProcs = (instances, hostPid = readJson(runtime)?.pid ?? pid) => writeJsonAtomic(processes, { hostPid, instances });
+    writeProcs([child('root'), child('busy'), { instanceId: 'idle', phase: 'stopped', sleepReason: 'idle' }]);
+
+    let currentReleaseId;
+    if (mode !== 'legacy-needs-recovery') {
+      const applied = await f.apply({
+        fetchImpl: async url => {
+          writeProcs([child('root'), child('busy'), { instanceId: 'idle', phase: 'stopped', sleepReason: 'idle' }]);
+          return f.ops.fetchImpl(url);
+        },
+      });
+      assert.equal(applied.phase, 'completed', applied.error);
+      pid = readJson(runtime).pid;
+      currentReleaseId = 'candidate';
+      const snap2 = join(f.paths.releasesDir, 'candidate-2/snapshot');
+      writeJsonAtomic(join(snap2, 'package.json'), { name: 'dsh-superagent' });
+      const manifest2 = {
+        releaseId: 'candidate-2', stagedFromReleaseId: 'candidate', snapshotPath: snap2,
+        integritySha256: computeSnapshotIntegrity(snap2),
+      };
+      writeJsonAtomic(join(dirname(snap2), 'release-manifest.json'), manifest2);
+      registerStagedRelease(f.home, manifest2);
+    } else {
+      currentReleaseId = detectRunningRelease(f.home).releaseId;
+    }
+
+    const backupId = 'backup-managed-recover';
+    createPrecisionBackup(f.home, backupId, { fromReleaseId: currentReleaseId });
+    const tx = createTransaction(f.home, {
+      mode: 'immediate', fromReleaseId: currentReleaseId,
+      targetReleaseId: mode === 'legacy-needs-recovery' ? 'candidate' : 'candidate-2',
+    });
+    const interruptedTx = {
+      ...tx,
+      phase: 'failed',
+      interruptedPhase: 'releasing',
+      backupId,
+      restoredBackupId: backupId,
+      expectedChildren: ['busy', 'idle'],
+      result: { txId: tx.id, status: 'failed', needsRecovery: mode === 'tx-result-needs-recovery' },
+    };
+    writeJsonAtomic(f.paths.transactionFile, interruptedTx);
+    const savedState = readJson(f.paths.stateFile);
+    writeJsonAtomic(f.paths.stateFile, {
+      ...savedState,
+      currentReleaseId,
+      needsRecovery: mode === 'state-needs-recovery' || mode === 'legacy-needs-recovery',
+      ...(mode === 'last-result-needs-recovery'
+        ? { lastResult: { txId: tx.id, status: 'failed', needsRecovery: true } }
+        : { lastResult: { txId: tx.id, status: 'failed', needsRecovery: false } }),
+    });
+
+    const recovered = await recoverInterruptedUpdate(f.home, {
+      nodePath: process.execPath,
+      minSoakMs: 0,
+      pollMs: 1,
+      verifyTimeoutMs: 100,
+      isPidAlive: id => alive && id === pid,
+      inspectState: async () => ({ status: alive ? 'running' : 'stopped', pid }),
+      stopService: async () => {
+        stopCalls++;
+        alive = false;
+        rmSync(runtime, { force: true });
+        writeProcs([]);
+        return { status: 'stopped' };
+      },
+      startService: async (_, { onSpawn }) => {
+        startCalls++;
+        alive = true;
+        onSpawn({ pid: ++pid, kill() { alive = false; } });
+        writeJsonAtomic(runtime, { pid });
+        writeProcs([child('root'), child('busy'), { instanceId: 'idle', phase: 'stopped', sleepReason: 'idle' }]);
+        return { status: 'started', pid };
+      },
+      fetchImpl: async url => {
+        if (!url.endsWith('api/health')) return new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } });
+        healthCalls++;
+        if (stopCalls === 0 && mode === 'in-memory-release-failed') {
+          return Response.json({ ready: true, pid, releaseId: currentReleaseId, verificationState: 'failed', needsRecovery: true });
+        }
+        if (healthCalls === 1 && mode === 'wrong-pid-failed-probe') {
+          return Response.json({ ready: true, pid: pid + 999, releaseId: currentReleaseId, verificationState: 'failed', needsRecovery: true });
+        }
+        if (mode === 'healthy-split-false') {
+          // Simulate real SelfUpdateService reading persisted state.json; pre-probe must run before state.needsRecovery = true is written.
+          const currentState = readJson(f.paths.stateFile);
+          const rec = currentState?.needsRecovery === true || currentState?.lastResult?.needsRecovery === true;
+          return Response.json({ ready: true, pid, releaseId: currentReleaseId, verificationState: rec ? 'failed' : 'ready', needsRecovery: rec });
+        }
+        return Response.json({ ready: true, pid, releaseId: currentReleaseId, verificationState: 'ready', needsRecovery: false });
+      },
+    });
+    const expectsRestart = !['healthy-split-false', 'wrong-pid-failed-probe', 'legacy-needs-recovery'].includes(mode);
+    assert.equal(stopCalls, expectsRestart ? 1 : 0, mode);
+    assert.equal(startCalls, expectsRestart ? 1 : 0, mode);
+    assert.equal(recovered.status, 'recovered', mode);
+    assert.equal(recovered.needsRecovery, false, mode);
+    assert.equal(readJson(f.paths.stateFile).needsRecovery, false, mode);
+  }
+});
