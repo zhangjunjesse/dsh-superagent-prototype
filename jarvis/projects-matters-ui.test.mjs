@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { openMatterServers } from './projects-matters.test-helpers.mjs';
+import { createMatterControlFixture, createMatterControlTransport, openMatterServers } from './projects-matters.test-helpers.mjs';
 import { Store } from './store.mjs';
 import { extractAndApplyMatterUpdate, mutateProject, mutateMatter, mutateTrash, readProjectsMattersView } from './projects-matters.mjs';
 import { readContextTagsView, resolveContextTagsSnapshotSync } from './context-tags.mjs';
@@ -38,6 +38,7 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
   const { app, origin, endpoint, request } = await openMatterServers(t, dir, upstream);
+  const requestControl = await createMatterControlTransport({ app, origin, request });
   const modelState = app.store.setting('model');
   app.store.save('model', modelState.revision, {
     ...modelState.value,
@@ -56,13 +57,14 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
     const errors = [];
     w.addEventListener('error', ev => errors.push(String(ev.error || ev.message)));
     w.fetch = (url, options = {}) => {
-      if (forceNextConflict && String(url).includes('/api/projects-matters/') && options.method === 'PUT') {
+      if (forceNextConflict && String(url).includes('/api/matters/') && options.method === 'POST') {
         forceNextConflict = false;
         return Promise.resolve(new Response(JSON.stringify({ error: '项目与事项已在其他窗口更新' }), {
           status: 409,
           headers: { 'Content-Type': 'application/json' },
         }));
       }
+      if (String(url).includes('/api/matters/')) return requestControl(new URL(url, origin), options);
       return request(new URL(url, origin), options);
     };
     w.TextDecoder = TextDecoder;
@@ -189,8 +191,23 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   ui.byId('pm-save-edit-btn').click();
   await until(() => ui.d.querySelector('.pm-sheet-title')?.textContent === '解决平板打字时键盘遮挡的问题', 'inline edit persisted');
 
-  // Involvement switch to auto
+  // The switch requests consent in the conversation. Only a completed
+  // tagged user message can actually grant it.
   ui.d.querySelector('[data-involvement="auto"]').click();
+  assert.ok(ui.getJarvis().contextTags.getSelectedIds().includes('matter:' + matterId));
+  assert.ok(!ui.w.jarvisProjectsMatters.getMatter(matterId).autonomyGranted);
+  // Standalone chat does not publish DSH user turns. Exercise the same
+  // persistent authorization path as DSH with the UI's actual tag selection.
+  const { conversationId, generation } = app.store.sessionBinding();
+  const turn = { id: 'confirm-edit', source: 'user', conversationId, generation,
+    status: 'streaming', user: '开启自动推进', createdAt: new Date().toISOString(),
+    contextTagIds: Array.from(ui.getJarvis().contextTags.getSelectedIds()) };
+  app.store.addTurn(turn);
+  assert.ok(!app.store.autonomyGrant(matterId)?.valid);
+  app.store.updateTurn({ ...turn, status: 'complete' });
+  assert.equal(app.store.autonomyGrant(matterId)?.valid, true);
+  await ui.w.jarvisProjectsMatters.refresh({ force: true });
+  ui.w.jarvisProjectsMatters.openMatter(matterId);
   await until(() => ui.byId('pm-auto-resolve-btn'), 'auto resolve button shown');
 
   // Lazy audit drawer open
@@ -209,9 +226,12 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   ui.d.querySelector(`.pm-matter-row[data-matter-id="${matterId}"]`).click();
   await until(() => ui.d.querySelector('[data-quick-confirm-idx="0"]'), 'quick confirm ready');
   ui.d.querySelector('[data-quick-confirm-idx="0"]').click();
-  await until(() => ui.d.querySelector('.pm-status-chip')?.textContent.includes('推进中'), 'matter flipped to 推进中');
+  await until(() => ui.byId('pm-sheet-overlay').hidden, 'admission returns to chat');
   await until(() => ui.d.querySelector('#thread').textContent.includes('开始推送候选 abcd1234'), 'quick confirm chat settled');
-  assert.equal(ui.d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${matterId}"] .anchor-status`).textContent, '进行中');
+  assert.equal(ui.d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${matterId}"] .anchor-status`).textContent, '待安排');
+  ui.w.jarvisProjectsMatters.openMatter(matterId);
+  assert.equal(ui.d.querySelector('.pm-status-chip').textContent, '待安排');
+  ui.byId('pm-sheet-back-btn').click();
 
   // Seed an unassigned accept matter directly in Store to test 未归类 tab auto-hide + 验收 + 退回修改 + 提前完成 + CAS 409
   await mutateMatter(app.store, { revision: app.store.setting('projects-matters').revision, action: 'create', id: 'm-accept', projectId: null, title: '积分周报原型', targetMilestone: '交互 Demo' });
@@ -239,11 +259,13 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   assert.match(report({ ...production, productionCheck: quoted }).join(' '), /JW-release.*abcd1234.*普通用户.*提醒详情.*点击提前完成.*刷新后.*操作录像/);
   assert.match(report({ ...production, productionCheck: { ...quoted, workRef: 'JW-old' } })[0], /未附可追溯/);
 
-  // Rework prefill
+  // The original review stays in the sheet, without changing the chat draft.
+  const draft = ui.byId('input').value;
   ui.byId('pm-reject-btn').click();
-  assert.equal(ui.byId('pm-sheet-overlay').hidden, true);
-  assert.equal(ui.byId('input').value, '退回修改：');
-  assert.ok(ui.getJarvis().contextTags.getSelectedIds().includes('matter:m-accept'));
+  assert.equal(ui.byId('pm-sheet-overlay').hidden, false);
+  assert.equal(ui.byId('pm-direct-response').getAttribute('aria-label'), '修改要求');
+  assert.equal(ui.byId('input').value, draft);
+  ui.byId('pm-sheet-back-btn').click();
 
   // Test CAS 409 recovery when remote revision jumped
   forceNextConflict = true;
@@ -487,7 +509,12 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
   ui.byId('pm-delete-proj-btn').click();
   await until(() => !ui.getJarvis().contextTags.getSelectedIds().includes('proj:proj-alpha'), 'deleted project tag cleared via jarvis:matters-updated');
 
-  // I6: Triggering quick confirm while main chat is busy shows clear warning in toast
+  // I6: Only an option without work relies on the main chat for dispatch.
+  const beforeBusy = app.store.setting('projects-matters');
+  beforeBusy.value.matters.push({ id: 'busy', projectId: 'proj-beta', title: '下一项', status: 'attention',
+    actionType: 'decide', options: [{ id: 'opt', title: '确认' }], workRefs: [], createdAt: new Date().toISOString() });
+  app.store.save('projects-matters', beforeBusy.revision, beforeBusy.value);
+  await ui.w.jarvisProjectsMatters.refresh({ force: true });
   let releaseChat;
   holdChat = new Promise(resolve => { releaseChat = resolve; });
   ui.byId('input').value = '先占住主对话';
@@ -495,10 +522,11 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
   ui.byId('composer').dispatchEvent(new ui.w.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => ui.byId('stop-generation') && !ui.byId('stop-generation').hidden, 'chat busy');
 
-  ui.d.querySelector('[data-matter-id="m-beta-1"]').click();
+  ui.d.querySelector('[data-matter-id="busy"]').click();
   await until(() => ui.d.querySelector('[data-quick-confirm-idx="0"]'), 'quick confirm present');
   ui.d.querySelector('[data-quick-confirm-idx="0"]').click();
-  await until(() => ui.byId('pm-toast').textContent.includes('主对话当前忙碌或未就绪'), 'busy submitFromMatter warns user');
+  await until(() => ui.byId('pm-toast').textContent.includes('主对话当前忙碌或尚未就绪'), 'busy submitFromMatter warns user');
+  assert.equal(app.store.setting('projects-matters').value.matters.find(m => m.id === 'busy').status, 'attention');
   releaseChat();
   holdChat = null;
   await until(() => ui.d.querySelector('#thread').textContent.includes('完成对话处理') && ui.byId('stop-generation').hidden, 'busy chat finished');
@@ -555,6 +583,7 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
   assert.equal(pm.getState().loaded, false);
   assert.equal(anchor('question').querySelector(`.anchor-proj + ${badge}`).textContent, '仅查询');
   assert.equal(anchor('question').querySelector('.anchor-status').textContent, '查询中');
+  assert.equal(anchor('task').querySelector('.anchor-status').textContent, '进行中');
   assert.equal(anchor('question').querySelector('.matter-anchor-ref').textContent, 'JW-earlier');
   assert.equal(anchor('task').querySelector('.matter-anchor-ref').textContent, 'JW-first');
   assert.equal(anchor('legacy').querySelector('.matter-anchor-ref'), null);
@@ -564,8 +593,9 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
   assert.equal(anchor('question').querySelector('.anchor-proj').textContent, project.name);
   assert.equal(anchor('question').querySelectorAll(badge).length, 1);
   assert.equal(anchor('question').querySelector('.matter-anchor-ref').textContent, 'JW-question');
+  assert.equal(anchor('question').querySelector('.anchor-status').textContent, '查询中');
   assert.equal(anchor('task').querySelector('.matter-anchor-ref').textContent, 'JW-first');
-  assert.equal(anchor('task').querySelector('.anchor-status').textContent, '进行中');
+  assert.equal(anchor('task').querySelector('.anchor-status').textContent, '待安排');
   assert.equal(row('question').querySelector(`.pm-row-top ${badge}`).textContent, '仅查询');
   anchor('question').click();
   assert.equal(sheet().querySelector(`.pm-status-chip + ${badge}`).textContent, '仅查询');
@@ -604,6 +634,7 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
 async function openLifecyclePage(t, matters, { initiallyTrashed, projects = [], ...options } = {}) {
   const store = new Store(':memory:');
   t.after(() => store.close());
+  const control = createMatterControlFixture(store, options);
   const { revision } = store.save('projects-matters', 0, { projects, matters, trash: [] });
   if (initiallyTrashed) await mutateMatter(store, { revision, action: 'delete', id: initiallyTrashed }, options);
   const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
@@ -618,6 +649,7 @@ async function openLifecyclePage(t, matters, { initiallyTrashed, projects = [], 
     api: async (path, method, body) => {
       if (method === 'GET' && path === '/api/projects-matters') return readProjectsMattersView(store, options);
       writes.push({ path, method, ...body });
+      if (path.startsWith('/api/matters/') && method === 'POST') return control(path, structuredClone(body));
       if (path === '/api/projects-matters/projects') return mutateProject(store, structuredClone(body), options);
       return mutateMatter(store, structuredClone(body), options);
     },
@@ -655,8 +687,17 @@ test('sheet edits keep multiline requirements and never renew the automatic work
   pm.openMatter('edit');
   const auto = () => d.querySelector('[data-involvement="auto"]');
   for (const change of ['title', 'requirements', 'milestone']) {
+    // An unbound settings client can still explicitly grant an allowance
+    // by API. The sheet itself must never grant it on a toggle click.
+    const before = writes.length;
     auto().click();
-    await until(() => !pm.isSaving() && pm.getMatter('edit').autonomyGranted, 'explicit grant');
+    assert.equal(writes.length, before);
+    assert.equal(pm.getMatter('edit').autonomyGranted, false);
+    await w.jarvis.api('/api/projects-matters/matters', 'PUT', {
+      action: 'update', id: 'edit', revision: pm.getState().revision, involvement: 'auto',
+    });
+    await pm.refresh({ force: true });
+    assert.equal(pm.getMatter('edit').autonomyGranted, true);
     assert.equal(writes.at(-1).involvement, 'auto');
     assert.equal(pm.getMatter('edit').autoContinueCount, 0);
     const { revision, value } = store.setting('projects-matters');
@@ -689,7 +730,8 @@ test('sheet edits keep multiline requirements and never renew the automatic work
     assert.equal(saved.autonomyGrant.id, grant);
     assert.equal(saved.autoContinueCount, 3);
     assert.equal(saved.autonomyGranted, false);
-    assert.equal(auto().textContent, '确认自动推进');
+    assert.equal(auto().textContent, '去对话确认');
+    assert.match(d.querySelector('.pm-sheet-meta-col').textContent, /需要你重新确认自动推进/);
     assert.equal(saved.title, '检查页面入口');
     assert.equal(saved.scope, change === 'title' ? scope : '检查导航\n核对结果');
     assert.equal(saved.acceptanceCriteria, change === 'title' ? acceptanceCriteria : '导航正确\n结果可见');
@@ -933,7 +975,7 @@ test('a conflicting save unlocks before refresh and notifies once even when the 
 
 test('a committed stale acceptance distinguishes a concurrent refresh from a previous visit to the conversation', async t => {
   for (const switchAway of [false, true]) {
-    const { w, d, pm } = await openLifecyclePage(t, [manualReview('sample')]);
+    const { w, d, pm } = await openReviewPage(t, [manualReview('sample')]);
     const pending = holdCommittedReply(w);
     const saved = pm.acceptDoneOnMatter(pm.getMatter('sample'));
     await pending.committed;
@@ -953,9 +995,10 @@ test('a committed stale acceptance distinguishes a concurrent refresh from a pre
   }
 });
 
-async function openReviewPage(t, matters) {
+async function openReviewPage(t, matters, inspectWork) {
   const page = await openLifecyclePage(t, matters.map(m => ({ projectId: 'sample', ...m })), {
     projects: [{ id: 'sample', name: '示例项目' }],
+    inspectWork: inspectWork ?? (workRef => ({ workRef, status: 'completed', canSubmit: false })),
   });
   const { w, d } = page;
   w.assistantIdentity = { name: '助手' };
@@ -1067,7 +1110,7 @@ test('one click in chat, sidebar or project drawer commits exactly one acceptanc
   const api = w.jarvis.api;
   let pending;
   w.jarvis.api = async (...args) => {
-    if (args[1] === 'PUT') await pending.promise;
+    if (args[1] === 'POST') await pending.promise;
     return api(...args);
   };
   byId('input').value = '另一件事的草稿';
@@ -1097,7 +1140,10 @@ test('one click in chat, sidebar or project drawer commits exactly one acceptanc
     pending.resolve();
     await until(() => !pm.isSaving(), 'one acceptance saved');
     assert.equal(writes.length, ids.indexOf(id) + 1);
-    assert.deepEqual(writes.at(-1), { method: 'PUT', path: '/api/projects-matters/matters', action: 'accept_done', id, revision });
+    const { requestId, ...request } = writes.at(-1);
+    assert.ok(requestId);
+    assert.deepEqual(request, { method: 'POST', path: '/api/matters/' + id + '/review',
+      decision: 'accept_done', workRef: 'JW-sample-' + id, revision });
     assert.equal((await readProjectsMattersView(store)).matters.find(m => m.id === id).status, 'done');
     assert.equal(anchor(id).querySelector('.anchor-status').textContent, '已完成');
     assert.equal(anchor(id).querySelector('.anchor-accept'), null);
@@ -1142,7 +1188,7 @@ test('manual acceptance keeps focus on refresh, reports unmet dependencies and c
   assert.ok(pressKey(w, 'Enter', { metaKey: true }));
   await until(() => !pm.isSaving(), 'manual acceptance via keyboard');
   assert.equal(pm.getMatter('check').status, 'done');
-  assert.deepEqual(writes.map(write => write.action), ['accept_done', 'accept_done', 'accept_done']);
+  assert.deepEqual(writes.map(write => write.decision), ['accept_done', 'accept_done', 'accept_done']);
 });
 
 test('a dispatch acknowledgement cannot enable chat or sidebar acceptance through an assistant summary', async t => {
@@ -1168,10 +1214,13 @@ test('a dispatch acknowledgement cannot enable chat or sidebar acceptance throug
 
 test('a delivery with a generic summary enables manual review until the same assignment reports a failure', async t => {
   const id = 'sample-delivery', workRef = 'JW-sample-delivery', conversationId = 'sample-session';
+  // The assignment failed but its work is still open for a reply.
+  let status = 'running';
   const { store, pm, anchor, row, writes } = await openReviewPage(t, [
     { id, title: '核对日期', status: 'active', activeWorkRef: workRef, workRefs: [workRef], conversationId },
-  ]);
+  ], ref => ({ workRef: ref, status, canSubmit: true }));
   const deliver = async (kind, text, assistant = '') => {
+    status = kind === 'failure' ? { stage: 'person', action: 'failed' } : 'completed';
     extractAndApplyMatterUpdate(store, {
       kind: 'background', conversationId, workRefs: [workRef], turn: { assistant },
       deliveryEvents: [{ kind, workRef, conversationId, text }],
@@ -1731,7 +1780,9 @@ test('UX04: hints match the platform and action, while composition, text editing
   assert.doesNotMatch(hint(), /按数字键选择/);
   assert.ok(pressKey(w, 'Enter', { ctrlKey: true }));
   await until(() => !pm.isSaving(), 'acceptance saved');
-  assert.deepEqual(writes.map(write => write.action), ['record_decision', 'accept_done']);
+  assert.deepEqual(writes.map(write => [write.path, write.decision]), [
+    ['/api/matters/decide/answer', undefined], ['/api/matters/accept/review', 'accept_done'],
+  ]);
 });
 
 test('rework is sent and displayed verbatim after typing, editing the colon or clearing the work selection', async t => {
@@ -1774,6 +1825,10 @@ test('rework is sent and displayed verbatim after typing, editing the colon or c
     const { id, activeWorkRef } = matters[index];
     pm.openMatter(id);
     byId('pm-reject-btn').click();
+    assert.equal(byId('pm-direct-response').getAttribute('aria-label'), '修改要求');
+    assert.equal(byId('input').value, '');
+    // Users can also type a rework request directly in the conversation.
+    pm.openInMainChatWithTag(pm.getMatter(id), '退回修改：');
     assert.equal(byId('input').value, '退回修改：');
     const [tag] = w.jarvis.contextTags.getSelectedSnapshot();
     assert.equal(tag.id, 'matter:' + id);
@@ -1895,7 +1950,9 @@ test('Matter lifecycle: blocked, paused, planned and ended sheets only offer val
       footerButton('移入回收站').click();
       assert.ok(byId('pm-confirm-delete-btn'));
       d.querySelector('.pm-inline-btns .pm-btn-ghost').click();
-      assert.equal(d.querySelector('.pm-inline-strip'), null);
+      assert.equal(d.querySelector('.pm-matter-sheet > .pm-inline-strip'), null);
+      assert.equal(byId('pm-confirm-delete-btn'), null);
+      assert.equal(byId('pm-inline-close-btn'), null);
     }
     byId('pm-sheet-more-btn').click();
     assert.equal(Boolean(menuItem('暂停…')), pausable, status);
@@ -1913,7 +1970,8 @@ test('Matter lifecycle: blocked, paused, planned and ended sheets only offer val
   assert.equal(byId('pm-confirm-pause-btn'), null);
   byId('pm-sheet-resume-btn').click();
   await until(() => pm.getMatter('blocked').status === 'active', 'paused matter resumed');
-  assert.deepEqual(writes.map(write => write.action), ['pause', 'resume']);
+  assert.deepEqual(writes.map(write => write.path), ['/api/matters/blocked/pause', '/api/matters/blocked/resume']);
+  assert.equal(pm.getMatter('blocked').shortSub, '已恢复，等待安排处理');
 });
 
 test('Matter lifecycle: sidebar trash requires confirmation, removes only that card and allows restoration', async t => {
@@ -1945,7 +2003,10 @@ test('Matter lifecycle: sidebar trash requires confirmation, removes only that c
   assert.deepEqual(writes, []);
   byId('pm-confirm-delete-btn').click();
   await until(() => !pm.isSaving(), 'delete saved');
-  assert.deepEqual(writes, [{ path: '/api/projects-matters/matters', method: 'PUT', revision: 1, action: 'delete', id: 'duplicate' }]);
+  assert.equal(writes.length, 1);
+  const { requestId, ...request } = writes[0];
+  assert.ok(requestId);
+  assert.deepEqual(request, { path: '/api/matters/duplicate/cancel', method: 'POST', revision: 1, delete: true });
   assert.equal(pm.isSheetOpen(), false);
   assert.equal(byId('pm-sheet-overlay').hidden, true);
   assert.equal(d.querySelector('.pm-matter-sheet'), null);
@@ -1968,7 +2029,8 @@ test('active matter details only claim work is underway for a live current bindi
     { id: 'history', title: '历史任务', status: 'active', workRefs: ['JW-old'] },
     workMatter('finished', 'JW-ended', 'active'),
     workMatter('live', 'JW-current', 'active'),
-  ], liveOrders);
+  ], { inspectWork: workRef => workRef === 'JW-current' ? liveOrders.inspectWork(workRef)
+    : { workRef, status: 'completed', canSubmit: false } });
   w.jarvis.isWorkTerminal = ref => ref === 'JW-ended';
   const title = () => d.querySelector('.pm-status-hero-title').textContent;
   for (const id of ['unbound', 'inquiry', 'history', 'finished']) {
@@ -2942,14 +3004,21 @@ test('Live progress: completed work disappears before a slow second chunk resolv
   assert.equal(server.reads, 2);
 });
 
-// Hold only the PUT reply. SQLite has already committed when the newer GET starts.
+// Hold only the write reply. A failed or pending control has no commit to wait for.
 function holdCommittedReply(w) {
   const api = w.jarvis.api;
   const committed = Promise.withResolvers();
   const release = Promise.withResolvers();
   w.jarvis.api = async (...args) => {
-    const snapshot = await api(...args);
-    if (args[1] !== 'PUT') return snapshot;
+    if (!['PUT', 'POST'].includes(args[1])) return api(...args);
+    let snapshot;
+    try {
+      snapshot = await api(...args);
+      if (snapshot.control) assert.equal(snapshot.control.state, 'done', snapshot.control.reason);
+    } catch (error) {
+      committed.reject(error);
+      throw error;
+    }
     committed.resolve(snapshot);
     await release.promise;
     return snapshot;
@@ -3260,7 +3329,7 @@ test('Matter lifecycle: menu, edit and confirmation layers block quick decisions
   row('decide').click();
   press('Enter', { metaKey: true });
   await until(() => !pm.isSaving(), 'shortcut after dismissing overlays');
-  assert.deepEqual(writes.map(write => write.action), ['record_decision']);
+  assert.deepEqual(writes.map(write => [write.path, write.optionId]), [['/api/matters/decide/answer', 'go']]);
 });
 
 test('Matter lifecycle: row and sheet menus are mutually exclusive and block shortcuts while either is visible', async t => {

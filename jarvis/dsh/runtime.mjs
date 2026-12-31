@@ -1515,7 +1515,7 @@ export class JarvisRuntime {
       onProjectAssetsChange: (id, assets) => this.syncProjectAssets(id, assets),
       readOrganizationDirectory: this.readOrganizationDirectory,
       readTurnArtifacts: () => this.projectTurnArtifacts(),
-      inspectWorks: service?.workAvailability && (refs => service.workAvailability(refs)),
+      inspectWorks: service?.workAvailability && (refs => service.workAvailability(refs, { includeStatus: true })),
       inspectWork: workRef => service?.query?.({ operation: 'get', workRef }),
     };
   }

@@ -2605,6 +2605,37 @@ test('matter replies resume blocked and waiting work, keep owner priority and su
   }
 });
 
+test('dispatch status checks all historical works, including non-submittable queues and work added mid-read', async t => {
+  const { store, setting } = lifecycleFixture(t);
+  const refs = ['JW-first', 'JW-second'];
+  const save = activeWorkRef => store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, { projects: [], trash: [],
+    matters: [{ id: 'check', title: '核对历史工作', status: 'active', workRefs: refs, activeWorkRef }] });
+  save(null);
+  for (const [status, expected] of [['running', 'live'], ['waiting', 'live'], ['routing', 'live'],
+    [{ stage: 'working' }, 'live'], [{ stage: 'person', action: 'failed' }, 'live'], ['unknown', 'unknown'],
+    ['unavailable', 'unknown'], ['completed', 'ended']]) {
+    const { matters: [card] } = await readProjectsMattersView(store, {
+      inspectWork: workRef => ({ workRef, status: workRef === refs[0] ? status : 'completed', canSubmit: false }),
+    });
+    assert.equal(card.workActivity, expected);
+    assert.equal(card.activeWorkCanSubmit, false);
+  }
+  save(refs[0]);
+  const batches = [];
+  const { matters: [card] } = await readProjectsMattersView(store, { inspectWorks: batch => {
+    batches.push(batch);
+    if (batches.length === 1) {
+      refs.push('JW-new');
+      save('JW-new');
+    }
+    return new Map(batch.map(ref => [ref, { status: ref === 'JW-new' ? 'queued' : 'completed', canSubmit: false }]));
+  } });
+  assert.deepEqual(batches, [['JW-first', 'JW-second'], ['JW-new']]);
+  assert.equal(card.activeWorkCanSubmit, false);
+  assert.equal(card.workActivity, 'live');
+  assert.equal(setting().value.matters[0].workActivity, undefined);
+});
+
 test('matter availability needs a matching live work and distinguishes resumable completions from terminal states', async t => {
   const { store, mutate, dispatch } = lifecycleFixture(t);
   await mutate('create', 'no-work', { title: '未交办', status: 'plan' });
@@ -3185,11 +3216,15 @@ test('extractAndApplyMatterUpdate handles directives, background guardrails, pla
   const batched = await readProjectsMattersView(store, {
     inspectWorks: refs => {
       assert.deepEqual(refs, [created.activeWorkRef]);
-      return new Map([[created.activeWorkRef, { canSubmit: false }]]);
+      return new Map([[created.activeWorkRef, { status: 'completed', canSubmit: false }]]);
     },
     inspectWork: () => assert.fail('no detail read expected'),
   });
   assert.deepEqual(batched, baseline);
+  const legacy = await readProjectsMattersView(store, {
+    inspectWorks: () => new Map([[created.activeWorkRef, { canSubmit: false }]]),
+  });
+  assert.equal(legacy.matters.find(m => m.id === created.id).workActivity, 'unknown');
   for (const [status, canSubmit] of [['completed', true], ['completed', false], ['merged', false], ['closed', false]]) {
     const view = await readProjectsMattersView(store, { inspectWork: workRef => ({ workRef, status, canSubmit }) });
     assert.equal(view.matters.find(matter => matter.id === created.id).activeWorkCanSubmit, canSubmit, status);

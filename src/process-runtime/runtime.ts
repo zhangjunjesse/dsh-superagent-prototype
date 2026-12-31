@@ -788,7 +788,8 @@ export class ProcessRuntime {
       z.object({ operation: z.literal('submit'), input: SubmitSchema, origin }).strict(),
       z.object({ operation: z.literal('resolveAutonomy'), origin }).strict(),
       z.object({ operation: z.literal('query'), input: QuerySchema }).strict(),
-      z.object({ operation: z.literal('workAvailability'), workRefs: z.array(z.string().min(1).max(200)).min(1).max(200) }).strict(),
+      z.object({ operation: z.literal('workAvailability'), workRefs: z.array(z.string().min(1).max(200)).min(1).max(200),
+        includeStatus: z.boolean().optional() }).strict(),
       z.object({ operation: z.literal('failureStates'), conversationId: z.string().min(1).max(200),
         reports: z.array(z.object({ workRef: z.string().min(1).max(200), failureRef: z.string().min(1).max(200) }).strict()).min(1).max(10) }).strict(),
       z.object({ operation: z.literal('events'), conversationId: z.string().min(1).max(200),
@@ -798,7 +799,7 @@ export class ProcessRuntime {
     if (request.operation === 'resolveAutonomy') return this.gateway.resolveAutonomy(request.origin)
     // This private list read observes committed state. It must not wake a
     // scheduler, wait behind an outstanding tick or deliver pending work.
-    if (request.operation === 'workAvailability') return this.gateway.submissionHints(request.workRefs)
+    if (request.operation === 'workAvailability') return this.gateway.submissionHints(request.workRefs, request)
     if (request.operation === 'failureStates') return this.gateway.failureStates(request.conversationId, request.reports)
     if (request.operation === 'submit') {
       if (this.original.capabilityDrain.frozen) throw new Error('Task submission is frozen while organization configuration changes')

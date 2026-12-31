@@ -766,8 +766,13 @@ export class OrganizationGateway {
   }
   // Private projection for the matter list. Only the durable owner may answer
   // and the reply carries no token, artifact or permission to submit work.
-  async workAvailability(workRefs) {
+  async workAvailability(workRefs, { includeStatus = false } = {}) {
     const groups = new Map(), result = new Map(), legacyRefs = [];
+    const options = includeStatus ? { includeStatus: true } : {};
+    const hint = row => ({
+      canSubmit: row?.canSubmit === true,
+      ...(includeStatus && { status: typeof row?.status === 'string' ? row.status : 'unavailable' }),
+    });
     for (const ref of new Set(workRefs)) {
       const work = this.work(ref);
       if (!work) { legacyRefs.push(ref); continue; }
@@ -776,19 +781,19 @@ export class OrganizationGateway {
     }
     await Promise.all([...groups].map(async ([owner, refs]) => {
       let rows;
-      try { rows = await this.call(owner, { operation: 'workAvailability', workRefs: refs }); }
+      try { rows = await this.call(owner, { operation: 'workAvailability', workRefs: refs, ...options }); }
       catch { /* Stopped or replaced owner. Never route these references to the legacy gateway. */ }
       const valid = Array.isArray(rows) && rows.length === refs.length
         && refs.every((ref, i) => rows[i]?.workRef === ref && typeof rows[i].canSubmit === 'boolean');
-      refs.forEach((ref, i) => result.set(ref, { canSubmit: valid && rows[i].canSubmit }));
+      refs.forEach((ref, i) => result.set(ref, hint(valid && rows[i])));
     }));
     if (!legacyRefs.length) return result;
     const legacy = this.legacy();
     if (legacy?.workAvailability) {
       let hints;
-      try { hints = await legacy.workAvailability(legacyRefs); }
+      try { hints = await legacy.workAvailability(legacyRefs, options); }
       catch { /* An unavailable legacy service cannot authorize resuming a ticket. */ }
-      for (const ref of legacyRefs) result.set(ref, { canSubmit: hints instanceof Map && hints.get(ref)?.canSubmit === true });
+      for (const ref of legacyRefs) result.set(ref, hint(hints instanceof Map && hints.get(ref)));
       return result;
     }
     // Compatibility for earlier hosts that expose only the original query interface.

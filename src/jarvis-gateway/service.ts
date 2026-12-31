@@ -6,6 +6,11 @@ import { ticketFailureStatus } from './pump.ts'
 import type { GatewayLedger } from './ledger.ts'
 import { currentDraftGrant, draftInstruction, draftRequirement } from './draft-grant.ts'
 
+function workStatus(work: WorkLink, ticket: Ticket | undefined, record: ReturnType<GatewayLedger['command']>) {
+  if (ticket) return ticket.ended?.outcome ?? (ticket.cancellation ? 'cancelling' : ticketStage(ticket))
+  return work.ticketId ? 'unavailable' : record?.consumption?.outcome ?? (record?.transport === 'rejected' ? 'rejected' : 'queued')
+}
+
 function submitReceipt(status: 'queued' | 'replayed', command: Command) {
   const { id: commandId, workRef, receivedAt, predecessorWorkRef } = command
   return { status, commandId, workRef, receivedAt, ...(predecessorWorkRef ? { predecessorWorkRef } : {}) }
@@ -25,16 +30,19 @@ export class GatewayService {
   }
   /** Display hint only. Read through the original ledger and ticket authority
    * without minting a target token or resolving files, decisions or questions. */
-  submissionHints(workRefs: readonly string[]) {
+  submissionHints(workRefs: readonly string[], { includeStatus = false } = {}) {
     return workRefs.map(workRef => {
       const work = this.ledger.work(workRef)
       const ticket = work?.ticketId && this.backend.available() ? this.backend.ticket(work.ticketId) : undefined
-      return { workRef, canSubmit: !!ticket && this.canSubmit(ticket) }
+      const hint = { workRef, canSubmit: !!ticket && this.canSubmit(ticket) }
+      if (!includeStatus) return hint
+      const status = work ? workStatus(work, ticket, work.ticketId ? undefined : this.ledger.command(work.commandId)) : 'not_found'
+      return { ...hint, status: typeof status === 'string' ? status : status.stage }
     })
   }
   /** In-process equivalent of the organization gateway's per-owner batch. */
-  workAvailability(workRefs: readonly string[]) {
-    return new Map(this.submissionHints(workRefs).map(({ workRef, canSubmit }) => [workRef, { canSubmit }]))
+  workAvailability(workRefs: readonly string[], options?: { includeStatus?: boolean }) {
+    return new Map(this.submissionHints(workRefs, options).map(({ workRef, ...hint }) => [workRef, hint]))
   }
   private isTerminalSelection(workRef: string, conversationId: string): boolean {
     const work = this.ledger.work(workRef)
@@ -230,9 +238,10 @@ export class GatewayService {
       ...(previous && previous !== work.workRef && this.ledger.work(previous)?.conversationId === work.conversationId
         ? { predecessorWorkRef: previous } : {}),
       ...(detail && work.githubDraftHistory?.length ? { githubDraftHistory: work.githubDraftHistory } : {}) }
+    const status = workStatus(work, ticket, record)
     if (!ticket) {
       const reason = record?.consumption?.reason ?? record?.error
-      return { ...head, status: work.ticketId ? 'unavailable' : record?.consumption?.outcome ?? (record?.transport === 'rejected' ? 'rejected' : 'queued'),
+      return { ...head, status,
         ...(reason === undefined ? {} : { reason }), canSubmit: false }
     }
     const target: Target = { token: `jt_${fingerprint([this.identity,work.workRef,work.revision,ticket.id,ticket.decisionId,ticket.attention?.id,!!ticket.ended])}`,
@@ -241,7 +250,7 @@ export class GatewayService {
     this.ledger.target(target)
     const assignment = latestAssignment(ticket)
     // DSH validates the returned value before JSON rendering; absent fields must not contain undefined.
-    return { ...head, status: ticket.ended?.outcome ?? (ticket.cancellation ? 'cancelling' : ticketStage(ticket)), updatedAt: ticket.updatedAt, canSubmit: this.canSubmit(ticket),
+    return { ...head, status, updatedAt: ticket.updatedAt, canSubmit: this.canSubmit(ticket),
       ...(ticket.ended?.by === 'human' ? { stoppedByUser: true } : {}),
       targetToken: target.token, ...(!ticket.ended && ticket.attention && !ticket.attention.answeredBy
         ? { question: { id: ticket.attention.id, text: boundedText(ticket.attention.question) } } : {}),

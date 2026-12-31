@@ -266,6 +266,7 @@ function normalizeOptions(raw, { truncate = false } = {}) {
       title,
       ...(desc ? { desc } : {}),
       recommended: item.recommended === true,
+      ...(item.requiresReleaseConfirmation === true && { requiresReleaseConfirmation: true }),
       ...(replyText ? { replyText } : {}),
     });
   }
@@ -1405,6 +1406,56 @@ function grantAutonomy(store, matter, state, revision) {
   matter.autoContinueCount = 0;
 }
 
+function hasStandaloneRelease(matter) {
+  return Boolean(matter?.releaseCandidate || matter?.releaseCandidates);
+}
+
+// Preserve host proof across unrelated saves. Never turn an inferred creation
+// time into evidence that a version belongs to this particular matter.
+function standaloneRelease(raw, workRefs) {
+  if (!hasStandaloneRelease(raw)) return;
+  if (workRefs.length || typeof raw.createdAt !== 'string' || !raw.createdAt) return { requiresReleaseConfirmation: true };
+  return {
+    ...(raw.releaseCandidate && { releaseCandidate: raw.releaseCandidate }),
+    ...(raw.releaseCandidates && { releaseCandidates: raw.releaseCandidates }),
+  };
+}
+
+export function clearStandaloneRelease(matter) {
+  delete matter.releaseCandidate;
+  delete matter.releaseCandidates;
+  delete matter.requiresReleaseConfirmation;
+}
+
+function invalidateRelease(matter) {
+  clearStandaloneRelease(matter);
+  matter.requiresReleaseConfirmation = true;
+}
+
+function recheckTrashedRelease(matter, project, releaseScope) {
+  // Legacy trash entries provide no evidence of the project goal at deletion.
+  if (hasStandaloneRelease(matter) && releaseScope !== scopeHash(matter, project)) invalidateRelease(matter);
+}
+
+// A change of status (including a batch dispatch followed by rollback) is
+// neither a change of requirements nor an approval of the pending version.
+function recheckMatterScope(matter, prior, projects, priorProjects = projects) {
+  const pending = hasStandaloneRelease(prior);
+  const verified = hasVerificationHistory(prior);
+  const scopeChanged = (pending || verified) &&
+    scopeHash(prior, priorProjects.find(p => p.id === prior.projectId)) !==
+    scopeHash(matter, projects.find(p => p.id === matter.projectId));
+  if (['done', 'cancelled'].includes(matter.status)) clearStandaloneRelease(matter);
+  else if (pending && (scopeChanged || matter.workRefs.length || !hasStandaloneRelease(matter))) {
+    invalidateRelease(matter);
+  } else if (prior?.requiresReleaseConfirmation) matter.requiresReleaseConfirmation = true;
+  // An edit followed by a revert is a new revision, even if the text matches.
+  if (verified && (scopeChanged || ['done', 'cancelled'].includes(prior.status) && prior.status !== matter.status)) {
+    matter.requirementsEpoch = (prior.requirementsEpoch ?? 0) + 1;
+  }
+  recheckSubmission(matter, projects);
+}
+
 function normalizeStoredMatter(raw, validProjectIds) {
   if (!isPlainObject(raw) || typeof raw.id !== 'string' || !MATTER_ID_PATTERN.test(raw.id)) return null;
   const title = truncateTitle(singleLineTitle(raw.title), LIMITS.maxMatterTitleChars);
@@ -1436,7 +1487,8 @@ function normalizeStoredMatter(raw, validProjectIds) {
     : '';
   const depIds = normalizeDepIdList(raw.depIds, LIMITS.maxMatterDepIds).filter(id => id !== raw.id);
   const suppressedWorkRefs = normalizeWorkRefs(raw.suppressedWorkRefs, LIMITS.maxSuppressedWorkRefs);
-  const stamp = typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : nowIso();
+  // Reading an undated legacy matter twice must not manufacture two identities.
+  const stamp = typeof raw.createdAt === 'string' ? raw.createdAt : typeof raw.updatedAt === 'string' ? raw.updatedAt : '';
   const doneAt = status === 'done' && typeof raw.doneAt === 'string' && raw.doneAt ? raw.doneAt : null;
   const verificationWorkRefs = normalizeWorkRefs(raw.verificationWorkRefs).filter(ref => workRefs.includes(ref));
   const pendingVerificationWorkRefs = normalizeWorkRefs(raw.pendingVerificationWorkRefs)
@@ -1476,6 +1528,8 @@ function normalizeStoredMatter(raw, validProjectIds) {
     depIds,
     involvement,
     targetMilestone,
+    ...(raw.requiresReleaseConfirmation === true && { requiresReleaseConfirmation: true }),
+    ...standaloneRelease(raw, workRefs),
     acceptanceCriteria: typeof raw.acceptanceCriteria === 'string' ? raw.acceptanceCriteria.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxCriteriaChars) : '',
     status,
     actionType,
@@ -1533,7 +1587,7 @@ function normalizeState(raw) {
   const trash = [];
   const trashIds = new Set();
   for (const entry of (Array.isArray(raw?.trash) ? raw.trash : [])) {
-    const clean = normalizeStoredTrashEntry(entry);
+    const clean = normalizeStoredTrashEntry(entry, projects);
     if (clean && !trashIds.has(clean.id)) {
       trashIds.add(clean.id);
       trash.push(clean);
@@ -1547,7 +1601,7 @@ function normalizeState(raw) {
     ...(turnEndScopes.length && { turnEndScopes }) };
 }
 
-function normalizeStoredTrashEntry(raw) {
+function normalizeStoredTrashEntry(raw, projects) {
   if (!isPlainObject(raw) || typeof raw.id !== 'string' || !TRASH_ID_PATTERN.test(raw.id)) return null;
   if (raw.kind !== 'project' && raw.kind !== 'matter') return null;
   const deletedAt = typeof raw.deletedAt === 'string' && raw.deletedAt ? raw.deletedAt : nowIso();
@@ -1558,6 +1612,7 @@ function normalizeStoredTrashEntry(raw) {
   if (raw.kind === 'matter') {
     const matter = normalizeStoredMatter(raw.matter, null);
     if (!matter) return null;
+    recheckTrashedRelease(matter, projects.find(p => p.id === matter.projectId), raw.releaseScope);
     const referencedByMatters = normalizeDepIdList(raw.referencedByMatters, LIMITS.maxMatters).filter(id => id !== matter.id);
     const referencedByProjects = Array.isArray(raw.referencedByProjects)
       ? [...new Set(raw.referencedByProjects.filter(id => typeof id === 'string' && PROJECT_ID_PATTERN.test(id)))].slice(0, LIMITS.maxProjects)
@@ -1565,6 +1620,7 @@ function normalizeStoredTrashEntry(raw) {
     const sharedWorkMatterIds = normalizeDepIdList(raw.sharedWorkMatterIds, LIMITS.maxMatters).filter(id => id !== matter.id);
     const suppressedWorkRefs = normalizeWorkRefs(raw.suppressedWorkRefs, LIMITS.maxSuppressedWorkRefs);
     return { id: raw.id, kind: 'matter', deletedAt, deletedBy, reason, matter, referencedByMatters, referencedByProjects,
+      ...(hasStandaloneRelease(matter) && { releaseScope: raw.releaseScope }),
       ...(suppressedWorkRefs.length && { suppressedWorkRefs }),
       ...(sharedWorkMatterIds.length && { sharedWorkMatterIds }) };
   }
@@ -1702,57 +1758,91 @@ function countFilesByWorkRef(store, readTurnArtifacts) {
 // Live and trashed matters together can exceed that limit.
 const WORK_AVAILABILITY_BATCH_SIZE = 200;
 
-async function inspectMatterWorks(matters, inspectWorks, inspectWork) {
-  const refs = [...new Set(matters.map(matter => matter.activeWorkRef).filter(Boolean))];
-  if (!refs.length) return new Map();
-  if (inspectWorks) {
-    const result = new Map();
-    for (let i = 0; i < refs.length; i += WORK_AVAILABILITY_BATCH_SIZE) {
-      const batch = refs.slice(i, i + WORK_AVAILABILITY_BATCH_SIZE);
+function availabilityRefs(state) {
+  const refs = new Set();
+  for (const matter of state.matters) {
+    if (matter.status === 'active') for (const ref of matter.workRefs) refs.add(ref);
+    else if (matter.activeWorkRef) refs.add(matter.activeWorkRef);
+  }
+  for (const entry of state.trash) {
+    if (entry.kind === 'matter' && entry.matter.activeWorkRef) refs.add(entry.matter.activeWorkRef);
+  }
+  return [...refs];
+}
+
+async function inspectMatterWorks(refs, inspectWorks, inspectWork) {
+  const result = new Map();
+  if (!inspectWorks && !inspectWork) return result;
+  for (let i = 0; i < refs.length; i += WORK_AVAILABILITY_BATCH_SIZE) {
+    const batch = refs.slice(i, i + WORK_AVAILABILITY_BATCH_SIZE);
+    if (inspectWorks) {
       try {
         const hints = await inspectWorks(batch);
         if (hints instanceof Map) for (const ref of batch) result.set(ref, hints.get(ref));
       } catch { /* An unavailable batch cannot authorize work in this view. */ }
+    } else {
+      await Promise.all(batch.map(async ref => {
+        try { result.set(ref, await inspectWork(ref)); }
+        catch { result.set(ref, undefined); }
+      }));
     }
-    return result;
   }
-  if (!inspectWork) return new Map();
-  return new Map(await Promise.all(refs.map(async ref => {
-    try { return [ref, await inspectWork(ref)]; }
-    catch { return [ref, undefined]; }
-  })));
+  return result;
+}
+
+// Reply permission and execution are independent. A queued command cannot
+// accept replies yet, and a completed ticket may still accept a follow-up.
+const liveWorkStages = new Set(['queued', 'routing', 'running', 'waiting', 'working', 'person', 'idle', 'cancelling']);
+const finalWorkStages = new Set(['ended', 'stopped', 'failed', 'completed', 'done', 'merged', 'closed', 'dropped', 'rejected', 'cancelled', 'aborted']);
+const workStage = info => info?.status?.stage ?? info?.status;
+
+function workActivity(refs, workInfo) {
+  let activity = 'ended';
+  for (const ref of refs) {
+    const info = workInfo.get(ref);
+    const status = info?.workRef !== undefined && info.workRef !== ref ? undefined : workStage(info);
+    if (liveWorkStages.has(status)) return 'live';
+    if (!finalWorkStages.has(status)) activity = 'unknown';
+  }
+  return activity;
 }
 
 function canSubmitActiveWork(ref, info) {
   // A completed ticket can be explicitly resumable. A failed assignment on a live ticket
   // is reported as { stage: 'person', action: 'failed' }, distinct from terminal work.
-  const status = info?.status?.stage ?? info?.status;
+  const status = workStage(info);
   return Boolean(ref) && info?.canSubmit === true && (info.workRef === undefined || info.workRef === ref)
-    && !['ended', 'stopped', 'failed', 'done', 'merged', 'closed', 'dropped', 'rejected', 'cancelled', 'cancelling', 'aborted', 'not_found', 'unavailable'].includes(status);
+    && (status === 'completed' || !finalWorkStages.has(status))
+    && !['cancelling', 'not_found', 'unavailable'].includes(status);
 }
 
 export async function readProjectsMattersView(store, { readOrganizationDirectory, readTurnArtifacts, inspectWork, inspectWorks } = {}) {
-  const targets = state => [...state.matters, ...state.trash.filter(entry => entry.kind === 'matter').map(entry => entry.matter)];
   const initial = readNormalized(store);
   const [{ organizations, organizationsAvailable }, workInfo] = await Promise.all([
     readOrganizationsSnapshot(readOrganizationDirectory),
-    inspectMatterWorks(targets(initial.state), inspectWorks, inspectWork),
+    inspectMatterWorks(availabilityRefs(initial.state), inspectWorks, inspectWork),
   ]);
   // Always return the latest snapshot. Bound follow-ups under a continuous stream of writes.
   let snapshot = readNormalized(store);
   for (let pass = 0; pass < 2 && (inspectWorks || inspectWork) && snapshot.revision !== initial.revision; pass++) {
-    const missing = targets(snapshot.state).filter(m => m.activeWorkRef && !workInfo.get(m.activeWorkRef));
+    const missing = availabilityRefs(snapshot.state).filter(ref => !workInfo.get(ref));
     if (!missing.length) break;
     const delta = await inspectMatterWorks(missing, inspectWorks, inspectWork);
     // A failed follow-up stays unavailable for this read even if another edit commits.
-    for (const { activeWorkRef: ref } of missing) workInfo.set(ref, delta.get(ref) ?? { canSubmit: false });
+    for (const ref of missing) workInfo.set(ref, delta.get(ref) ?? { canSubmit: false });
     snapshot = readNormalized(store);
   }
   const { revision, state } = snapshot;
   const filesByWorkRef = countFilesByWorkRef(store, readTurnArtifacts);
   const canSubmit = matter => canSubmitActiveWork(matter.activeWorkRef, workInfo.get(matter.activeWorkRef));
-  const trash = state.trash.map(entry => entry.kind === 'matter'
-    ? { ...entry, matter: { ...entry.matter, activeWorkCanSubmit: canSubmit(entry.matter) } }
+  // Only matterControlView may expose a verified version, including after restoration.
+  const publicMatter = ({ releaseCandidate, releaseCandidates, ...visible }) => ({
+    ...visible,
+    ...((releaseCandidate || releaseCandidates) && { requiresReleaseConfirmation: true }),
+    activeWorkCanSubmit: canSubmit(visible),
+  });
+  const trash = state.trash.map(({ releaseScope, ...entry }) => entry.kind === 'matter'
+    ? { ...entry, matter: publicMatter(entry.matter) }
     : entry);
 
   const matters = state.matters.map(matter => {
@@ -1767,11 +1857,11 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
     const text = [matter.shortSub, matter.needAction].join('\n');
     const reviewText = matter.status === 'attention' ? reviewProse(text) : text;
     return {
-      ...matter,
+      ...publicMatter(matter),
+      ...(matter.status === 'active' && matter.workRefs.length > 0 && { workActivity: workActivity(matter.workRefs, workInfo) }),
       ...(matterIds?.length && { matterIds }),
       ...(reviewText !== text && { reviewText }),
       autonomyGranted: hasAutonomyGrant(matter, projectObj),
-      activeWorkCanSubmit: canSubmit(matter),
       ticketCount: matter.workRefs.length,
       fileCount: fileUrls.size,
       decisionCount: matter.decisions.length,
@@ -1818,13 +1908,7 @@ function saveWithCas(store, expectedRevision, mutator, capture, { beforeProjectA
     }
     for (const matter of nextState.matters) {
       const prior = state.matters.find(item => item.id === matter.id);
-      // An edit followed by a revert is a new revision, even if the text matches.
-      if (hasVerificationHistory(prior) && (scopeHash(prior, state.projects.find(p => p.id === prior.projectId)) !==
-          scopeHash(matter, nextState.projects.find(p => p.id === matter.projectId)) ||
-          ['done', 'cancelled'].includes(prior.status) && prior.status !== matter.status)) {
-        matter.requirementsEpoch = (prior.requirementsEpoch ?? 0) + 1;
-      }
-      recheckSubmission(matter, nextState.projects);
+      recheckMatterScope(matter, prior, nextState.projects, state.projects);
     }
     if (changes.size) beforeProjectAssetsChange?.(changes);
     const saved = store.save(PROJECTS_MATTERS_SETTING_ID, expectedRevision, nextState);
@@ -2321,6 +2405,8 @@ export async function mutateMatter(store, input, options = {}) {
         deletedBy: options.deletedBy === 'jarvis' ? 'jarvis' : 'user',
         reason,
         matter: deletedMatter,
+        ...(hasStandaloneRelease(matter) &&
+          { releaseScope: scopeHash(matter, state.projects.find(p => p.id === matter.projectId)) }),
         ...(suppressedWorkRefs && { suppressedWorkRefs }),
         ...(sharedWorkMatterIds.length && { sharedWorkMatterIds }),
         referencedByMatters,
@@ -2524,7 +2610,7 @@ export async function mutateMatter(store, input, options = {}) {
       if (matter.status !== 'paused') throw new UserError('只有已暂停的事项才能恢复推进', 409);
       matter.status = 'active';
       matter.actionType = null;
-      matter.shortSub = '已恢复推进，等待团队接续';
+      matter.shortSub = matter.activeWorkRef || options.workRef ? '已恢复推进，等待团队接续' : '已恢复，等待安排处理';
       pushTimeline(matter, '用户恢复推进该事项', { at: timestamp });
       matter.updatedAt = timestamp;
       return state;
@@ -2716,6 +2802,7 @@ export async function mutateTrash(store, input, options = {}) {
         depIds: (entry.matter.depIds || []).filter(id => id !== restoredId && existingMatterIds.has(id)),
         updatedAt: timestamp,
       }, validProjectIds);
+      recheckTrashedRelease(restoredMatter, restoredProject, entry.releaseScope);
       const owners = restoredMatter.activeWorkRef
         ? state.matters.filter(peer => peer.activeWorkRef === restoredMatter.activeWorkRef)
         : [];
@@ -4312,11 +4399,7 @@ function projectMatterTurn(projection, {
       }
       sharedDispatch = true;
     }
-    if (hasVerificationHistory(prior) && scopeHash(prior, state.projects.find(p => p.id === prior.projectId)) !==
-        scopeHash(matter, state.projects.find(p => p.id === matter.projectId))) {
-      matter.requirementsEpoch = (prior.requirementsEpoch ?? 0) + 1;
-    }
-    recheckSubmission(matter, state.projects);
+    recheckMatterScope(matter, prior, state.projects);
     const ended = confirmedEnd && matter.id === endTarget && matter.status === suggested.status;
     if (ended) recordEndTurn(state, endAuthorization);
     projection.changed = true;

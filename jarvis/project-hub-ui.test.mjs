@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { openMatterServers } from './projects-matters.test-helpers.mjs';
+import { createMatterControlFixture, createMatterControlTransport, openMatterServers } from './projects-matters.test-helpers.mjs';
 import { Store } from './store.mjs';
 import { extractAndApplyMatterUpdate, mutateMatter, mutateProject, mutateTrash, readProjectsMattersView } from './projects-matters.mjs';
 
@@ -54,10 +54,12 @@ function inquiryHubData() {
   };
 }
 
-async function openInquiryHub(t, hash, data = inquiryHubData()) {
+async function openInquiryHub(t, hash, data = inquiryHubData(), options = {}) {
   const store = new Store(':memory:');
   t.after(() => store.close());
+  for (const matter of data.matters) matter.createdAt ??= '2026-12-01T00:00:00.000Z';
   store.save('projects-matters', 0, data);
+  const control = createMatterControlFixture(store, options);
   const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
     url: 'http://example.invalid/' + hash, runScripts: 'outside-only', pretendToBeVisual: true,
   });
@@ -75,12 +77,17 @@ async function openInquiryHub(t, hash, data = inquiryHubData()) {
     }
     if (path === '/api/projects-matters' && method === 'GET') {
       await initialLoad.promise;
-      const view = await readProjectsMattersView(store);
+      const view = await readProjectsMattersView(store, options);
       delete view.matters.find(m => m.id === 'legacy').kind;
       return Response.json(view);
     }
-    assert.equal(method, 'PUT');
     const payload = JSON.parse(body);
+    if (path.startsWith('/api/matters/')) {
+      assert.equal(method, 'POST');
+      writes.push({ ...payload, path });
+      return Response.json(await control(path, payload));
+    }
+    assert.equal(method, 'PUT');
     writes.push(payload);
     if (path === '/api/projects-matters/matters') return Response.json(await mutateMatter(store, payload));
     if (path === '/api/projects-matters/projects') return Response.json(await mutateProject(store, payload));
@@ -98,6 +105,222 @@ async function openInquiryHub(t, hash, data = inquiryHubData()) {
   return { w, d, byId, pm, store, writes, client: w.sampleClient };
 }
 
+test('work activity on the hub and sheet keeps live, uncertain and external history out of dispatch', async t => {
+  const data = inquiryHubData();
+  data.projects[1].mode = 'external';
+  data.matters.push(
+    { id: 'batch', projectId: 'p', title: '仍在处理', status: 'active', workRefs: ['JW-live', 'JW-old'], activeWorkRef: null },
+    { id: 'queue', projectId: 'p', title: '已排队', status: 'active', workRefs: ['JW-q'], activeWorkRef: 'JW-q' },
+    { id: 'lost', projectId: 'p', title: '暂时离线', status: 'active', workRefs: ['JW-lost'] },
+    { id: 'ext', projectId: 'other', title: '手动记录', status: 'active', workRefs: ['JW-ended'], activeWorkRef: 'JW-ended' },
+  );
+  const { d, pm, byId } = await openInquiryHub(t, '#projects/p/p', data, {
+    inspectWork: workRef => ({ workRef, canSubmit: false,
+      status: ({ 'JW-live': 'running', 'JW-q': 'queued', 'JW-lost': 'unavailable' })[workRef] ?? 'completed' }),
+  });
+  for (const id of ['batch', 'queue', 'lost', 'ext']) {
+    if (id === 'ext') d.querySelector('[data-ph-project-tab="other"]').click();
+    const row = d.querySelector('.ph-focus-row[data-ph-item-id="' + id + '"]');
+    assert.equal(row.querySelector('.ph-pill').textContent, id === 'lost' ? '状态待核实' : '进行中');
+    row.click();
+    assert.equal(byId('ph-dr-dispatch'), null);
+    assert.equal(pm.isWaitingForDispatch(pm.getMatter(id)), false);
+    pm.openMatter(id);
+    assert.equal(byId('pm-dispatch-matter-btn'), null);
+    assert.equal(d.querySelector('.pm-status-chip').textContent, id === 'lost' ? '状态待核实' : '推进中');
+    pm.closeSheet();
+  }
+});
+
+test('focus rows distinguish waiting for dispatch from live, manual and dependency-blocked work', async t => {
+  const data = inquiryHubData();
+  data.projects[1].mode = 'external';
+  data.matters.push(
+    { id: 'live', projectId: 'p', status: 'active', title: '已派工', activeWorkRef: 'JW-live', workRefs: ['JW-live'] },
+    { id: 'ended', projectId: 'p', status: 'active', title: '旧任务', activeWorkRef: 'JW-ended', workRefs: ['JW-ended'] },
+    { id: 'dependent', projectId: 'p', status: 'active', title: '需要前置成果', depIds: ['live'] },
+    { id: 'manual', projectId: 'other', status: 'active', title: '手动跟进' },
+  );
+  const { d } = await openInquiryHub(t, '#projects/p/p', data, {
+    inspectWork: workRef => workRef === 'JW-live'
+      ? { workRef, status: 'running', canSubmit: true } : { workRef, status: 'completed', canSubmit: false },
+  });
+  const pill = id => d.querySelector(`.ph-focus-row[data-ph-item-id="${id}"] .ph-pill`);
+  for (const id of ['active', 'ended']) {
+    assert.equal(pill(id).textContent, '待安排');
+    assert.ok(pill(id).classList.contains('ph-pill-neutral'));
+  }
+  assert.equal(pill('live').textContent, '进行中');
+  assert.equal(pill('dependent').textContent, '等待前置事项');
+  d.querySelector('[data-ph-project-tab="other"]').click();
+  assert.equal(pill('manual').textContent, '进行中');
+});
+
+test('drawer dispatch retries a saved choice without repeating it or overwriting the user draft', async t => {
+  const data = inquiryHubData();
+  data.matters.push({ id: 'decision', projectId: 'p', title: '核对选项', status: 'attention', actionType: 'decide',
+    options: [{ id: 'use', title: '采用横版' }] });
+  const { w, d, pm, byId, client, writes } = await openInquiryHub(t, '#projects/item/decision', data);
+  const sent = [];
+  client.canSubmitFromMatter = () => true;
+  client.submitFromMatter = async payload => {
+    sent.push(payload);
+    return { admitted: Promise.resolve({ ok: sent.length > 1, error: '对话中断' }) };
+  };
+  const toast = () => byId('ph-toast-host').textContent;
+  d.querySelector('.ph-decision-actions button').click();
+  await until(() => !pm.isSaving() && toast().includes('对话中断'), 'decision recorded before admission failed');
+  assert.equal(byId('ph-dr-dispatch')?.textContent, '交给贾维斯安排');
+  byId('ph-dr-title').value = '还没保存的标题';
+  byId('ph-dr-title').dispatchEvent(new w.Event('input'));
+  byId('ph-dr-dispatch').click();
+  assert.equal(sent.length, 1);
+  assert.match(toast(), /先保存/);
+  assert.equal(byId('ph-dr-title').value, '还没保存的标题');
+  byId('ph-dr-title').value = '核对选项';
+  byId('ph-dr-title').dispatchEvent(new w.Event('input'));
+  byId('ph-dr-dispatch').click();
+  await until(() => toast().includes('已交给贾维斯安排派单'), 'retry admitted');
+  assert.equal(sent.length, 2);
+  assert.deepEqual([...sent[1].contextTagIds], ['matter:decision', 'proj:p']);
+  assert.match(sent[1].text, /采用横版/);
+  assert.equal(writes.length, 1);
+  assert.equal(byId('ph-detail-backdrop').hidden, false);
+});
+
+test('drawer dispatch opens the prepared chat draft only when no draft would be lost', async t => {
+  const { byId, client, writes } = await openInquiryHub(t, '#projects/item/active');
+  client.canSubmitFromMatter = () => false;
+  byId('input').value = '未发送';
+  byId('ph-dr-dispatch').click();
+  assert.equal(byId('input').value, '未发送');
+  assert.equal(byId('ph-detail-backdrop').hidden, false);
+  byId('input').value = '';
+  byId('ph-dr-dispatch').click();
+  await until(() => !byId('conversation-page').hidden, 'chat draft visible');
+  assert.match(byId('input').value, /优化动效/);
+  assert.deepEqual(writes, []);
+});
+
+test('resuming from the hub requires a choice when several tasks have no current selection', async t => {
+  const data = inquiryHubData();
+  data.matters.push({ id: 'paused', projectId: 'p', title: '继续处理', status: 'paused',
+    activeWorkRef: null, workRefs: ['JW-first', 'JW-second'] });
+  const { d, byId, writes } = await openInquiryHub(t, '#projects/p/p', data);
+  d.querySelector('.ph-focus-row[data-ph-item-id="paused"] .ph-hover-act').click();
+  await until(() => byId('pm-confirm-resume-btn'), 'inline resume selector visible');
+  assert.equal(d.querySelector('[aria-label="选择要恢复的任务"]').value, '');
+  assert.ok(byId('pm-confirm-resume-btn').disabled);
+  assert.deepEqual(writes, []);
+});
+
+test('drawer rework opens the inline review form after navigation without focusing or overwriting chat', async t => {
+  const data = inquiryHubData();
+  data.matters.push({ id: 'review', projectId: 'p', title: '核对交付', status: 'attention', actionType: 'accept',
+    activeWorkRef: 'JW-review', workRefs: ['JW-review'] });
+  const { w, d, byId, writes } = await openInquiryHub(t, '#projects/item/review', data);
+  const input = byId('input');
+  input.value = '尚未发送的对话草稿';
+  let focused = false;
+  input.addEventListener('focus', () => { focused = true; });
+  const reject = () => [...d.querySelectorAll('.ph-decision-actions button')].find(b => b.textContent === '退回修改').click();
+  byId('ph-dr-title').value = '修改中的标题';
+  byId('ph-dr-title').dispatchEvent(new w.Event('input', { bubbles: true }));
+  reject();
+  assert.equal(byId('ph-unsaved-backdrop').hidden, false);
+  byId('ph-unsaved-stay').click();
+  assert.equal(byId('ph-dr-title').value, '修改中的标题');
+  assert.equal(w.location.hash, '#projects/item/review');
+  reject();
+  byId('ph-unsaved-discard').click();
+  await until(() => !byId('conversation-page').hidden && byId('pm-direct-response'), 'inline rework form visible');
+  assert.equal(w.location.hash, '');
+  assert.equal(byId('ph-detail-backdrop').hidden, true);
+  assert.equal(byId('pm-direct-response').getAttribute('aria-label'), '修改要求');
+  assert.equal(d.querySelector('.pm-sheet-title').textContent, '核对交付');
+  assert.equal(input.value, '尚未发送的对话草稿');
+  assert.equal(focused, false);
+  byId('pm-sheet-back-btn').click();
+  // A drawer entered while already on the workbench will not get a hashchange.
+  w.projectHubUI.enter('#projects/item/review');
+  reject();
+  assert.equal(byId('pm-direct-response').getAttribute('aria-label'), '修改要求');
+  assert.deepEqual(writes, []);
+});
+
+test('drawer navigation never overrides a later open, close or route, including when already at home', async t => {
+  const data = inquiryHubData();
+  data.matters.push({ id: 'review', projectId: 'p', title: '核对交付', status: 'attention', actionType: 'accept',
+    activeWorkRef: 'JW-review', workRefs: ['JW-review'] });
+  const { w, d, byId, pm } = await openInquiryHub(t, '#projects/item/review', data);
+  pm.openMatterAfterNav('review', 'rework');
+  w.location.hash = '';
+  pm.openMatter('active');
+  await until(() => !byId('conversation-page').hidden, 'home route activated');
+  await delay(10);
+  assert.equal(d.querySelector('.pm-sheet-title')?.textContent, '优化动效');
+  pm.closeSheet();
+  pm.openMatterAfterNav('review', 'rework');
+  await delay(10);
+  assert.equal(byId('pm-direct-response')?.getAttribute('aria-label'), '修改要求');
+  pm.openMatterAfterNav('active');
+  pm.closeSheet();
+  await delay(10);
+  assert.equal(pm.isSheetOpen(), false);
+  w.location.hash = '#projects/item/review';
+  await until(() => !byId('ph-detail-backdrop').hidden, 'review drawer reopened');
+  pm.openMatterAfterNav('review', 'rework');
+  w.addEventListener('hashchange', () => { w.location.hash = '#settings'; }, { once: true });
+  w.location.hash = '';
+  await until(() => w.location.hash === '#settings', 'another route selected');
+  assert.equal(pm.isSheetOpen(), false);
+});
+
+for (const [action, milestone, label] of [
+  ['merge', '合并 main', '确认其余版本合并'], ['deploy', '更新生产', '确认其余版本上线'],
+]) test('drawer and sheet confirm only remaining PRs at the same milestone for ' + action, async t => {
+  const data = inquiryHubData();
+  data.matters.push({ id: 'review', projectId: 'p', title: '核对交付', status: 'attention', actionType: 'accept',
+    targetMilestone: milestone, activeWorkRef: 'JW-review', workRefs: ['JW-review'] });
+  const { w, d, pm, client, byId } = await openInquiryHub(t, '#projects/item/review', data);
+  const pending = { repository: 'team/web', prNumber: 42, action, baseRef: 'main',
+    baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40), candidateTreeSha: 'c'.repeat(40), acceptanceSpecDigest: 'd'.repeat(64) };
+  const settled = { repository: 'team/app', prNumber: 41, action };
+  const api = client.api, requests = [], prompts = [];
+  client.api = async (path, method, body) => {
+    if (method === 'POST') {
+      requests.push({ path, body: structuredClone(body) });
+      throw new Error('版本已更新，请重新确认');
+    }
+    const view = await api(path, method, body);
+    if (path === '/api/projects-matters') Object.assign(view.matters.find(m => m.id === 'review'),
+      { releaseCandidate: pending, settledReleaseCandidates: [settled] });
+    return view;
+  };
+  await pm.refresh({ force: true });
+  w.confirm = message => { prompts.push(message); return true; };
+  const advance = [...d.querySelectorAll('.ph-decision-actions button')].find(b => b.textContent === label);
+  assert.ok(advance, label);
+  advance.click();
+  await until(() => !pm.isSaving(), 'drawer confirmation sent');
+  byId('ph-dr-open-chat').click();
+  await until(() => !byId('conversation-page').hidden && byId('pm-accept-next-btn'), 'workbench review visible');
+  assert.equal(byId('pm-accept-next-btn').textContent, label);
+  byId('pm-accept-next-btn').click();
+  await until(() => !pm.isSaving(), 'sheet confirmation sent');
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0], prompts[1]);
+  assert.equal(requests.length, 2);
+  for (const { path, body } of requests) {
+    assert.equal(path, '/api/matters/review/review');
+    assert.equal(body.decision, 'accept_advance');
+    assert.equal(body.nextMilestone, milestone);
+    assert.equal(body.confirmedRelease, true);
+    assert.deepEqual(body.releaseCandidate, pending);
+    assert.equal(body.settledReleaseCandidates, undefined);
+  }
+});
+
 test('overview accepts reported and manual work once each and leaves the next action enabled', async t => {
   const data = inquiryHubData();
   data.matters.push(
@@ -107,7 +330,9 @@ test('overview accepts reported and manual work once each and leaves the next ac
       shortSub: '已交付，待你验收',
       activeWorkRef: 'JW-sample-review', verificationWorkRefs: ['JW-sample-review'], workRefs: ['JW-sample-review'] },
   );
-  const { d, byId, pm, writes } = await openInquiryHub(t, '#projects/p/p', data);
+  const { d, byId, pm, writes } = await openInquiryHub(t, '#projects/p/p', data, {
+    inspectWork: workRef => ({ workRef, status: 'completed', canSubmit: false }),
+  });
   byId('ph-subtab-overview').click();
   const saving = [];
   d.addEventListener('jarvis:matters-updated', () => saving.push(pm.isSaving()));
@@ -131,7 +356,10 @@ test('overview accepts reported and manual work once each and leaves the next ac
     assert.equal(action('inbox').disabled, false);
   }
   assert.deepEqual(saving, [false, false]);
-  assert.deepEqual(writes.map(w => [w.action, w.id]), [['accept_done', 'report'], ['accept_done', 'manual']]);
+  assert.deepEqual(writes.map(w => [w.decision, w.path, w.workRef]), [
+    ['accept_done', '/api/matters/report/review', undefined],
+    ['accept_done', '/api/matters/manual/review', 'JW-sample-review'],
+  ]);
 });
 
 test('drawer acceptance keeps edits made before and during the request and saves them against the accepted status', async t => {
@@ -157,7 +385,7 @@ test('drawer acceptance keeps edits made before and during the request and saves
   assert.match(byId('ph-toast-host').textContent, /验收通过.*已完成.*未保存.*保留/);
   byId('ph-dr-save').click();
   await until(() => !pm.isSaving(), 'local edits saved separately');
-  assert.deepEqual(writes.map(w => w.action), ['accept_done', 'update']);
+  assert.deepEqual(writes.map(w => w.decision ?? w.action), ['accept_done', 'update']);
   assert.equal(pm.getMatter('review').status, 'done');
   assert.equal(pm.getMatter('review').title, '核对表格格式');
   assert.equal(pm.getMatter('review').note, '后续核对页码');
@@ -169,13 +397,13 @@ for (const race of ['same revision', 'newer revision', 'different conversation']
     const data = inquiryHubData();
     data.matters.push({ id: 'review', projectId: 'p', title: '核对目录', status: 'attention', actionType: 'accept' });
     const { w, byId, pm, store, writes, client } = await openInquiryHub(t, '#projects/item/review', data);
-    const committed = Promise.withResolvers();
+    let revision;
     const release = Promise.withResolvers();
     const api = client.api;
     client.api = async (...args) => {
       const view = await api(...args);
-      if (args[2]?.action === 'accept_done') {
-        committed.resolve(view.revision);
+      if (args[2]?.decision === 'accept_done') {
+        revision = view.revision;
         await release.promise;
       }
       return view;
@@ -186,7 +414,7 @@ for (const race of ['same revision', 'newer revision', 'different conversation']
     };
     edit('ph-dr-title', '我的目录');
     byId('pm-accept-done-btn').click();
-    const revision = await committed.promise;
+    await until(() => Number.isSafeInteger(revision), 'review committed before its reply is delivered');
     if (race === 'different conversation') client.state.binding = { conversationId: 'other-sample', generation: 1 };
     if (race === 'newer revision') {
       await mutateMatter(store, { action: 'update', revision, id: 'review', note: '另一窗口补充的备注',
@@ -205,7 +433,7 @@ for (const race of ['same revision', 'newer revision', 'different conversation']
     if (race === 'different conversation') {
       byId('ph-dr-save').click();
       await delay(0);
-      assert.deepEqual(writes.map(w => w.action), ['accept_done']);
+      assert.deepEqual(writes.map(w => w.decision), ['accept_done']);
       return;
     }
     assert.equal(byId('ph-dr-status').value, 'done');
@@ -213,7 +441,7 @@ for (const race of ['same revision', 'newer revision', 'different conversation']
     assert.match(byId('ph-toast-host').textContent, /未保存.*保留/);
     byId('ph-dr-save').click();
     await until(() => !pm.isSaving(), 'draft saved at latest revision');
-    assert.deepEqual(writes.map(w => w.action), ['accept_done', 'update']);
+    assert.deepEqual(writes.map(w => w.decision ?? w.action), ['accept_done', 'update']);
     assert.equal(writes[1].revision, latestRevision);
     const saved = pm.getMatter('review');
     assert.equal(saved.status, 'done');
@@ -389,7 +617,7 @@ test('a rejected acceptance unlocks controls rebuilt during the request and keep
   byId('ph-dr-title').value = '核对更新后的结果';
   byId('ph-dr-title').dispatchEvent(new w.Event('input', { bubbles: true }));
   await until(() => !pm.isSaving(), 'unmet dependency rejected');
-  assert.deepEqual(writes.map(w => w.action), ['accept_done']);
+  assert.deepEqual(writes.map(w => w.decision), ['accept_done']);
   assert.equal(pm.getMatter('review').status, 'attention');
   assert.equal(byId('ph-dr-save').disabled, false);
   assert.equal(byId('pm-accept-done-btn').disabled, false);
@@ -417,7 +645,7 @@ test('undoing a local edit after a remote change allows review and retry without
   assert.equal(byId('ph-dr-title').value, '新标题');
   byId('ph-dr-done').click();
   await until(() => !pm.isSaving(), 'retry with the latest record');
-  assert.deepEqual(writes.map(w => w.action), ['mark_done']);
+  assert.deepEqual(writes.map(w => [w.path, w.markDone]), [['/api/matters/active/complete', true]]);
   assert.equal(pm.getMatter('active').status, 'done');
   assert.equal(pm.getMatter('active').title, '新标题');
 });
@@ -825,6 +1053,7 @@ test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inb
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
   const { app, origin, endpoint, request } = await openMatterServers(t, dir, upstream);
+  const requestControl = await createMatterControlTransport({ app, origin, request });
   const modelState = app.store.setting('model');
   app.store.save('model', modelState.revision, {
     ...modelState.value,
@@ -847,14 +1076,15 @@ test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inb
       ev.preventDefault();
     });
     w.fetch = (url, options = {}) => {
-      if (forceNextConflict && String(url).includes('/api/projects-matters/') && options.method === 'PUT') {
+      const control = String(url).includes('/api/matters/');
+      if (forceNextConflict && control && options.method === 'POST') {
         forceNextConflict = false;
         return Promise.resolve(new Response(JSON.stringify({ error: '项目与事项已在其他窗口更新' }), {
           status: 409,
           headers: { 'Content-Type': 'application/json' },
         }));
       }
-      return request(new URL(url, origin), options);
+      return (control ? requestControl : request)(new URL(url, origin), options);
     };
     w.structuredClone = structuredClone;
     w.TextDecoder = TextDecoder;
@@ -1141,7 +1371,7 @@ test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inb
     userText: '关联工单',
     contextTags: [{ id: `matter:${xssMatter.id}`, kind: 'matter', matterId: xssMatter.id, name: xssMatter.title }],
     gatewayReceipts: [{ operation: 'new', workRef: 'JW-ph-99' }],
-    conversationId: 'conv-ph-99',
+    conversationId: app.store.sessionBinding().conversationId,
   });
   await w.jarvisProjectsMatters.refresh({ force: true });
   byId('ph-subtab-projects').click();
