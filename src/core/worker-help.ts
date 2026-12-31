@@ -81,6 +81,18 @@ export function workerHelpEnabled(ticket: Ticket, origin: Trigger | undefined): 
 export const workerHelpNativeRequestId = (assignmentId: string, inputIds: string[]): string =>
   key('worker-help-delivery', assignmentId, ...inputIds)
 
+/** An upstream request belongs to one branch and one revision, even across Worker replacement. */
+export const forwardedHelpId = (ticketId: string, branchId: string, request: Pick<WorkerHelpRequest, 'id' | 'revision'>) =>
+  key('forwarded-help', ticketId, branchId, request.id, String(request.revision))
+
+/** Keep coordinator-only inputs private even when an older ticket has just one of the two markers. */
+export function isForwardedHelp(ticket: Ticket, request: string | WorkerHelpRequest): boolean {
+  const state = ticket.workerHelp
+  const id = typeof request === 'string' ? request : request.id
+  const item = typeof request === 'string' ? state?.requests.find(row => row.id === id) : request
+  return item?.forwarded === true || state?.forwarded?.includes(id) === true
+}
+
 /** The snapshot replaces every previous state at once, so a poll may safely skip intermediate progress reports. */
 export function workerHelpSnapshot(ticket: Ticket): WorkerHelpSnapshot {
   return { sequence: ticket.workerHelp?.sequence ?? 0, requests: structuredClone(ticket.workerHelp?.requests ?? []),
@@ -116,7 +128,7 @@ export function recordWorkerHelp(ticket: Ticket, report: WorkerHelpReport): void
   const state = ticket.workerHelp ??= { sequence: 0, requests: [] } as WorkerHelpState
   for (const id of new Set(report.resolved)) {
     const request = state.requests.find(item => item.id === id && item.assignmentId === assignment.id)
-    if (!request || request.forwarded || state.forwarded?.includes(id)) throw new Error('Unknown Worker help request')
+    if (!request || isForwardedHelp(ticket, request)) throw new Error('Unknown Worker help request')
     if (request.status === 'resolved') continue
     if (request.status !== 'answered' || !answerRead(ticket, request)) throw new Error('Read and verify the parent answer before resolving Worker help')
     request.status = 'resolved'
@@ -130,7 +142,7 @@ export function recordWorkerHelp(ticket: Ticket, report: WorkerHelpReport): void
       && JSON.stringify(request.supply) === JSON.stringify(data.supply)
       && JSON.stringify(request.preparation) === JSON.stringify(data.preparation)
     const previous = state.requests.find(item => item.assignmentId === assignment.id && item.status !== 'resolved'
-      && !item.forwarded && !state.forwarded?.includes(item.id)
+      && !isForwardedHelp(ticket, item)
       && (id ? item.id === id : match(item)))
     if (id && !previous) throw new Error('Unknown or resolved Worker help request')
     if (!previous) {

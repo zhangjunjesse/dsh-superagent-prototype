@@ -200,6 +200,10 @@ export class NativeTransport {
     }
     if (method === 'receipt') return this.store?.get(`native-transport:delivery:${input.id}`) ?? null;
     if (!this.callbacks || !this.store) throw new Error('Native application callbacks are not installed');
+    if (method === 'activity') {
+      if (typeof input?.sessionId !== 'string' || !input.sessionId.startsWith('router/')) throw new Error('Invalid native router activity');
+      return this.notify({ kind: 'activity', sessionId: input.sessionId });
+    }
     if (method === 'stopDelivery') {
       if (!this.callbacks.authorizeCapabilityStop) throw new Error('Native capability stop authorization is unavailable');
       const authorized = this.callbacks.authorizeCapabilityStop(input.operationId);
@@ -251,6 +255,10 @@ export class NativeTransport {
     if (method === 'event') return this.consume(input);
     throw new Error('Unsupported native owner operation');
   }
+  notify(event) {
+    this.callbacks.event(event);
+    for (const listener of this.listeners) listener(event);
+  }
   consume({ seq, event }) {
     if (!Number.isSafeInteger(seq) || seq < 1 || !event?.sessionId) throw new Error('Invalid native event');
     return this.store.atomic(() => {
@@ -260,8 +268,8 @@ export class NativeTransport {
       if (event.kind === 'status' || event.kind === 'restored') this.views.set(event.sessionId, { id: event.sessionId, status: event.status });
       else if (event.kind === 'disposed') this.views.delete(event.sessionId);
       const delivered = event.kind === 'error' ? { ...event, error: reviveError(event.error) } : event;
-      this.callbacks.event(delivered);
-      for (const listener of this.listeners) listener(delivered);
+      // Advance past any old journaled pings without refreshing a new watchdog.
+      if (delivered.kind !== 'activity') this.notify(delivered);
       this.store.set(this.cursorKey, seq);
       return { cursor: seq };
     });

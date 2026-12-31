@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Engine } from '../src/core/index.ts'
+import { Engine, key } from '../src/core/index.ts'
 import { retryRelay } from '../src/core/router-recovery.ts'
 import { messageId } from '../src/app/delivery.ts'
 import { Store } from '../src/app/store.ts'
@@ -87,28 +87,71 @@ it('isolates work, keeps vetoes in valid 8 KiB JSON, and preserves full immutabl
   expect(() => router.begin({ ...input, text: '替换内容' })).toThrow('已改变')
 })
 
-it('records exactly one dispatch when MasterAssessor releases the evaluation inside the scoped Sessions command', async () => {
+function gatewayCandidate() {
   const workspace = join(directory, 'workspace')
   mkdirSync(workspace)
   const native = controlledNative()
+  const inspect = vi.spyOn(native.native.sessions, 'inspect')
   const runtime = createProcessRuntime({ instanceId: 'root', organizationName: '分派组', brainName: '助理',
     stateDir: join(directory, 'state'), workspace, model: { provider: 'fixture', model: 'test' },
     workerTools: ['read'], maxWorkers: 1 }, {
     run: async () => { throw new Error('A gateway submission should not require a chat turn') },
     cancel: async () => ({}),
   }, { native: native.native })
-  try {
-    await runtime.ready
-    const app = runtime['original'].runtime
-    const release = vi.spyOn(app.assessor, 'release')
+  const submit = async () => {
     const text = '只读检查本次提交的改动清单。'
     await runtime.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
       origin: { conversationId: 'conversation', userMessageId: 'request', source: 'user', text, at: new Date().toISOString() } })
-    const turn = await vi.waitFor(() => {
+    return vi.waitFor(() => {
       const candidate = native.deliveries.find(item => item.text.startsWith('{') && JSON.parse(item.text).kind === 'candidate')
       if (!candidate) throw new Error('Waiting for the original router card')
       return candidate
     }, { timeout: 5000 })
+  }
+  return { runtime, native, inspect, submit }
+}
+
+it('keeps a real orchestrator_read alive, cancels only the expired native session and dispatches once', async () => {
+  const { runtime, native, inspect, submit } = gatewayCandidate()
+  const cancel = vi.spyOn(native.native.executor, 'cancel')
+  try {
+    await runtime.ready
+    // Advance only the watchdog. Evaluation deadlines still use the independent policy clock.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const first = await submit(), app = runtime['original'].runtime
+    const resource = 'trigger/' + JSON.parse(first.text).trigger_id
+    const history = events(first.requestId, 'UNKNOWN')
+    history[2] = { type: 'turn/end', seq: SessionSeq(3), time: Date.now(), data: { turn: 1,
+      reason: { kind: 'error', error: { code: 'UNKNOWN', message: '这次请求已失效。' } } } }
+    inspect.mockResolvedValueOnce(history)
+    await vi.advanceTimersByTimeAsync(70_000)
+    await first.tool('orchestrator_read', { resource })
+    await vi.advanceTimersByTimeAsync(89_999)
+    expect(cancel).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(first.sessionId, false)
+    expect(inspect).toHaveBeenCalledWith(first.sessionId)
+    await expect(first.tool('orchestrator_read', { resource })).rejects.toThrow()
+    const second = await vi.waitFor(() => {
+      const next = native.deliveries.find(turn => turn.sessionId === first.sessionId.replace(/e1$/, 'e2'))
+      if (!next) throw new Error('Waiting for the authorized retry ' + JSON.stringify(pendingRouterRequests(app.store)))
+      return next
+    })
+    await routeOriginal(second)
+    expect(app.store.tickets.list()).toHaveLength(1)
+    expect(app.engine.router.pending()).toEqual([])
+    expect(pendingRouterRequests(app.store)).toEqual([])
+    expect(native.errors).toEqual([])
+  } finally { vi.useRealTimers(); await runtime.close() }
+}, 15_000)
+
+it('records exactly one dispatch when MasterAssessor releases the evaluation inside the scoped Sessions command', async () => {
+  const { runtime, native, submit } = gatewayCandidate()
+  try {
+    await runtime.ready
+    const app = runtime['original'].runtime
+    const release = vi.spyOn(app.assessor, 'release')
+    const turn = await submit()
     const [request] = pendingRouterRequests(app.store)
     expect(request).toMatchObject({ sessionId: turn.sessionId, instanceId: 'root' })
     const ledger = new DecisionLedger(app.store, 'root')
@@ -199,6 +242,222 @@ it('recovers only a matching native terminal event after lost delivery and never
   expect(await runScopedRouterTurn(router, input, owner)).toMatchObject({ state: 'decided' })
   expect(run).toHaveBeenCalledTimes(1)
   expect(run.mock.calls[0]![0].sessionId).toBe('router/dev/JW-1/e2')
+})
+
+it('persists the issued native address and recovers legacy rows for both attempts without rewriting them', () => {
+  const work = { ...input, nativeRelayId: 'review-redelivery:old:1' }
+  const first = begin(work)
+  expect(first.nativeRequestId).toBe(key(work.nativeRelayId))
+  const check = (request: ScopedRouterRequest) => {
+    restart()
+    const saved = router.lookup(work.requestId)!
+    expect(saved.nativeRequestId).toBe(request.nativeRequestId)
+    expect(router.request(input, saved).nativeRequestId).toBe(request.nativeRequestId)
+    const { nativeRequestId, ...legacy } = saved
+    store.set(store.keys('router:request:')[0]!, legacy)
+    restart()
+    expect(router.begin(work)).toEqual({ state: 'reconcile', request })
+    expect(router.lookup(work.requestId)).toEqual(legacy)
+  }
+  check(first)
+  const next = router.failed(work, first, 'TIMEOUT')
+  if (next.state !== 'run') throw new Error('Expected one retry')
+  expect(next.request.nativeRequestId).not.toBe(first.nativeRequestId)
+  check(next.request)
+})
+
+it('expires after 80ms of reasoning alone, without waiting for the 320ms total limit', async () => {
+  vi.useFakeTimers()
+  let think!: () => void
+  const owner = host((request, _signal, progress) => {
+    const tracker = new RouterTurn(() => 'default', vi.fn(), vi.fn(), request)
+    const initial = events(request.nativeRequestId, 'UNKNOWN').slice(0, 2)
+    for (const event of initial) tracker.observe(event, true, progress)
+    let seq = 2
+    think = () => tracker.observe({ type: 'assistant/message', seq: SessionSeq(++seq), time: Date.now(), surfaceOp: 'append',
+      data: { turn: 1, step: seq, stream: [], message: { id: messageId(String(seq)), role: 'assistant',
+        source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'reasoning', text: 'thinking...' }] } } }, true, progress)
+    return Promise.withResolvers<never>().promise
+  })
+  owner.cancel = vi.fn()
+  const pending = runScopedRouterTurn(router, input, owner, 80)
+  for (let i = 0; i < 3; i++) {
+    await vi.advanceTimersByTimeAsync(20)
+    think()
+  }
+  expect(owner.cancel).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(20)
+  expect(owner.cancel).toHaveBeenCalledTimes(1)
+  expect(await pending).toMatchObject({ state: 'unknown' })
+})
+
+it('allows progress past the idle limit and ignores late progress after a decision', async () => {
+  vi.useFakeTimers()
+  const done = Promise.withResolvers<{ state: 'decided'; decision: RouterDecision }>()
+  let progress: (() => void) | undefined
+  const owner = host((_request, _signal, touch) => { progress = touch; return done.promise })
+  owner.cancel = vi.fn()
+  const pending = runScopedRouterTurn(router, input, owner, 100)
+  await vi.advanceTimersByTimeAsync(80)
+  progress?.()
+  await vi.advanceTimersByTimeAsync(80)
+  done.resolve({ state: 'decided', decision: accepted })
+  expect(await pending).toMatchObject({ state: 'decided', decision: accepted })
+  progress?.()
+  expect(vi.getTimerCount()).toBe(0)
+  expect(owner.cancel).not.toHaveBeenCalled()
+  expect(owner.native.inspect).not.toHaveBeenCalled()
+})
+
+it.each([[100, 400], [90_000, 300_000]])('caps continuous progress with %i ms idle at %i ms total', async (idle, total) => {
+  vi.useFakeTimers()
+  const never = Promise.withResolvers<never>()
+  let progress: (() => void) | undefined
+  const owner = host((_request, _signal, touch) => { progress = touch; return never.promise })
+  const activeOnCancel: boolean[] = []
+  owner.cancel = request => { activeOnCancel.push(router.isActive(request)); return never.promise }
+  const pending = runScopedRouterTurn(router, input, owner, idle)
+  for (let elapsed = 0; elapsed < total - 1;) {
+    const step = Math.min(idle / 2, total - 1 - elapsed)
+    await vi.advanceTimersByTimeAsync(step)
+    elapsed += step
+    progress?.()
+  }
+  expect(router.lookup(input.requestId)?.state).toBe('active')
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await pending).toMatchObject({ state: 'unknown' })
+  expect(activeOnCancel).toEqual([false])
+  expect(router.lookup(input.requestId)?.state).toBe('quarantined')
+  progress?.()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('leaves a suspended owner’s pending request intact on idle expiry', async () => {
+  vi.useFakeTimers()
+  const owner = host(() => Promise.withResolvers<never>().promise)
+  owner.suspended = () => true
+  owner.cancel = vi.fn()
+  const pending = runScopedRouterTurn(router, input, owner, 100)
+  await vi.advanceTimersByTimeAsync(100)
+  expect(await pending).toMatchObject({ state: 'unknown' })
+  expect(owner.cancel).not.toHaveBeenCalled()
+  expect(owner.native.inspect).not.toHaveBeenCalled()
+  expect(router.lookup(input.requestId)?.state).toBe('active')
+})
+
+it.each(['expired', 'aborted', 'interrupted'] as const)('retries a confirmed %s turn after a local timeout on a fresh epoch', async kind => {
+  vi.useFakeTimers()
+  const calls: ScopedRouterRequest[] = []
+  const owner = host(async request => {
+    calls.push(request)
+    if (calls.length === 1) return Promise.withResolvers<never>().promise
+    return { state: 'decided', decision: accepted }
+  })
+  owner.cancel = vi.fn(() => { throw new Error('Cancellation acknowledgement lost') })
+  const pending = runScopedRouterTurn(router, input, owner, 100)
+  await vi.advanceTimersByTimeAsync(100)
+  expect(await pending).toMatchObject({ state: 'unknown' })
+  const first = calls[0]!
+  const history = events(first.nativeRequestId, 'UNKNOWN')
+  history[2] = { type: 'turn/end', seq: SessionSeq(3), time: Date.now(), data: { turn: 1, reason:
+    kind === 'expired' ? { kind: 'error', error: { code: 'UNKNOWN', message: '这次请求已失效。' } }
+      : kind === 'aborted' ? { kind: 'aborted', reason: { kind: 'user' } } : { kind } } }
+  restart()
+  owner.native.inspect = async () => history
+  expect(await runScopedRouterTurn(router, input, owner, 100)).toMatchObject({ state: 'decided', decision: accepted })
+  expect(owner.cancel).toHaveBeenCalledExactlyOnceWith(first)
+  expect(calls.map(c => c.sessionId)).toEqual(['router/dev/JW-1/e1', 'router/dev/JW-1/e2'])
+  expect(calls[1]!.routerRequestSeq).toBeGreaterThan(first.routerRequestSeq)
+  expect(router.decisionLedger.forWork(input.workRef)).toHaveLength(1)
+})
+
+it('releases a restored quota failure before the same business pass schedules a replacement', async () => {
+  const first = begin()
+  restart()
+  const owner = host(vi.fn())
+  owner.restoredFailure = () => 'QUOTA'
+  const done = runScopedRouterTurn(router, input, owner)
+  const replacement = begin({ ...input, requestId: retryRelay(first.requestId, 86, undefined, first.routerRequestSeq) })
+  expect(await done).toEqual({ state: 'failed', code: 'QUOTA' })
+  expect(router.isActive(replacement)).toBe(true)
+  expect(owner.native.inspect).not.toHaveBeenCalled()
+  expect(owner.run).not.toHaveBeenCalled()
+})
+
+it('rechecks the journal when a restored run becomes idle while attaching, without delivering again', async () => {
+  const sent = begin()
+  restart()
+  const owner = host(vi.fn())
+  const history = events(sent.nativeRequestId, 'FORBIDDEN')
+  let running = true
+  owner.native.inspect = vi.fn(async () => running ? history.slice(0, 2) : history)
+  owner.native.current = id => ({ id, status: running ? 'running' : 'idle' })
+  owner.watch = vi.fn<NonNullable<RouterTurnHost['watch']>>(async () => {
+    running = false
+    return { state: 'unknown' }
+  })
+  owner.cancel = vi.fn()
+  expect(await runScopedRouterTurn(router, input, owner, 80)).toEqual({ state: 'failed', code: 'AUTH' })
+  expect(owner.native.inspect).toHaveBeenCalledTimes(2)
+  expect(owner.watch).toHaveBeenCalledTimes(1)
+  expect(owner.run).not.toHaveBeenCalled()
+  expect(owner.cancel).not.toHaveBeenCalled()
+})
+
+it.each(['decided', 'failed'] as const)('discards a late %s result from a fenced watcher on the same request', async state => {
+  vi.useFakeTimers()
+  const first = begin()
+  restart()
+  const owner = host(vi.fn<RouterTurnHost['run']>(async () => ({ state: 'decided', decision: accepted })))
+  owner.native.current = id => ({ id, status: 'running' })
+  const gate = Promise.withResolvers<Awaited<ReturnType<RouterTurnHost['run']>>>()
+  owner.watch = vi.fn(() => gate.promise)
+  const pending = runScopedRouterTurn(router, input, owner, 80)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(owner.watch).toHaveBeenCalledTimes(1)
+  router.invalidateIfActive(first, 'timeout')
+  gate.resolve(state === 'decided' ? { state, decision: accepted } : { state, code: 'EMPTY_RESPONSE' })
+  expect(await pending).toMatchObject({ state: 'unknown' })
+  expect(router.lookup(first.requestId)).toMatchObject({ state: 'quarantined', sessionId: first.sessionId })
+  expect(router.decisionLedger.forWork(input.workRef)).toEqual([])
+  expect(owner.run).not.toHaveBeenCalled()
+})
+
+it.each(['idle', 'running'] as const)('recovers a manually cancelled relay while the native session is %s', async status => {
+  const request = begin()
+  restart()
+  const history = events(request.nativeRequestId, 'UNKNOWN')
+  history[2] = { type: 'turn/end', seq: SessionSeq(3), time: Date.now(),
+    data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } }
+  const owner = host(vi.fn())
+  owner.native.current = id => ({ id, status })
+  owner.native.inspect = async () => history
+  owner.watch = vi.fn(async () => ({ state: 'unknown' as const }))
+  owner.cancel = vi.fn()
+  await expect(runScopedRouterTurn(router, input, owner)).resolves.toMatchObject({ state: 'failed', code: 'INTERRUPTED' })
+  expect(router.lookup(input.requestId)).toMatchObject({ state: 'failed', failure: 'INTERRUPTED', attempt: 1 })
+  expect(owner.watch).not.toHaveBeenCalled()
+  expect(owner.cancel).not.toHaveBeenCalled()
+  expect(owner.run).not.toHaveBeenCalled()
+})
+
+it.each([undefined, 'idle'] as const)('never watches an unresolved %s session', async status => {
+  begin()
+  restart()
+  const owner = host(vi.fn())
+  owner.native.current = id => status && { id, status }
+  owner.watch = vi.fn()
+  expect(await runScopedRouterTurn(router, input, owner, 80)).toMatchObject({ state: 'unknown' })
+  expect(owner.watch).not.toHaveBeenCalled()
+  expect(owner.run).not.toHaveBeenCalled()
+})
+
+it('does not turn an unrelated UNKNOWN error into a local timeout', async () => {
+  const sent = begin()
+  const owner = host(vi.fn())
+  owner.native.inspect = async () => events(sent.nativeRequestId, 'UNKNOWN')
+  expect(await runScopedRouterTurn(router, input, owner)).toEqual({ state: 'failed', code: 'PROVIDER' })
+  expect(owner.run).not.toHaveBeenCalled()
 })
 
 it('bounds a hung sender and a hung query, then verifies absence before issuing any new request', async () => {
@@ -327,6 +586,7 @@ it('does not let an old timeout interrupt an already running replacement', async
   vi.useFakeTimers()
   const never = Promise.withResolvers<never>()
   const owner = host(() => never.promise)
+  owner.cancel = vi.fn()
   const pending = runScopedRouterTurn(router, input, owner, 100)
   const first = router.lookup(input.requestId)!
   const fresh = router.failed(input, first, 'EMPTY_RESPONSE')
@@ -334,6 +594,7 @@ it('does not let an old timeout interrupt an already running replacement', async
   await vi.advanceTimersByTimeAsync(100)
   expect(await pending).toMatchObject({ state: 'unknown', request: { routerRequestSeq: fresh.request.routerRequestSeq } })
   expect(router.isActive(fresh.request)).toBe(true)
+  expect(owner.cancel).not.toHaveBeenCalled()
   expect(owner.native.inspect).not.toHaveBeenCalled()
 })
 

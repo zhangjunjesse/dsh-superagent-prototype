@@ -190,7 +190,7 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
     const configs = {} as Record<Id, ProcessRuntimeConfig>
     const concurrencyTracker = { activeParallel: 0, maxObservedParallel: 0 }
     const barrier = Promise.withResolvers<void>()
-    let parallelEntered = 0
+    const parallelEntered = new Set<Id>()
     let done = false
     let expectedSha = ''
     let blockedArtifactVerified = false
@@ -354,9 +354,10 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
         } else if (id === 'qa' || id === 'review') {
           concurrencyTracker.activeParallel++
           concurrencyTracker.maxObservedParallel = Math.max(concurrencyTracker.maxObservedParallel, concurrencyTracker.activeParallel)
-          parallelEntered++
-          if (parallelEntered >= 2) barrier.resolve()
-          await Promise.race([barrier.promise, new Promise(r => setTimeout(r, 1500))])
+          // No branch may report until both distinct recipients have started working.
+          parallelEntered.add(id)
+          if (parallelEntered.size === 2) barrier.resolve()
+          await barrier.promise
           concurrencyTracker.activeParallel--
 
           const handoffPatch = card.execution.handoff.find((f: { path: string }) => f.path.endsWith('candidate.patch'))
@@ -385,8 +386,12 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
     open('review')
     open('management')
 
-    await nodes.management.chat({ id: 'u-parallel-1', text: '修复录音图标位置跳动并完成并行独测与质审' })
-    await vi.waitFor(() => expect(done).toBe(true), { timeout: 12000 })
+    try {
+      await nodes.management.chat({ id: 'u-parallel-1', text: '修复录音图标位置跳动并完成并行独测与质审' })
+      await vi.waitFor(() => expect(done).toBe(true), { timeout: 12000 })
+    } finally {
+      barrier.resolve()
+    }
 
     expect(blockedArtifactVerified).toBe(true)
     // Both qa and review ran concurrently!

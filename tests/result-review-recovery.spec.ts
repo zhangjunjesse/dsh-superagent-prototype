@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { messageId } from '../src/app/delivery.ts'
+import { ScopedRouter, pendingRouterRequests } from '../src/app/scoped-router.ts'
 import { Sessions } from '../src/app/sessions.ts'
 import { Prompts } from '../src/app/prompts.ts'
 import { controlledNative } from './fixtures/native-ports.ts'
@@ -61,6 +64,208 @@ async function stagedReview() {
   const ticket = () => store.tickets.get(ticketId)!, assignment = latestAssignment(ticket())!
   return { ...h, ticket, ticketId, assignment, review: assignment.resultReviews!.at(-1)!, router: h.engine.router, store, directory }
 }
+
+function openReviewSessions(store: Store, directory: string, native: ReturnType<typeof controlledNative>,
+  { engine, effects }: ReturnType<typeof owner>) {
+  const lifetime = new AbortController(), retryReview = vi.fn()
+  const scoped = new ScopedRouter(store, 'parent', engine.router)
+  const sessions = new Sessions({ context: new Context(), native: native.native.sessions, store, effects, masterDirectory: directory,
+    cancelRouterSession: sessionId => native.native.executor.cancel(sessionId, false),
+    scoped: { router: scoped, store, work: () => ({ workRef: 'JW-review', task: { text: 'Verify result.' } }),
+      candidate: id => engine.candidate(id), delivered: id => engine.candidateDelivered(id) },
+    prompts: new Prompts(store, () => 100_000, () => [], () => false), health: new HealthBoard().claim('models'), masterId: 'router',
+    lifetime: lifetime.signal, closing: () => false, environment: () => [], tools: () => [], router: () => engine.router, retryReview })
+  sessions.install()
+  return { sessions, scoped, retryReview, close: async () => {
+    lifetime.abort()
+    await sessions.drainRouter()
+    sessions.dispose()
+  } }
+}
+
+it.each(['idle', 'streaming', 'deferred', 'cancelled', 'cancelled before idle', 'blocked', 'max-tokens',
+  'cancelled in history', 'cancelled in snapshot'] as const)(
+  'watches a review after reopening (%s), then retries only on proof', async mode => {
+    const h = await stagedReview(), { store, directory, ticketId, assignment, review } = h
+    const native = controlledNative(), cancel = vi.spyOn(native.native.executor, 'cancel')
+    let running = openReviewSessions(store, directory, native, h)
+    vi.useFakeTimers()
+    try {
+      await running.sessions.prompt('router', review.id, JSON.stringify({ kind: 'result_review', ticket_id: ticketId,
+        assignment_id: assignment.id, review_id: review.id }), 'steer')
+      await native.idle()
+      const { sessionId, requestId } = native.deliveries[0]!
+      const turn = 7, time = Date.now()
+      const history: SessionEvent[] = [
+        { type: 'turn/start', seq: SessionSeq(1), time, data: { turn } },
+        { type: 'user/message', seq: SessionSeq(2), time, surfaceOp: 'append', data: {
+          id: messageId(requestId), role: 'user', source: { kind: 'dsh-superagent', form: 'relay' }, content: [] } },
+      ]
+      await running.close()
+      expect(cancel).not.toHaveBeenCalled()
+      store.close()
+      const reopened = new Store(join(directory, 'core.sqlite'))
+      opened.find(item => item.store === store)!.store = reopened
+      native.sessions.get(sessionId)!.status = 'running'
+      if (mode === 'deferred') history.push({ type: 'turn/end', seq: SessionSeq(3), time, data: { turn,
+        reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'timed out' } } } })
+      if (mode === 'cancelled in history' || mode === 'cancelled in snapshot')
+        history.push({ type: 'turn/end', seq: SessionSeq(3), time, data: { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+      if (mode === 'cancelled in snapshot') history.push({ type: 'turn/start', seq: SessionSeq(4), time, data: { turn: turn + 1 } })
+      // The restored event can be the only surviving copy of this relay's terminal receipt.
+      native.native.sessions.inspect = async id => id === sessionId && mode !== 'cancelled in snapshot' ? history : []
+      // A cancellation transport can acknowledge before the original Agent becomes idle.
+      const expectsWatchdog = mode === 'idle' || mode === 'streaming' || mode === 'deferred'
+      if (expectsWatchdog) cancel.mockImplementationOnce(async () => {})
+      running = openReviewSessions(reopened, directory, native, owner(reopened))
+      native.emit({ kind: 'restored', sessionId, status: 'running', inboxEmpty: true,
+        events: mode === 'cancelled in history' ? history.slice(0, 2) : history })
+      running.sessions.resumeRouter()
+      await vi.advanceTimersByTimeAsync(0)
+      if (mode === 'cancelled' || mode === 'cancelled before idle' || mode === 'blocked' || mode === 'max-tokens') {
+        const end: SessionEvent = { type: 'turn/end', seq: SessionSeq(3), time: Date.now(), data: { turn,
+          reason: mode === 'blocked' || mode === 'max-tokens' ? { kind: mode } : { kind: 'aborted', reason: { kind: 'user' } } } }
+        history.push(end)
+        native.emit({ kind: 'event', sessionId, event: end })
+        if (mode !== 'cancelled before idle') {
+          native.sessions.get(sessionId)!.status = 'idle'
+          native.emit({ kind: 'status', sessionId, status: 'idle', cancelled: mode === 'cancelled' })
+        }
+        await vi.advanceTimersByTimeAsync(0)
+      }
+      if (!expectsWatchdog) {
+        expect(running.scoped.lookup(review.id)).toMatchObject({ state: 'failed', failure: 'INTERRUPTED', attempt: 1 })
+        await vi.advanceTimersByTimeAsync(310_000)
+        running.sessions.resumeRouter()
+        expect(running.scoped.lookup(review.id)).toMatchObject({ state: 'failed', failure: 'INTERRUPTED', attempt: 1 })
+        expect(pendingRouterRequests(reopened)).toEqual([])
+        expect(native.deliveries).toHaveLength(1)
+        expect(cancel).not.toHaveBeenCalled()
+        expect(running.retryReview).not.toHaveBeenCalled()
+        return
+      }
+      const deadline = mode === 'streaming' ? 30 : 9
+      for (let tick = 1; tick <= 31; tick++) {
+        native.emit({ kind: 'activity', sessionId: mode === 'streaming' ? sessionId : sessionId + '-other' })
+        running.sessions.resumeRouter()
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(cancel).toHaveBeenCalledTimes(tick < deadline ? 0 : 1)
+      }
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(sessionId, false)
+      expect(native.deliveries).toHaveLength(1)
+      expect(running.scoped.lookup(review.id)).toMatchObject({ state: 'quarantined', watchdogExpired: true })
+      native.sessions.get(sessionId)!.status = 'idle'
+      if (mode !== 'deferred') history.push({ type: 'turn/end', seq: SessionSeq(3), time: Date.now(), data: { turn,
+        reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+      running.sessions.resumeRouter()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(native.deliveries).toHaveLength(2)
+      expect(native.deliveries[1]!.sessionId).not.toBe(sessionId)
+      expect(running.scoped.lookup(review.id)).toMatchObject({ state: 'active', attempt: 2 })
+      expect(running.retryReview).not.toHaveBeenCalled()
+    } finally { await running.close(); vi.useRealTimers() }
+  })
+
+it.each(['live', 'late history', 'cancelled before delivery', 'auth after disposal', 'auth during cancellation'] as const)(
+  'extends a review on tool activity and reports the second failure with %s', async mode => {
+    const h = await stagedReview(), { store, router, directory, ticket, assignment, review, local } = h
+    const observations: (string | undefined)[] = []
+    router.help = { pending: () => [], save: vi.fn(), card: () => undefined,
+      consumed: () => { observations.push(router.requests?.lookup(review.id)?.state) } }
+    const native = controlledNative(), cancel = vi.spyOn(native.native.executor, 'cancel')
+    const { scoped, sessions, retryReview, close } = openReviewSessions(store, directory, native, h)
+    const histories = new Map<string, SessionEvent[]>()
+    native.native.sessions.inspect = async id => histories.get(id) ?? []
+    const start = (index: number) => {
+      const { sessionId, requestId } = native.deliveries[index]!
+      const turn = 42, time = Date.now()
+      const history: SessionEvent[] = [
+        { type: 'turn/start', seq: SessionSeq(1), time, data: { turn } },
+        { type: 'user/message', seq: SessionSeq(2), time, surfaceOp: 'append', data: {
+          id: messageId(requestId), role: 'user', source: { kind: 'dsh-superagent', form: 'relay' }, content: [] } },
+      ]
+      const emit = (event: SessionEvent) => native.emit({ kind: 'event', sessionId, event })
+      if (!index || mode === 'live' || mode.startsWith('auth')) history.forEach(emit)
+      histories.set(sessionId, history)
+      return { sessionId, emit, history, turn }
+    }
+    cancel.mockImplementation(async sessionId => {
+      const history = histories.get(sessionId)!
+      const event: SessionEvent = { type: 'turn/end', seq: SessionSeq(6), time: Date.now(),
+        data: { turn: 42, reason: { kind: 'aborted', reason: { kind: 'user' } } } }
+      history.push(event)
+      native.emit({ kind: 'event', sessionId, event })
+    })
+    vi.useFakeTimers()
+    try {
+      await sessions.prompt('router', review.id, JSON.stringify({ kind: 'result_review', ticket_id: ticket().id,
+        assignment_id: assignment.id, review_id: review.id }), 'steer')
+      await native.idle()
+      const first = start(0)
+      await vi.advanceTimersByTimeAsync(80_000)
+      const activity: SessionEvent = { type: 'tool/call', seq: SessionSeq(3), time: Date.now(),
+        data: { turn: first.turn, step: 1, callId: ToolCallId('read'), name: 'orchestrator_read', arguments: '{}' } }
+      first.emit(activity)
+      first.history.push(activity)
+      await vi.advanceTimersByTimeAsync(80_000)
+      expect(scoped.lookup(review.id)?.state).toBe('active')
+      first.emit(activity)
+      first.emit({ ...activity, seq: SessionSeq(4), data: { ...activity.data, turn: first.turn - 1 } })
+      first.emit({ type: 'assistant/attempt', seq: SessionSeq(5), time: Date.now(), data: { turn: first.turn, step: 1,
+        stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'finish', reason: { kind: 'error',
+          failure: { code: 'UNKNOWN', message: 'failed stream' } } } }] } })
+      if (mode === 'late history') cancel.mockImplementationOnce(async () => {})
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(first.sessionId, false)
+      expect(router.pending()).toEqual([])
+      if (mode === 'late history') {
+        expect(scoped.lookup(review.id)?.state).toBe('quarantined')
+        expect(native.deliveries).toHaveLength(1)
+        const { sessionId, history, turn } = first
+        history.push({ type: 'turn/end', seq: SessionSeq(6), time: Date.now(), data: { turn,
+          reason: { kind: 'error', error: { code: 'UNKNOWN', message: '这次请求已失效。' } } } })
+        native.sessions.get(sessionId)!.status = 'running'
+        native.emit({ kind: 'restored', sessionId, status: 'running', inboxEmpty: true, events: history })
+        native.sessions.get(sessionId)!.status = 'idle'
+        native.emit({ kind: 'status', sessionId, status: 'idle', cancelled: true })
+        sessions.resumeRouter()
+        await vi.advanceTimersByTimeAsync(0)
+      }
+      expect(native.deliveries).toHaveLength(2)
+      const second = start(1)
+      if (mode === 'cancelled before delivery') {
+        second.history.length = 0
+        native.native.sessions.holds = async () => false
+        native.native.sessions.recoverRouterDelivery = async () => 'cancelled'
+        cancel.mockImplementationOnce(async () => {})
+      }
+      expect(second.sessionId).not.toBe(first.sessionId)
+      const auth = mode.startsWith('auth')
+      if (auth) {
+        second.history.push({ type: 'turn/end', seq: SessionSeq(6), time: Date.now(), data: { turn: second.turn,
+          reason: { kind: 'error', error: { code: 'UNKNOWN', status: 401, message: 'private response' } } } })
+        cancel.mockImplementationOnce(async () => {})
+      }
+      if (mode === 'auth after disposal') {
+        native.emit({ kind: 'disposed', sessionId: second.sessionId })
+        await vi.advanceTimersByTimeAsync(0)
+      } else {
+        await vi.advanceTimersByTimeAsync(90_000)
+        expect(cancel).toHaveBeenLastCalledWith(second.sessionId, false)
+      }
+      expect(scoped.lookup(review.id)).toMatchObject({ state: 'failed', attempt: 2, failure: auth ? 'AUTH' : 'TIMEOUT' })
+      expect(observations).toEqual(['quarantined'])
+      expect(pendingRouterRequests(store)).toEqual([])
+      expect(router.pending()).toMatchObject([{ target: { kind: 'review', id: review.id },
+        failure: { ...auth ? { code: 'AUTH' } : { cause: 'TIMEOUT' }, turn: mode === 'cancelled before delivery' ? 0 : second.turn,
+          routerRequestSeq: scoped.lookup(review.id)!.routerRequestSeq } }])
+      sessions.resumeRouter()
+      expect(retryReview).not.toHaveBeenCalled()
+      expect(native.deliveries).toHaveLength(2)
+      expect(ticket().assignments[0]?.report).toEqual(assignment.report)
+      expect(local).not.toHaveBeenCalled()
+    } finally { await close(); vi.useRealTimers() }
+  })
 
 it('recovers the new review after an undelivered note without accepting it or repeating the handoff', async () => {
   const { engine, proxy, router, ticket, ticketId, assignment, review, local } = await stagedReview()

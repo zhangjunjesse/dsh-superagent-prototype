@@ -9,6 +9,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { ProcessPeer } from './ipc.mjs';
 import { NativeWire } from './native-wire.mjs';
 import { NativeJournal } from './native-journal.mjs';
+import { available, nativeFixture } from './native-host-fixture.mjs';
 import { decodeEnvironment, encodeEnvironment, scopedSubprocessEnvironment } from './native-environment.mjs';
 
 function peers(t) {
@@ -304,6 +305,144 @@ test('concurrent tools from two organizations keep distinct subprocess environme
   assert.equal(Object.hasOwn(values.find(value => value.ORG === 'b'), 'GIT_DIR'), true);
 });
 
+test('router activity crosses the native wire once per session per five seconds without SQLite writes or replay',
+  { skip: !available, timeout: 15000 }, async t => {
+  const f = await nativeFixture(t, { role: 'orchestrator', allowedTools: [], local: [], inherited: [] });
+  const first = 'router/native-fixture/first/e1', second = 'router/native-fixture/second/e1';
+  const activity = sessionId => ({ kind: 'activity', sessionId });
+  const emit = id => f.host.record(activity(id));
+  for (const id of [first, second, 'master', 'worker-one']) {
+    f.host.journal.bind({ id, role: id === 'worker-one' ? 'worker' : 'orchestrator', cwd: f.config.workspace });
+  }
+  const heard = [];
+  f.transport.executor.listen(event => heard.push(event));
+  emit(first);
+  assert.equal(f.host.journal.sequence(), 0);
+  await f.transport.attached();
+  const changes = () => [f.host.journal.db, f.store.db].map(db => db.prepare('SELECT total_changes() AS n').get().n);
+  const before = changes();
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const id of ['master', 'worker-one', 'router/foreign/work/e1', first, first, second]) emit(id);
+  now = 4999;
+  emit(first);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.observed, [activity(first), activity(second)]);
+  now = 5000;
+  emit(first);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.observed, [activity(first), activity(second), activity(first)]);
+  assert.deepEqual(heard, f.observed);
+  assert.deepEqual(changes(), before);
+  assert.equal(f.host.journal.sequence(), 0);
+  assert.equal(f.store.get(f.transport.cursorKey), undefined);
+  const ordinary = { kind: 'claimed', sessionId: first, human: false };
+  f.host.record(ordinary);
+  await f.host.pump();
+  assert.deepEqual(f.host.journal.events(0), [{ seq: 1, event: ordinary }]);
+  assert.equal(f.store.get(f.transport.cursorKey), 1);
+  // Simulate an older host which journaled progress before a crash.
+  f.host.journal.append(activity(second));
+  const following = { kind: 'disposed', sessionId: first };
+  f.host.journal.append(following);
+  await f.restartNative();
+  await f.transport.attached();
+  await f.host.pump();
+  assert.deepEqual(f.observed, [activity(first), activity(second), activity(first), ordinary, following]);
+  assert.equal(f.store.get(f.transport.cursorKey), 3);
+  f.obsolete();
+  emit(second);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.observed.length, 5);
+});
+
+test('router activity flushes the end of a burst once without SQLite writes',
+  { skip: !available, timeout: 15000 }, async t => {
+  const f = await nativeFixture(t, { role: 'orchestrator', allowedTools: [], local: [], inherited: [] });
+  const sessionId = 'router/native-fixture/work/e1';
+  const activity = { kind: 'activity', sessionId };
+  const emit = () => f.host.record(activity);
+  f.host.journal.bind({ id: sessionId, role: 'orchestrator', cwd: f.config.workspace });
+  await f.transport.attached();
+  const changes = () => [f.host.journal.db, f.store.db].map(db => db.prepare('SELECT total_changes() AS n').get().n);
+  const before = changes();
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = async ms => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  emit();
+  await advance(4000);
+  emit();
+  emit();
+  await advance(999);
+  assert.deepEqual(f.observed, [activity]);
+  await advance(1);
+  assert.deepEqual(f.observed, [activity, activity]);
+  await advance(5000);
+  assert.deepEqual(f.observed, [activity, activity], 'silence must not keep a watchdog alive');
+  assert.deepEqual(changes(), before);
+  assert.equal(f.host.journal.sequence(), 0);
+  assert.equal(f.store.get(f.transport.cursorKey), undefined);
+  t.mock.timers.reset();
+});
+
+test('router activity cancels pending timers on binding disposal, host close and lifecycle stop',
+  { skip: !available, timeout: 15000 }, async t => {
+  const f = await nativeFixture(t, { role: 'orchestrator', allowedTools: [], local: [], inherited: [] });
+  const sessionId = 'router/native-fixture/work/e1';
+  const activity = { kind: 'activity', sessionId };
+  f.setPolicy({ sessionId });
+  await f.transport.attached();
+  await f.ensure();
+  t.mock.method(performance, 'now', () => 1000);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // Observe the timer itself. A closed wire alone could hide a callback that still runs.
+  const schedule = globalThis.setTimeout, expired = t.mock.fn();
+  const burst = async () => {
+    f.host.record(activity);
+    await new Promise(resolve => setImmediate(resolve));
+    const watcher = t.mock.method(globalThis, 'setTimeout', (fn, ...args) =>
+      schedule((...values) => { expired(); fn(...values); }, ...args));
+    try { f.host.record(activity); }
+    finally { watcher.mock.restore(); }
+  };
+  await burst();
+  await f.host.disposeBinding(f.host.bindings.get(sessionId), false);
+  await burst();
+  await f.restartNative();
+  await f.transport.attached();
+  await burst();
+  const fence = Promise.withResolvers();
+  const stopping = f.host.setLifecycleStopping(true, fence.promise);
+  t.mock.timers.tick(5000);
+  fence.resolve();
+  await stopping;
+  assert.equal(expired.mock.callCount(), 0);
+  assert.deepEqual(f.observed.filter(event => event.kind === 'activity'), [activity, activity, activity]);
+  t.mock.reset();
+});
+
+test('router activity requires an installed business owner and never opens a transaction', async t => {
+  const { NativeTransport } = await import('./native-transport.mjs');
+  const [a, b] = peers(t), owner = new NativeTransport(a, { instanceId: 'child' });
+  const host = new NativeWire(b, 'native.host', 'native.owner', () => {});
+  t.after(() => { owner.close(); host.close(); });
+  const sessionId = 'router/child/work/e1', send = input => host.call('activity', input);
+  const observed = [];
+  const release = owner.sessions.install({ event: event => observed.push(event) });
+  await assert.rejects(send({ sessionId }), /not installed/);
+  owner.bindStore({ atomic: () => assert.fail('activity cannot open a transaction') });
+  for (const id of [42, '', 'worker-one', 'master']) await assert.rejects(send({ sessionId: id }), /Invalid/);
+  await send({ sessionId, kind: 'status', status: 'idle', seq: 2 });
+  release();
+  await assert.rejects(send({ sessionId }), /not installed/);
+  assert.deepEqual(observed, [{ kind: 'activity', sessionId }]);
+});
+
 test('native journal preserves immutable delivery admissions, Session ownership and ordered events across restart', t => {
   const file = join(temporary(t), 'native.sqlite'), identity = { instanceId: 'a', stateDir: 'fixed-state', workspace: 'fixed-work' };
   let journal = new NativeJournal(file, identity);
@@ -367,13 +506,16 @@ test('a report artifact deadline bounds the complete framed call and cancels the
   assert.equal(cancelled, true);
 });
 
-test('only orchestrator_report registering artifacts gets the artifact deadline on the actual owner RPC', async () => {
+test('only reports and request authorization get the workspace deadline on the actual owner RPC', async () => {
   const { NativeHost } = await import('./native-host.mjs');
   const host = { active() {}, wire: { call: (...args) => args[3] } };
-  const call = (name, args) => NativeHost.prototype.owner.call(host, 'tool', { name, args });
-  assert.equal(await call('orchestrator_report', { state: 'blocked', artifacts: ['draft.md'] }), 180000);
-  assert.equal(await call('orchestrator_report', { artifacts: [] }), undefined);
-  assert.equal(await call('read', { artifacts: ['draft.md'] }), undefined);
+  const call = (method, input) => NativeHost.prototype.owner.call(host, method, input);
+  assert.equal(await call('tool', { name: 'orchestrator_report', args: { state: 'blocked', artifacts: ['draft.md'] } }), 900_000);
+  assert.equal(await call('tool', { name: 'orchestrator_report', args: { artifacts: [] } }), 900_000);
+  assert.equal(await call('tool', { name: 'read', args: { artifacts: ['draft.md'] } }), undefined);
+  assert.equal(await call('authorize', { operation: 'request' }), 900_000);
+  assert.equal(await call('authorize', { operation: 'delivery' }), undefined);
+  assert.equal(await call('activity', { sessionId: 'router/child/work/e1' }), 5_000);
 });
 
 test('late replies release every frame even when the handler finishes after its deadline', async t => {

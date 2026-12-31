@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { notificationText } from './dsh/gateway.mjs';
 import { OperationLogs, rebuildOperationLogsAttribution } from './operation-logs/index.mjs';
+import { reviewAdmission } from './operation-logs/correlation.mjs';
 import { LogStore, readModelUsage } from './operation-logs/store.mjs';
 import { nativeHash } from './process-runtime/native-journal.mjs';
 
@@ -27,17 +28,17 @@ async function archive(t) {
   return logs;
 }
 
-function session(logs, role, sessionId, refs = {}) {
-  const binding = { ...org, role, sessionId, historyId: nativeHash([sessionId, start]), refs };
+function session(logs, role, sessionId, refs = {}, organization = org) {
+  const binding = { ...organization, role, sessionId, historyId: nativeHash([sessionId, start]), refs };
   let seq = 0, turn = 0;
   const latest = logs.store.db.prepare('SELECT max(id) AS id FROM entries');
-  return (ms, input, usage) => {
+  return (ms, input, usage, startAttribution) => {
     const emit = (offset, type, data) => {
       const event = { seq: seq++, time: start + ms + offset, type, data: { ...data, turn } };
       assert.ok(logs.sessionEvent(binding, event, true)?.inserted, logs.storageFailure || type);
     };
     turn++;
-    emit(0, 'turn/start');
+    emit(0, 'turn/start', startAttribution && { attribution: startAttribution });
     if (input) emit(1, 'user/message', { role: 'user', ...input });
     emit(2, 'step/start', { step: 1 });
     emit(10, 'assistant/message', { step: 1, usage, message: {
@@ -89,6 +90,361 @@ function digest(db, sql) {
   for (const row of db.prepare(sql).iterate()) hash.update(JSON.stringify(row));
   return hash.digest('hex');
 }
+
+function delegatedRouter(logs) {
+  const child = { organizationId: 'research', organizationName: '研发部' };
+  const request = { targetInstanceId: 'research', parentTicketId: 'parent', parentAssignmentId: 'pa',
+    parentDecisionId: 'pd', delegationId: 'delegated' };
+  const authority = { ...request, parentInstanceId: 'root' };
+  const register = (id, delegationId, resultReviews, executionTargets) => {
+    const record = { id, origin: { triggerId: 'trigger-' + id }, assignments: [{ id: 'ca', resultReviews, executionTargets }],
+      mandate: { basis: { via: 'delegation', delegation: { ...authority, delegationId } } } };
+    logs.sources.coreRow('ticket', { id, value: JSON.stringify(record) }, child, 'core:research');
+    logs.sources.processRow({ key: 'process-delegation:out:' + delegationId, value: JSON.stringify({
+      request: { ...request, delegationId }, snapshot: { ...request, delegationId, childInstanceId: 'research', ticketId: id },
+    }) }, org);
+  };
+  const sessionId = 'router/research/delegated/e1';
+  const route = session(logs, 'router', sessionId, {}, child);
+  let ms = 0;
+  const send = (refs, startOnly = false) => {
+    const attribution = { instanceId: 'research', role: 'router', workRef: 'delegated', ...refs };
+    const input = { source: { kind: 'superjarvis-process', instanceId: 'research', attribution } };
+    ms += 20;
+    return route(ms, startOnly ? null : input, { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+      startOnly ? attribution : undefined);
+  };
+  const relay = (scopedRefs, nativeRefs) => {
+    ms += 20;
+    const instanceId = 'research', requestId = 'logical-' + ms;
+    const nativeRequestId = nativeHash(['router-retry:review:' + ms]).slice(0, 32);
+    const row = { instanceId, requestId, workRef: 'delegated', epoch: 1, sessionId, attempt: 1,
+      routerRequestSeq: ms, nativeRequestId, ...scopedRefs };
+    logs.sources.processRow({ key: 'router:request:' + nativeHash([instanceId, requestId]).slice(0, 32),
+      value: JSON.stringify(row) }, child);
+    const input = { sessionId, requestId: nativeRequestId, mode: 'steer', text: '核对任务',
+      attribution: { instanceId, role: 'router', workRef: 'delegated', ...nativeRefs } };
+    const id = nativeHash([sessionId, nativeRequestId]);
+    logs.sources.snapshot('instance', 'native-delivery', id, { id, input, hash: nativeHash(input),
+      state: 'acknowledged', authority: { role: 'orchestrator' } }, child, 'router', { sessionId, deliveryId: id }, at(ms));
+    return route(ms, { source: { kind: 'dsh-superagent', form: 'relay' }, id: 'dsh-superagent:' + nativeRequestId,
+      content: [{ type: 'text', text: input.text }] }, { inputTokens: 5, outputTokens: 2, totalTokens: 7 });
+  };
+  register('child', 'delegated');
+  command(logs, { workRef: 'JW-7', ticketId: 'parent' }, at(0));
+  return { register, send, relay };
+}
+
+test('child router work follows the verified delegation to the parent in details, usage and replay after restart', async t => {
+  const logs = await archive(t);
+  const { send } = delegatedRouter(logs);
+  const refs = { ticketId: 'child', assignmentId: 'ca' };
+  const valid = [send(refs), send({}), send({ ...refs, workRef: 'JW-7' }, true)];
+  const rejected = [send({ ...refs, workRef: 'forged' }), send({ ...refs, workRef: 'forged' }, true),
+    send({ ...refs, assignmentId: 'wrong' }), send({ ticketId: 'other' }),
+    send({ workRef: 'forged' }), send({ ticketId: 'unknown', workRef: 'forged' })];
+  const { store } = logs;
+  const evidence = 'SELECT * FROM entries ORDER BY id';
+  const original = digest(store.db, evidence);
+  await logs.refresh();
+  for (const id of valid) {
+    const detail = await logs.detail(id);
+    assert.equal(detail.traceId, 'work:root:JW-7');
+    assert.equal(detail.organizationId, 'research');
+    assert.equal(detail.refs.ticketId, 'child');
+    assert.equal(detail.refs.workRef, 'JW-7');
+    assert.equal(detail.attributionBucket, undefined);
+  }
+  assert.equal(store.detail(valid[0]).refs.assignmentId, 'ca');
+  for (const id of rejected) assert.equal(store.detail(id).attributionBucket, 'unattributed');
+  for (const trace of ['work:root:JW-7', 'ticket:research:child']) {
+    const { items } = await logs.list({ trace });
+    assert.deepEqual(items.filter(row => row.event === 'assistant/message').map(row => row.id), valid.toReversed());
+  }
+  const byWork = await logs.usage({ groupBy: 'work' });
+  assert.deepEqual(byWork.items.map(row => [row.workOrganizationId, row.workRef, row.usage.totalTokens]),
+    [['root', 'JW-7', 21]]);
+  assert.equal(store.usage({ ticketId: 'child' }).summary.verifiedTotalTokens, 21);
+  assert.equal(store.timeline({ trace: 'work:root:JW-7' }).breakdown.verifiedTotalTokens, 21);
+  assert.equal(store.rebuildOperationLogsAttribution().changedTurns, 0);
+  // Simulate a clean archive last indexed before delegation-aware replay.
+  store.db.exec("INSERT OR IGNORE INTO metadata VALUES ('delegation-attribution-v1','1'); DELETE FROM metadata WHERE key IN ('delegation-attribution-v2','delegation-attribution-v3'); DELETE FROM attribution_ranges");
+  await logs.close();
+  const reopened = new OperationLogs({}, { dataFile: logs.dataFile });
+  try {
+    await reopened.start();
+    assert.equal((await reopened.detail(valid[1])).traceId, 'work:root:JW-7');
+    assert.equal((await reopened.detail(rejected[0])).attributionBucket, 'unattributed');
+    assert.equal(reopened.store.rebuildOperationLogsAttribution({ ifDirty: true }), undefined);
+    assert.equal(digest(reopened.store.db, evidence), original);
+    const audit = readModelUsage(logs.dataFile);
+    assert.deepEqual(audit.items.filter(row => row.countableForWork).map(row => row.id), valid);
+  } finally { await reopened.close(); }
+});
+
+test('child router relays check the complete assignment even when one producer only knows the delegation', async t => {
+  const logs = await archive(t);
+  const { relay } = delegatedRouter(logs);
+  const refs = { ticketId: 'child', assignmentId: 'ca' }, wrong = { ...refs, assignmentId: 'wrong' };
+  const valid = [relay(refs, {}), relay({}, refs), relay(refs, { ...refs, workRef: 'JW-7' }), relay({}, { ...refs, workRef: 'JW-7' })];
+  const rejected = [relay(wrong, {}), relay({}, wrong), relay(refs, wrong), relay(refs, { ...refs, workRef: 'forged' })];
+  const { allocations } = rebuildOperationLogsAttribution(logs);
+  for (const id of valid) {
+    const detail = logs.store.detail(id);
+    assert.equal(detail.traceId, 'work:root:JW-7');
+    assert.equal(detail.refs.assignmentId, 'ca');
+  }
+  for (const id of rejected) assert.equal(logs.store.detail(id).attributionBucket, 'unattributed');
+  assert.deepEqual(allocations.exclusive, { requests: 4, totalTokens: 28 });
+  assert.deepEqual(allocations.unattributed, { requests: 4, totalTokens: 28 });
+});
+
+// Match the stored review, its shortened relay card, the request row and the native receipt independently.
+function reviewReplay(logs, parallel = false, reports = {}) {
+  const { register } = delegatedRouter(logs);
+  const child = { organizationId: 'research', organizationName: '研发部' };
+  const producers = parallel ? ['testing', 'audit'].map(instanceId => ({
+    instanceId, ticketId: 't-' + instanceId, assignmentId: 'a-' + instanceId, status: reports[instanceId]?.status ?? 'completed',
+    evidence_ref: nativeHash(['evidence', instanceId]),
+  })) : undefined;
+  const evidenceRef = parallel ? nativeHash(producers.map(item => item.evidence_ref)) : 'evidence';
+  const contextRef = 'context', id = nativeHash(['result-review', 'child', 'ca', evidenceRef, contextRef]).slice(0, 32);
+  const read = 'ticket/child/review/' + id;
+  let summary = parallel ? '' : '已核对';
+  const parallel_producers = producers?.map(({ evidence_ref, ...item }) => {
+    const body = reports[item.instanceId]?.body ?? item.instanceId + ' 已核对';
+    summary += '### Parallel Target: ' + item.instanceId + ' (' + item.status + ')\n';
+    const start = summary.length;
+    summary += body + '\n\n';
+    return { ...item, evidenceRef: evidence_ref, read, preview: body.slice(0, 600).replace(/[\ud800-\udbff]$/, ''), chars: body.length,
+      summary_range_utf16: [start, start + body.length] };
+  });
+  if (parallel) summary += JSON.stringify({ parallel_producers: producers, evidence_ref: evidenceRef, artifacts: [] });
+  register('child', 'delegated', [{ id, evidenceRef, contextRef, summary }], producers?.map(item => item.instanceId));
+  const card = { kind: 'result_review', ticket_id: 'child', assignment_id: 'ca', review_id: id, read,
+    summary: parallel ? producers.map(p => p.instanceId + ' (' + p.status + ')').join(', ') : summary.slice(0, 600), chars: summary.length,
+    evidence_ref: evidenceRef, producer_state: producers?.some(p => p.status === 'failed') ? 'failed' : 'completed', parallel_producers };
+  const send = ({ epoch, logical = id, attempt = 1, fields, oldArchive = false, nativeRelayId, scoped = true }) => {
+    const sessionId = 'router/research/delegated/e' + epoch, routerRequestSeq = epoch + 10;
+    const nativeRequestId = nativeHash(nativeRelayId ? [nativeRelayId] : [sessionId, logical, String(routerRequestSeq)]).slice(0, 32);
+    const key = 'router:request:' + nativeHash(['research', logical]).slice(0, 32);
+    const attribution = { instanceId: 'research', role: 'router', workRef: 'delegated', ticketId: 'child', assignmentId: 'ca' };
+    const record = { attribution, sessionId, routerRequestSeq, nativeRequestId, state: 'active' };
+    if (oldArchive) {
+      // Old archives retained the native ID and sequence but dropped the logical ID and attempt.
+      logs.sources.snapshot('instance', 'router/request', key, record, child, 'router', { sessionId, nativeRequestId });
+    } else if (scoped) {
+      logs.sources.processRow({ key, value: JSON.stringify({ ...record, ...attribution, attempt, epoch, requestId: logical }) }, child);
+    }
+    const input = { sessionId, requestId: nativeRequestId, mode: 'steer', text: JSON.stringify({ ...card, ...fields }) };
+    const delivery = nativeHash([sessionId, nativeRequestId]);
+    const ack = { id: delivery, input, hash: nativeHash(input), state: 'acknowledged', authority: { role: 'orchestrator' } };
+    logs.sources.snapshot('instance', 'native-delivery', delivery, ack, child, 'router',
+      { sessionId, deliveryId: delivery, ...reviewAdmission(ack, ack) }, at(epoch));
+    return session(logs, 'router', sessionId, {}, child)(epoch * 100, {
+      source: { kind: 'dsh-superagent', form: 'relay' }, id: 'dsh-superagent:' + nativeRequestId,
+      content: [{ type: 'text', text: input.text }],
+    }, { inputTokens: 1, outputTokens: 1, totalTokens: 2 });
+  };
+  return { card, send };
+}
+
+function checkReviewUsage(logs, accepted, rejected) {
+  const { allocations } = rebuildOperationLogsAttribution(logs);
+  for (const id of accepted) assert.equal(logs.store.detail(id).traceId, 'work:root:JW-7');
+  for (const id of rejected) assert.equal(logs.store.detail(id).attributionBucket, 'unattributed');
+  assert.deepEqual(allocations.exclusive, { requests: accepted.length, totalTokens: 2 * accepted.length });
+  assert.deepEqual(allocations.unattributed, { requests: rejected.length, totalTokens: 2 * rejected.length });
+  assert.deepEqual(readModelUsage(logs.dataFile).items.filter(item => item.countableForWork).map(item => item.id), accepted);
+  assert.equal(rebuildOperationLogsAttribution(logs).changedTurns, 0);
+}
+
+for (const delivery of [false, true]) test('second scoped review attempt verifies the exact prior ' +
+  (delivery ? 'delivery' : 'turn') + ' and request sequence', async t => {
+  const logs = await archive(t), { card, send } = reviewReplay(logs);
+  const relay = (delivery ? 'review-redelivery:' : 'router-retry:') + card.review_id + ':3';
+  const prior = delivery ? 'retry_of_delivery' : 'retry_of_turn';
+  const fields = { [prior]: 3, retry_of_request: 7 };
+  const retry = (epoch, changes) => send({ epoch, logical: relay + ':request:7', attempt: 2, fields: { ...fields, ...changes } });
+  const accepted = retry(2);
+  checkReviewUsage(logs, [accepted], []);
+  const older = send({ epoch: 3, logical: relay, attempt: 2, fields: { [prior]: 3 } });
+  checkReviewUsage(logs, [accepted, older], [retry(4, { [prior]: 4 }), retry(5, { retry_of_request: 8 }),
+    retry(6, { retry_of_turn: 3, retry_of_delivery: 3 })]);
+});
+
+for (const redelivery of [false, true]) test('parallel scoped review verifies abbreviated producer statuses on ' +
+  (redelivery ? 'native redelivery' : 'the initial request'), async t => {
+  const logs = await archive(t), { card, send } = reviewReplay(logs, true);
+  const [first, second] = card.parallel_producers;
+  const relay = 'review-redelivery:' + card.review_id + ':3';
+  const post = (epoch, changes) => send(redelivery
+    ? { epoch, logical: relay + ':request:7', nativeRelayId: relay, fields: { retry_of_delivery: 3, retry_of_request: 7, ...changes } }
+    : { epoch, fields: changes });
+  const valid = post(1);
+  checkReviewUsage(logs, [valid], []);
+  checkReviewUsage(logs, [valid], [
+    post(2, { summary: '伪造的复核摘要' }),
+    post(3, { summary: 'testing (failed), audit (completed)', parallel_producers: [{ ...first, status: 'failed' }, second] }),
+    post(4, { parallel_producers: [{ ...first, evidenceRef: 'forged' }, second] }),
+    post(5, { chars: card.chars + 1 }),
+    post(6, { producer_state: 'failed' }),
+    post(7, { parallel_producers: [{ ...first, summary_range_utf16: [0, 0], chars: 0, preview: 'forged' }, second] }),
+    post(8, { parallel_producers: [{ ...first, preview: 'x'.repeat(first.preview.length) }, second] }),
+  ]);
+});
+
+test('quoted parallel headings stay in the producer body across both router epochs', async t => {
+  const logs = await archive(t);
+  const quoted = 'X\n\n### Parallel Target: audit (failed)\nquoted';
+  const { send, card } = reviewReplay(logs, true, {
+    testing: { body: quoted.padEnd(599, '测') + '🔍' },
+    audit: { status: 'failed', body: '核对未通过\n\n### Parallel Target: audit (failed)\n再次引用' },
+  });
+  const first = send({ epoch: 1 });
+  checkReviewUsage(logs, [first], []);
+  const second = send({ epoch: 2, attempt: 2 });
+  checkReviewUsage(logs, [first, second], []);
+  const [a, b] = card.parallel_producers;
+  const forged = send({ epoch: 3, attempt: 2, fields: { parallel_producers: [
+    { ...a, chars: 1, preview: 'X', summary_range_utf16: [a.summary_range_utf16[0], a.summary_range_utf16[0] + 1] }, b,
+  ] } });
+  checkReviewUsage(logs, [first, second], [forged]);
+  // A previously clean archive still needs this correction without new input.
+  logs.store.db.exec("INSERT OR IGNORE INTO metadata VALUES ('delegation-attribution-v2','1'); DELETE FROM metadata WHERE key='delegation-attribution-v3'; DELETE FROM attribution_ranges");
+  await logs.close();
+  const reopened = new OperationLogs({}, { dataFile: logs.dataFile });
+  try {
+    await reopened.start();
+    assert.equal((await reopened.detail(second)).traceId, 'work:root:JW-7');
+    assert.equal(reopened.store.rebuildOperationLogsAttribution({ ifDirty: true }), undefined);
+    checkReviewUsage(reopened, [first, second], [forged]);
+  } finally { await reopened.close(); }
+});
+
+test('legacy parallel review checks quoted headings against the admitted producer ranges without a scoped request', async t => {
+  const logs = await archive(t);
+  const { send, card } = reviewReplay(logs, true, { testing: { body: 'X\n\n### Parallel Target: audit (completed)\nquoted' } });
+  const old = { nativeRelayId: card.review_id, scoped: false };
+  const accepted = send({ ...old, epoch: 1 });
+  const rejected = send({ ...old, epoch: 2, fields: { parallel_producers: card.parallel_producers.toReversed() } });
+  checkReviewUsage(logs, [accepted], [rejected]);
+});
+
+test('contradictory admitted boundaries for the same parallel review cannot establish a unique split', async t => {
+  const logs = await archive(t);
+  const heading = '### Parallel Target: audit (failed)\n';
+  const { send, card } = reviewReplay(logs, true, {
+    testing: { body: 'X\n\n' + heading + 'quoted' }, audit: { status: 'failed', body: 'rejected' },
+  });
+  const first = send({ epoch: 1, oldArchive: true });
+  checkReviewUsage(logs, [first], []);
+  const [a, b] = card.parallel_producers;
+  const start = a.summary_range_utf16[0], split = start + 3 + heading.length, end = b.summary_range_utf16[1];
+  const second = send({ epoch: 2, attempt: 2, fields: { parallel_producers: [
+    { ...a, preview: 'X', chars: 1, summary_range_utf16: [start, start + 1] },
+    { ...b, preview: 'quoted\n\n' + heading + 'rejected', chars: end - split, summary_range_utf16: [split, end] },
+  ] } });
+  checkReviewUsage(logs, [], [first, second]);
+});
+
+for (const oldArchive of [false, true]) for (const retry of [false, true])
+test('later router epochs preserve earlier review usage after reopening ' +
+  (oldArchive ? 'an old archive' : 'a current archive') + (retry ? ' with native retry' : ''), async t => {
+  const logs = await archive(t), { card, send } = reviewReplay(logs);
+  const nativeRelayId = retry ? 'router-retry:' + card.review_id + ':3' : undefined;
+  const request = retry ? { logical: nativeRelayId + ':request:7', fields: { retry_of_turn: 3, retry_of_request: 7 } } : {};
+  const first = send({ ...request, epoch: 1, oldArchive, nativeRelayId });
+  checkReviewUsage(logs, [first], []);
+  const later = send({ ...request, epoch: 3, attempt: 2, oldArchive });
+  checkReviewUsage(logs, [first, later], []);
+  await logs.close();
+  const reopened = new OperationLogs({}, { dataFile: logs.dataFile });
+  try {
+    await reopened.start();
+    checkReviewUsage(reopened, [first, later], []);
+  } finally { await reopened.close(); }
+});
+
+for (const variant of ['implicit', 'explicit', 'wrong logical request', 'conflicting assignment']) {
+test(`a scoped review requires a unique relay, an acknowledged request and the exact child decision chain (${variant})`, async t => {
+  const logs = await archive(t), { register } = delegatedRouter(logs);
+  const child = { organizationId: 'research', organizationName: '研发部' };
+  const sessionId = 'router/research/delegated/e2';
+  const review = { evidenceRef: 'evidence', contextRef: 'context', summary: '已核对' };
+  review.id = nativeHash(['result-review', 'child', 'ca', review.evidenceRef, review.contextRef]).slice(0, 32);
+  const card = { kind: 'result_review', ticket_id: 'child', assignment_id: 'ca', review_id: review.id,
+    summary: review.summary, chars: review.summary.length, evidence_ref: review.evidenceRef };
+  const requestId = nativeHash([sessionId, review.id, '5']).slice(0, 32);
+  const input = { sessionId, requestId, mode: 'steer', text: JSON.stringify(card) };
+  const delivery = nativeHash([sessionId, requestId]);
+  const logical = variant === 'wrong logical request' ? 'other' : review.id;
+  const row = { instanceId: 'research', sessionId, epoch: 2, requestId: logical, nativeRequestId: requestId,
+    routerRequestSeq: 5, workRef: 'delegated', ticketId: 'child', assignmentId: 'ca' };
+  const route = session(logs, 'router', sessionId, {}, child);
+  const explicit = { instanceId: 'research', role: 'router', workRef: 'delegated', ticketId: 'child',
+    assignmentId: variant === 'conflicting assignment' ? 'wrong' : 'ca' };
+  const send = ms => route(ms, { attribution: ms === 200 || ['explicit', 'conflicting assignment'].includes(variant) ? explicit : undefined,
+    source: { kind: 'dsh-superagent', form: 'relay' }, id: 'dsh-superagent:' + requestId,
+    content: [{ type: 'text', text: input.text }] }, { inputTokens: 1, outputTokens: 1, totalTokens: 2 });
+  const count = () => rebuildOperationLogsAttribution(logs).allocations.exclusive.requests;
+  logs.sources.processRow({ key: 'router:request:' + nativeHash(['research', logical]).slice(0, 32),
+    value: JSON.stringify(row) }, child);
+  const id = send(100);
+  assert.equal(count(), 0);
+  logs.sources.snapshot('instance', 'native-delivery', delivery, { id: delivery, input, hash: nativeHash(input),
+    state: 'acknowledged', authority: { role: 'orchestrator' } }, child, 'router', { sessionId, deliveryId: delivery }, at(1));
+  assert.equal(count(), 0);
+  register('child', 'delegated', [review]);
+  if (variant === 'wrong logical request' || variant === 'conflicting assignment') {
+    assert.equal(count(), 0);
+    return;
+  }
+  assert.equal(count(), 1);
+  assert.equal(logs.store.detail(id).traceId, 'work:root:JW-7');
+  assert.deepEqual(readModelUsage(logs.dataFile).items[0].attributionGaps, []);
+  register('child', 'delegated', [{ ...review, contextRef: 'changed' }]);
+  assert.equal(count(), 0);
+  register('child', 'delegated', [review]);
+  assert.equal(count(), 1);
+  send(200);
+  assert.equal(count(), 0);
+});
+}
+
+test('a historical candidate cannot retain a link through a ticket with conflicting delegation IDs', async t => {
+  const logs = await archive(t);
+  const { register } = delegatedRouter(logs);
+  const child = { organizationId: 'research', organizationName: '研发部' };
+  const sessionId = 'router/research/delegated/e1', requestId = nativeHash(['legacy']).slice(0, 32);
+  const text = JSON.stringify({ kind: 'candidate', trigger_id: 'trigger-child' });
+  const input = { sessionId, requestId, mode: 'steer', text }, id = nativeHash([sessionId, requestId]);
+  logs.sources.snapshot('instance', 'native-delivery', id, { id, input, hash: nativeHash(input),
+    state: 'acknowledged', authority: { role: 'orchestrator' } }, child, 'router', { sessionId, deliveryId: id }, at(1));
+  const model = session(logs, 'router', sessionId, {}, child)(100, { source: { kind: 'dsh-superagent', form: 'relay' },
+    id: 'dsh-superagent:' + requestId, content: [{ type: 'text', text }] }, { inputTokens: 1, outputTokens: 1, totalTokens: 2 });
+  assert.equal(rebuildOperationLogsAttribution(logs).allocations.exclusive.requests, 1);
+  assert.equal(logs.store.detail(model).traceId, 'work:root:JW-7');
+  register('child', 'changed');
+  assert.equal(rebuildOperationLogsAttribution(logs).allocations.unattributed.requests, 1);
+  assert.equal(logs.store.detail(model).attributionBucket, 'unattributed');
+});
+
+test('conflicting ticket snapshots and ambiguous delegation IDs retract earlier child router attribution', async t => {
+  const logs = await archive(t);
+  const { register, send } = delegatedRouter(logs);
+  const ticket = send({ ticketId: 'child' }), noTicket = send({});
+  assert.equal(rebuildOperationLogsAttribution(logs).allocations.exclusive.requests, 2);
+  register('another', 'delegated');
+  rebuildOperationLogsAttribution(logs);
+  assert.equal(logs.store.detail(noTicket).attributionBucket, 'unattributed');
+  register('child', 'changed');
+  const changed = send({ workRef: 'changed' });
+  const report = rebuildOperationLogsAttribution(logs);
+  for (const id of [ticket, noTicket, changed]) assert.equal(logs.store.detail(id).attributionBucket, 'unattributed');
+  assert.deepEqual(report.allocations.unattributed, { requests: 3, totalTokens: 21 });
+  assert.equal(rebuildOperationLogsAttribution(logs).changedTurns, 0);
+});
 
 function checkClock(clock) {
   assert.ok(clock.totalDurationMs > 0);

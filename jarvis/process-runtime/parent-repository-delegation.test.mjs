@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
@@ -12,7 +12,9 @@ import { controlledNativeFactory, reviewDelegatedResult } from './controlled-nat
 const run = promisify(execFile);
 const model = { provider: 'controlled', model: 'controlled' };
 
-test('a department Worker reads the commit selected from its direct parent and reports the file to the parent ticket', async t => {
+for (const restore of [false, true]) test(restore
+  ? 'a department Worker can read and report the recovered parent snapshot after its cache was lost'
+  : 'a department Worker reads the commit selected from its direct parent and reports the file to the parent ticket', async t => {
   const base = resolve('.artifacts/parent-repository/delegation');
   mkdirSync(base, { recursive: true });
   const rootDir = mkdtempSync(join(base, 'run-'));
@@ -83,6 +85,14 @@ test('a department Worker reads the commit selected from its direct parent and r
   assert.deepEqual(option.parent, { id: 'management', name: 'management', repository });
   const { body: selection } = await selected('PUT', { revision: option.revision, parentId: 'management', repository });
   assert.equal(selection.selected.commit, commit);
+  if (restore) {
+    rmSync(join(control.stateDirectory('analysis'), 'parent-repositories'), { recursive: true });
+    assert.equal((await selected('GET')).body.cacheMissing, true);
+    const result = await control.parentRepositories.repairMissingCaches();
+    assert.deepEqual(result.failed, []);
+    assert.deepEqual(result.repaired, [{ id: 'analysis', commit }]);
+    assert.deepEqual((await selected('GET')).body, { ...selection, revision: selection.revision + 1 });
+  }
   const settings = await manager.management('analysis', { method: 'GET', path: 'settings' });
   const github = settings.body.sources.find(source => source.id === 'github');
   assert.notEqual(github.value.config.repository, repository);

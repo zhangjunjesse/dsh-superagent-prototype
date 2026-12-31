@@ -68,23 +68,81 @@ export function reviewFailure(assignment) {
   if (failure?.reportRef === key('report', assignment.id, report.state, report.at, report.summary)) return failure;
 }
 
+// Sessions uses the unsuffixed relay for the first native delivery. ScopedRouter
+// addresses a reissued request by session, full logical ID and request sequence.
+function reviewAddress(card) {
+  if (typeof card?.review_id!=='string' || !card.review_id) return;
+  const {review_id:id,retry_of_turn:turn,retry_of_delivery:delivery,retry_of_request:seq}=card;
+  if (turn===undefined && delivery===undefined) return seq===undefined ? {logical:id,relay:id} : undefined;
+  if (turn!==undefined && delivery!==undefined || seq!==undefined && (!Number.isSafeInteger(seq) || seq<1)) return;
+  const prior=delivery===undefined ? turn : delivery;
+  if (!Number.isSafeInteger(prior) || prior<0) return;
+  const relay=(delivery===undefined ? 'router-retry:' : 'review-redelivery:')+id+':'+prior;
+  return {relay,logical:seq===undefined ? relay : relay+':request:'+seq};
+}
+
 function reviewRequest(card) {
-  if(typeof card?.review_id!=='string')return;
-  if(card.retry_of_delivery!==undefined) {
-    if(card.retry_of_turn===undefined&&Number.isSafeInteger(card.retry_of_delivery)&&card.retry_of_delivery>=0)
-      return key('review-redelivery:'+card.review_id+':'+card.retry_of_delivery);
-    return;
+  const address=reviewAddress(card);
+  if (address) return key(address.relay);
+}
+
+// The short parallel card lists departments, while Core retains the full
+// reports. Bind the ordered producers and their evidence to the same review.
+function parallelProof(ticket,assignment,id,evidence,chars,producers,card) {
+  if (!Array.isArray(producers) || producers.length<2 || producers.some(p=>
+    !p?.instanceId || typeof p.instanceId!=='string' || typeof p.status!=='string' ||
+    typeof p.evidenceRef!=='string') || new Set(producers.map(p=>p.instanceId)).size!==producers.length ||
+    nativeHash(producers.map(p=>p.evidenceRef))!==evidence) return;
+  const short=producers.map(p=>p.instanceId+' ('+p.status+')').join(', ');
+  const state=producers.every(p=>p.status==='completed') ? 'completed' :
+    producers.some(p=>['failed','stopped'].includes(p.status)) ? 'failed' : 'blocked';
+  if (card && (short!==card.summary || card.producer_state!==undefined && card.producer_state!==state)) return;
+  return nativeHash(['parallel-review',ticket,assignment,id,evidence,chars,short,
+    producers.map(p=>[p.instanceId,p.status,p.ticketId??null,p.assignmentId??null,p.evidenceRef,
+      p.chars,p.summary_range_utf16,p.preview])]);
+}
+
+function cardProof(card) {
+  const {ticket_id:ticket,assignment_id:assignment,review_id:id,evidence_ref:evidence,summary,chars}=card;
+  if (typeof summary!=='string' || !Number.isSafeInteger(chars) || chars<0) return;
+  if (card.parallel_producers!==undefined)
+    return parallelProof(ticket,assignment,id,evidence,chars,card.parallel_producers,card);
+  return reviewKey(ticket,assignment,id,evidence,summary,chars);
+}
+
+function parallelTicketProof(ticket,assignment,review,card) {
+  const {summary,id,evidenceRef}=review;
+  const producers=card.parallel_producers;
+  if (card.chars!==summary.length || card.evidence_ref!==evidenceRef || !Array.isArray(producers) ||
+      assignment.executionTargets!==undefined &&
+      JSON.stringify(assignment.executionTargets)!==JSON.stringify(producers.map(p=>p?.instanceId))) return;
+  // Only the admitted card knows each body's UTF-16 length. A report can
+  // quote any heading, so consume contiguous sections exactly as the writer did.
+  let offset=0;
+  for (const p of producers) {
+    if (!Number.isSafeInteger(p?.chars) || p.chars<0) return;
+    const heading='### Parallel Target: '+p.instanceId+' ('+p.status+')\n';
+    const start=offset+heading.length,end=start+p.chars,range=p.summary_range_utf16;
+    if (!summary.startsWith(heading,offset) || !Array.isArray(range) || range.length!==2 ||
+        range[0]!==start || range[1]!==end || !summary.startsWith('\n\n',end) ||
+        p.preview!==summary.slice(start,Math.min(start+600,end)).replace(/[\ud800-\udbff]$/,'')) return;
+    offset=end+2;
   }
-  if(card.retry_of_turn===undefined)return key(card.review_id);
-  if(Number.isSafeInteger(card.retry_of_turn)&&card.retry_of_turn>=0)
-    return key('router-retry:'+card.review_id+':'+card.retry_of_turn);
+  let manifest;
+  try { manifest=JSON.parse(summary.slice(offset)); } catch { return; }
+  const entries=manifest?.parallel_producers;
+  if (manifest?.evidence_ref!==evidenceRef || !Array.isArray(entries) || entries.length!==producers.length ||
+      entries.some((entry,i)=>entry?.instanceId!==producers[i].instanceId || entry.status!==producers[i].status ||
+        (entry.ticketId??null)!==(producers[i].ticketId??null) || (entry.assignmentId??null)!==(producers[i].assignmentId??null) ||
+        entry.evidence_ref!==producers[i].evidenceRef)) return;
+  return parallelProof(ticket,assignment.id,id,evidenceRef,summary.length,producers,card);
 }
 
 // Match Core's original CAS chain, including superseded reviews. Never infer a
 // review from the latest assignment, a summary, or the Router's tool arguments.
-export function reviewKeys(ticket) {
-  if(typeof ticket.id!=='string'||!Array.isArray(ticket.assignments))return {};
-  const keys=[];
+export function reviewProofs(ticket,card) {
+  const proofs=new Map();
+  if(typeof ticket.id!=='string'||!Array.isArray(ticket.assignments))return proofs;
   for(const assignment of ticket.assignments){
     if(typeof assignment?.id!=='string'||!Array.isArray(assignment.resultReviews))continue;
     let previous;
@@ -92,10 +150,20 @@ export function reviewKeys(ticket) {
       const {id,evidenceRef,contextRef,summary}=review??{};
       if(typeof summary!=='string'||typeof evidenceRef!=='string'||typeof contextRef!=='string'||
          id!==key('result-review',ticket.id,assignment.id,evidenceRef,contextRef,...(previous?[previous]:[])))break;
-      keys.push(reviewKey(ticket.id,assignment.id,id,evidenceRef,summary.slice(0,600),summary.length));
+      const full=reviewKey(ticket.id,assignment.id,id,evidenceRef,summary.slice(0,600),summary.length);
+      proofs.set(full,full);
+      if (card?.parallel_producers && card.review_id===id) {
+        const parallel=parallelTicketProof(ticket.id,assignment,review,card);
+        if (parallel) proofs.set(parallel,full);
+      }
       previous=id;
     }
   }
+  return proofs;
+}
+
+export function reviewKeys(ticket) {
+  const keys=[...reviewProofs(ticket).keys()];
   return keys.length?{reviewKeys:keys}:{};
 }
 
@@ -109,17 +177,37 @@ export function reviewAdmission(row,record) {
   try{card=JSON.parse(input.text);}catch{return {};}
   if(card?.kind!=='result_review'||!input.requestId||reviewRequest(card)!==input.requestId||
      typeof card.ticket_id!=='string'||typeof card.assignment_id!=='string')return {};
-  return {reviewAdmission:nativeHash([input.sessionId,input.requestId,input.text]),reviewTicket:card.ticket_id,
-    reviewKey:reviewKey(card.ticket_id,card.assignment_id,card.review_id,card.evidence_ref,card.summary,card.chars)};
+  const proof=cardProof(card);
+  return proof ? {reviewAdmission:nativeHash([input.sessionId,input.requestId,input.text]),reviewTicket:card.ticket_id,
+    reviewKey:proof} : {};
 }
 
-function reviewRelay(binding,data,payload) {
-  const requestId=reviewRequest(payload),block=data.content?.[0];
+function reviewRelay(binding,data,payload,requestId=reviewRequest(payload)) {
+  const block=data.content?.[0];
   if(!requestId||!binding.historyId||data.source?.kind!=='dsh-superagent'||data.source.form!=='relay'||Object.keys(data.source).length!==2||
       data.role!=='user'||
       data.id!=='dsh-superagent:'+requestId||!Array.isArray(data.content)||data.content.length!==1||
       block?.type!=='text'||typeof block.text!=='string')return 'unverified';
   return nativeHash([binding.sessionId,requestId,block.text]);
+}
+
+// Called only after replay has verified the matching native steer and its exact bytes.
+export function scopedReviewProof(binding,data,card,request,hasSuccessor) {
+  const { sessionId } = binding, seq=request?.routerRequestSeq, address=reviewAddress(card);
+  if (card?.kind!=='result_review' || !address || !Number.isSafeInteger(seq) || seq<1 ||
+      card.retry_of_request!==undefined && card.retry_of_request>=seq ||
+      !request.ticketId || request.ticketId!==card.ticket_id || !request.assignmentId || request.assignmentId!==card.assignment_id ||
+      !/^router\/[^/]+\/[^/]+\/e[1-9]\d*$/.test(sessionId)) return;
+  const expected='router:request:'+key(request.instanceId,address.logical);
+  if (request.requestKey!==undefined && request.requestKey!==expected) return;
+  // A legacy row can lose its snapshot index when a newer epoch arrives.
+  // Its sequence address still commits to the complete logical request ID.
+  const sequence=key(sessionId,address.logical,String(seq));
+  if (reviewRelay(binding,data,card,sequence)==='unverified') {
+    if (request.attempt===2 || reviewRelay(binding,data,card)==='unverified') return;
+    if (!request.requestKey && !hasSuccessor?.(request,expected)) return;
+  }
+  return cardProof(card);
 }
 
 /** Correlation is based on persisted task identities; a Session is never one task trace. */

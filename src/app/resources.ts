@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type ResultReview, type Ticket, type Trigger } from '../core/index.ts'
+import { isForwardedHelp } from '../core/worker-help.ts'
 import { batchOf, gatewaySummaryFields, inputMessage, inputResource, triggerMessage, USER_AUTHORIZATION_NOTE, userAuthorizationFields, userAuthorizationText, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -388,7 +389,7 @@ const ROUTES: readonly Route[] = [
     if (!original) throw new UserError('unknownTicket')
     // A machine answer belongs to the Worker that asked. Do not re-export it through cards, paging, or a reused Session.
     const inputs = original.inputs?.filter(item => item.kind !== 'worker-help' || (!!ticketId && !!read.workerAssignment
-      && runningAssignment(original)?.id === read.workerAssignment && !original.workerHelp?.forwarded?.includes(item.answer.id)
+      && runningAssignment(original)?.id === read.workerAssignment && !isForwardedHelp(original, item.answer.id)
       && original.workerHelp?.requests.some(request => request.id === item.answer.id && request.assignmentId === read.workerAssignment)))
     const hidden = inputs?.length !== original.inputs?.length
     if (hidden && (section === 'message' || section === 'transcript')) throw new Error('Private Worker answers are not available in this Session')

@@ -11,6 +11,7 @@ import { Commands } from '../src/infra/commands.ts'
 import { Effects } from '../src/app/effects.ts'
 import { Prompts } from '../src/app/prompts.ts'
 import { Sessions } from '../src/app/sessions.ts'
+import { readResource } from '../src/app/resources.ts'
 import { executorTools, type ExecutorToolsHost } from '../src/app/tools/executor.ts'
 import { Engine, failureStatus, key, latestAssignment, reportReference, type DelegationAuthority, type Policy, type Trigger } from '../src/core/index.ts'
 import { resultRelay } from '../src/app/notices.ts'
@@ -97,6 +98,7 @@ function setup(pull = true, turn?: (turn: NativeTurn) => Promise<void>, reviewRe
     executor.dispose(); sessions.dispose(); store.close(); rmSync(directory, { recursive: true, force: true })
   })
   return { id, current, report, sessions, ask, answer, store, engine, start, executor, effects, controlled, ensure, session, assignment,
+    read: (section: string) => readResource(toolHost().resources, 'ticket/' + id + '/' + section, 0, undefined, id, undefined, assignment),
     drain, policy, append, retryReview, revoke() { allowed = false } }
 }
 
@@ -502,7 +504,27 @@ describe('Worker help within the original pull delegation', () => {
     expect(() => h.engine.finishForwardedHelp(h.id, h.assignment, own.id, true)).toThrow()
     expect(() => h.engine.report(h.id, { state: 'ready', summary: 'done' })).toThrow(/Worker help/)
   })
-  it('keeps an escalated reply on the coordinator without any local or sibling delivery', () => {
+  it('keeps a resolved forwarding unchanged when cleanup repeats after authorization has expired', () => {
+    const h = setup()
+    const forwarded = h.engine.forwardWorkerHelp(h.id, h.assignment, { id: 'nested', revision: 1, sequence: 1,
+      missing: 'archive', status: 'open', assignmentId: 'child' }, 'supplier')
+    h.answer(forwarded)
+    h.engine.finishForwardedHelp(h.id, h.assignment, forwarded.id)
+    const resolved = h.current()
+    h.revoke()
+    h.engine.finishForwardedHelp(h.id, h.assignment, forwarded.id, true)
+    expect(h.current()).toEqual(resolved)
+  })
+  it('keeps genuine local help pending through a rejected review continuation', () => {
+    const h = setup()
+    const local = h.ask('local archive')
+    const review = h.engine.stageResultReview(h.id, h.assignment, 'evidence', 'Independent checks complete')
+    expect(() => h.engine.resolveResultReview(h.id, h.assignment, review.id, { kind: 'continue',
+      summary: 'Continue verification', instructions: 'Check the archive.' })).toThrow(/Cannot reassign pending Worker help/)
+    expect(h.current().workerHelp?.requests).toEqual([local])
+    expect(latestAssignment(h.current())?.resultReviews?.at(-1)?.decision).toBeUndefined()
+  })
+  it.each(['both', 'index', 'request'])('keeps escalated replies private with forwarding markers on %s', async marker => {
     const h = setup()
     const request: WorkerHelpRequest = { id: 'child-help', revision: 1, sequence: 1, missing: 'base', status: 'open', assignmentId: 'child' }
     const forward = () => h.engine.forwardWorkerHelp(h.id, h.assignment, request, 'one')
@@ -510,10 +532,16 @@ describe('Worker help within the original pull delegation', () => {
     expect(forward()).toEqual(first)
     const second = h.engine.forwardWorkerHelp(h.id, h.assignment, request, 'two')
     expect(second.id).not.toBe(first.id)
+    const ticket = h.current()
+    if (marker === 'request') delete ticket.workerHelp!.forwarded
+    if (marker === 'index') delete ticket.workerHelp!.requests[0]!.forwarded
+    h.store.tickets.save(ticket)
     h.answer(first)
     expect(h.current().inputs).toMatchObject([{ kind: 'worker-help', answer: { id: first.id } }])
     expect(h.current().undelivered).toEqual([])
     expect(h.effects.pending('delivery')).toBe(false)
+    await expect(h.read('inputs')).resolves.toMatchObject({ items: [] })
+    await expect(h.read('input/' + h.current().inputs[0]!.id)).rejects.toThrow(/Unknown ticket input/)
     h.engine.finishForwardedHelp(h.id, h.assignment, first.id)
     expect(workerHelpSnapshot(h.current()).requests.map(item => item.status)).toEqual(['resolved', 'open'])
   })

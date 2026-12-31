@@ -1,5 +1,5 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
-import { answerWorkerHelp, recordHelpDisposition, recordWorkerHelp, workerHelpEnabled, workerHelpPending, workerHelpWaiting, WorkerHelpRequestSchema,
+import { answerWorkerHelp, forwardedHelpId, isForwardedHelp, recordHelpDisposition, recordWorkerHelp, workerHelpEnabled, workerHelpPending, workerHelpWaiting, WorkerHelpRequestSchema,
   type WorkerHelpRequest, type WorkerHelpReport, type WorkerHelpAnswer, type WorkerHelpState } from './worker-help.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
@@ -443,7 +443,7 @@ export class Assignments extends EnginePart {
     const basis = ticket.mandate.basis
     if (basis.via !== 'delegation' || basis.delegation.delegationId !== delegationId) throw new Error('Wrong parent delegation')
     const input = answerWorkerHelp(ticket, assignmentId, answer, this.now())
-    if (input && ticket.workerHelp?.forwarded?.includes(answer.id)) {
+    if (input && isForwardedHelp(ticket, answer.id)) {
       ticket.inputs.push(input)
       ticket.updatedAt = input.at
       this.repo.tickets.save(ticket)
@@ -457,7 +457,7 @@ export class Assignments extends EnginePart {
     const request = WorkerHelpRequestSchema.parse(raw)
     if (!branchId || request.status !== 'open') throw new Error('Expected an active branch request')
     const state = ticket.workerHelp ??= { sequence: 0, requests: [] } as WorkerHelpState
-    const id = key('forwarded-help', ticketId, branchId, request.id, String(request.revision))
+    const id = forwardedHelpId(ticketId, branchId, request)
     const existing = state.requests.find(item => item.id === id)
     if (existing) return existing
     const forwarded = { ...request, id, assignmentId, forwarded: true as const, revision: 1, sequence: ++state.sequence }
@@ -471,15 +471,22 @@ export class Assignments extends EnginePart {
   /** Called in the coordinator transaction that commits the original recipient's reply. */
   finishForwardedHelp(ticketId: string, assignmentId: string, id: string, superseded = false): void {
     const ticket = this.require(ticketId)
-    if (superseded && (!liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId)) return
-    this.verifyHelp(ticket, assignmentId)
+    // Withdrawals are cleanup, including during a pause or after cancellation ended the assignment.
+    // They never deliver a reply and cannot withdraw a successor's request.
+    if (superseded) {
+      if (latestAssignment(ticket)?.id !== assignmentId) return
+    } else this.verifyHelp(ticket, assignmentId)
     const state = ticket.workerHelp
     const item = state?.requests.find(request => request.id === id && request.assignmentId === assignmentId)
     const input = ticket.inputs.find(input => input.kind === 'worker-help' && input.answer.id === id)
-    if (!item || !state?.forwarded?.includes(id) || (!superseded && input?.kind !== 'worker-help')) throw new Error('Unknown forwarded help reply')
+    if (!state || !item || !isForwardedHelp(ticket, item) || (!superseded && input?.kind !== 'worker-help')) throw new Error('Unknown forwarded help reply')
     if (item.status === 'resolved') return
     ticket.updatedAt = this.now()
-    if (input?.kind === 'worker-help') input.readAt = ticket.updatedAt
+    if (input?.kind === 'worker-help') {
+      input.readAt = ticket.updatedAt
+      // Older owners could queue a coordinator reply for a Worker if the forwarding index was lost.
+      ticket.undelivered = ticket.undelivered.filter(inputId => inputId !== input.id)
+    }
     item.status = 'resolved'
     if (superseded) { item.forwarded = true; item.superseded = true }
     item.revision++

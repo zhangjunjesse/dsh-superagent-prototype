@@ -12,6 +12,7 @@ import { Engine, key, latestAssignment, type Policy, type Trigger } from '../src
 import { pinPull } from '../src/process-runtime/pull-policy.ts'
 import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { InboundDelegations } from '../src/process-runtime/delegation-ingress.ts'
+import { ParentHelp, verifyHelpSnapshot } from '../src/process-runtime/parent-help.ts'
 import { type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from '../src/process-runtime/delegation-contract.ts'
 import type { ArtifactReference } from '../src/process-runtime/artifact-contract.ts'
 import type { TaskMaterialRequirement } from '../src/process-runtime/task-materials.ts'
@@ -32,18 +33,21 @@ const common = () => ({
   policy: () => policy, scope: { scope: () => ({ listened: true as const, observed: false }) },
   assessor: { request: vi.fn(), release: vi.fn() }, outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined },
 })
-function child(instanceId: string) {
-  const store = database()
-  let inbound: InboundDelegations
-  const engine = new Engine({ ...common(), repo: store,
-    executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
-    delegation: { authorize: trigger => inbound.authorize(trigger), revalidate: mandate => inbound.revalidate(mandate) } })
-  inbound = new InboundDelegations({ instanceId, workerTools: ['read', 'bash'], allowedParents: ['parent'] }, store, engine, {
+function ingress(instanceId: string, parent: string, store: Store, engine: Engine) {
+  const inbound: InboundDelegations = new InboundDelegations({ instanceId, workerTools: ['read', 'bash'], allowedParents: [parent] }, store, engine, {
     prepare: async (id, _text, invocation) => {
       inbound.prepare(id, 'Check the authorized version.', invocation, { sessionId: 'agent', turn: 1, callId: 'prepare' })
       return { status: 'complete', text: 'Prepared' }
     }, cancel: async () => ({ cancelled: true }),
   })
+  return inbound
+}
+function child(instanceId: string) {
+  const store = database()
+  const engine: Engine = new Engine({ ...common(), repo: store,
+    executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+    delegation: { authorize: trigger => inbound.authorize(trigger), revalidate: mandate => inbound.revalidate(mandate) } })
+  const inbound = ingress(instanceId, 'parent', store, engine)
   const result = (snapshot: DelegationSnapshot) => {
     const { ticketId, assignmentId, status } = snapshot
     if (!ticketId || !assignmentId || !['completed', 'stopped'].includes(status)) return snapshot
@@ -88,7 +92,7 @@ function child(instanceId: string) {
   const finish = () => engine.report(ticket().id, { state: 'ready', summary: 'Done' })
   return { store, engine, inbound, send, ask, receive, finish, ticket }
 }
-async function fixture(count = 2, published?: () => ArtifactReference[], requirements?: TaskMaterialRequirement[]) {
+async function fixture(count = 2, published?: () => ArtifactReference[], requirements?: TaskMaterialRequirement[], delegated = false) {
   // Each synthetic child turn runs synchronously. Let the first live poll of each
   // newly admitted assignment become due before checking its next observation.
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
@@ -101,30 +105,46 @@ async function fixture(count = 2, published?: () => ArtifactReference[], require
       organizationName: instanceId, tools: ['read' as const, 'bash' as const] })) }
   const calls: DelegationRequest[] = [], relays: string[] = [], store = database()
   let proxy: DelegationExecutor
-  const engine = new Engine({ ...common(), repo: store, executor: {
-    start(ticket, assignment) { pinPull(store, ticket, true); return proxy.start(ticket, assignment) },
-    deliver: vi.fn(), stop: (ticket, assignment) => proxy.stop(ticket, assignment),
-  }, resultReview: { request: vi.fn(), context: (ticket, assignment) => proxy.reviewContext(ticket, assignment),
-    authorize: (ticket, assignment, decision) => proxy.authorizeReview(ticket, assignment, decision) } })
+  const engine: Engine = new Engine({ ...common(), repo: store,
+    delegation: { authorize: trigger => inbound.authorize(trigger), revalidate: mandate => inbound.revalidate(mandate) },
+    executor: {
+      start(ticket, assignment) { pinPull(store, ticket, true); return proxy.start(ticket, assignment) },
+      deliver: vi.fn(), stop: (ticket, assignment) => proxy.stop(ticket, assignment),
+      requestCancellation: ticket => proxy.requestCancellation(ticket.id),
+    }, resultReview: { request: vi.fn(), context: (ticket, assignment) => proxy.reviewContext(ticket, assignment),
+      authorize: (ticket, assignment, decision) => proxy.authorizeReview(ticket, assignment, decision) } })
+  const inbound = ingress('parent', 'group', store, engine)
   const restart = () => {
     proxy = new DelegationExecutor(config, store, engine, async request => {
       calls.push(request)
       // Resolve the supplier query after this round's requester queries. This leaves a deterministic revocation window.
       if (request.targetInstanceId === 'dev' && request.operation === 'query') await new Promise(resolve => setImmediate(resolve))
       return children.get(request.targetInstanceId)!.send(request)
-    }, () => false, id => children.has(id), undefined, undefined, published)
+    }, () => false, id => children.has(id), undefined, delegated ? inbound : undefined, published)
     proxy.enableHelp({ relayHelp: id => relays.push(id), promptedId: id => messageId(key(id)) })
     return proxy
   }
   const initial = restart()
-  const origin: Trigger = {
+  let origin: Trigger = {
     id: 'original', source: 'jarvis', threads: [{ source: 'jarvis', id: 'thread' }], actor: { source: 'jarvis', id: 'user' },
     human: true, addressed: 'direct', at: '2026-11-15T00:00:00.000Z', text: 'Verify the candidate', meta: {},
     dispatch: { commandId: 'command:original', payloadHash: key('original'), operation: 'new', expectedInitialRecipients: [] },
   }
-  engine.receive(origin)
+  const request: DelegationRequest = { targetInstanceId: 'parent', delegationId: 'group-request', operation: 'submit',
+    parentTicketId: 'group-ticket', parentAssignmentId: 'group-assignment', parentDecisionId: 'group-decision',
+    commandId: 'group-submit', text: origin.text, path: ['group'], tools: ['read', 'bash'],
+    taskContext: { scope: origin.text, strength: 'explicit', assignment: origin.text, materialMode: 'pull',
+      source: { triggerId: origin.id, kind: origin.source, actor: origin.actor, human: true, at: origin.at, text: origin.text } } }
+  if (delegated) {
+    await inbound.receive({ sourceInstanceId: 'group', request })
+    inbound.tick()
+    await inbound.idle(request.delegationId)
+    origin = store.triggers.byCommand('delegation', request.commandId)!
+    engine.evaluateDue()
+  } else engine.receive(origin)
   initial.select(origin.id, 'first', requirements)
-  const ticketId = engine.decide(origin.id, { kind: 'accept', title: 'Verify', scope: origin.text, reason: 'User request' }).ticketId!
+  const ticketId = engine.decide(origin.id, { evalId: engine.candidate(origin.id)?.evalId,
+    kind: 'accept', title: 'Verify', scope: origin.text, reason: 'User request' }).ticketId!
   const current = () => store.tickets.get(ticketId)!
   const assignment = () => latestAssignment(current())!
   await initial.tick()
@@ -140,8 +160,356 @@ async function fixture(count = 2, published?: () => ArtifactReference[], require
   advance(250)
   const qa = targets.map(id => children.get(id)!)
   const resolve = (id: string) => proxy.resolveHelp({ request_id: id, action: 'delegate', target_instance_id: 'dev', summary: 'Prepare base.' })
-  return { calls, relays, engine, store, current, assignment, restart, qa, dev: children.get('dev')!, resolve, advance, get proxy() { return proxy } }
+  const answer = (help: NonNullable<DelegationRequest['help']>) => inbound.receive({ sourceInstanceId: 'group',
+    request: { ...request, commandId: 'group-answer', operation: 'help', text: help.text, help } })
+  return { calls, relays, engine, store, current, assignment, restart, qa, dev: children.get('dev')!, resolve, advance,
+    inbound, answer, get proxy() { return proxy } }
 }
+
+const delegatedFixture = () => fixture(2, undefined, undefined, true)
+async function forwardedHelp() {
+  const h = await delegatedFixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  const card = h.relays[0]!
+  const { forwarded } = await h.proxy.resolveHelp({ request_id: card, action: 'escalate', summary: 'Need the original archive.' })
+  expect(h.current().workerHelp?.requests).toMatchObject([{ id: forwarded, status: 'open', forwarded: true }])
+  return { h, card, forwarded }
+}
+async function prepareContinuation(h: Awaited<ReturnType<typeof fixture>>) {
+  const ticketId = h.current().id, assignment = h.assignment(), review = assignment.resultReviews!.at(-1)!
+  await h.proxy.prepareReview(ticketId, assignment.id, review.id)
+  return () => h.engine.resolveResultReview(ticketId, assignment.id, review.id, { kind: 'continue', targetInstanceId: 'dev',
+    summary: 'Review the remaining work', instructions: 'Resolve the remaining gap.' })
+}
+
+it('JW-1dd60ac787c2 retires a withdrawn supplier’s forwarded request before continuing a reviewed assignment', async () => {
+  const h = await delegatedFixture()
+  const requester = h.qa[0]!
+  requester.ask()
+  await h.proxy.tick()
+  h.resolve(h.relays[0]!)
+  await h.proxy.tick()
+  h.dev.ask()
+  await h.proxy.tick()
+  const card = h.relays[1]!
+  const { forwarded } = await h.proxy.resolveHelp({ request_id: card, action: 'escalate', summary: 'Need the original archive.' })
+  expect(h.current().workerHelp?.requests).toMatchObject([{ id: forwarded, status: 'open', forwarded: true }])
+  requester.engine.stopTicket(requester.ticket().id, 'Withdrew the only subscription')
+  h.qa[1]!.finish()
+  h.restart()
+  await h.proxy.tick()
+  await h.proxy.tick()
+  expect(h.proxy.list().find(row => row.supply)).toMatchObject({ stopped: true, finished: true, supply: { withdrawn: true } })
+  expect(h.current().workerHelp?.requests).toMatchObject([{ id: forwarded, status: 'resolved', superseded: true, revision: 2 }])
+  expect(h.store.get('process-delegation:help:' + card)).toMatchObject({ superseded: true })
+  expect(h.store.get('process-delegation:active-help:' + card)).toBeUndefined()
+  const resume = await prepareContinuation(h)
+  const next = latestAssignment(resume())!
+  expect(next.executionTarget).toBe('dev')
+  expect(latestAssignment(resume())?.id).toBe(next.id)
+  expect(h.current().workerHelp?.sequence).toBe(2)
+})
+
+it.each([true, false])('cancels the parent and retires its forwarding even when work is paused (%s)', async paused => {
+  const { h, card, forwarded } = await forwardedHelp()
+  policy.paused = paused
+  try {
+    h.engine.stopTicket(h.current().id, 'Parent is stopping')
+    expect(h.current().cancellation).toBeDefined()
+    expect(h.current().workerHelp?.requests).toMatchObject([{ id: forwarded, status: 'resolved', superseded: true }])
+    h.restart()
+    await h.proxy.tick()
+    expect(h.proxy.list().filter(row => row.parallelTarget).every(row => row.stopped && row.finished)).toBe(true)
+    expect(h.store.get('process-delegation:help:' + card)).toMatchObject({ superseded: true })
+    expect(h.current().workerHelp?.sequence).toBe(2)
+    expect(h.calls.some(call => call.operation === 'help')).toBe(false)
+  } finally { policy.paused = false }
+})
+
+it.each(['card', 'index', 'live index'])('uses the actual forwarding owner with a missing %s', async missing => {
+  const { h, card, forwarded } = await forwardedHelp()
+  h.store.delete((missing === 'card' ? 'process-delegation:help:' : 'process-delegation:active-help:') + card)
+  if (missing !== 'live index') h.restart()
+  const owner = h.engine.router.help
+  if (!(owner instanceof ParentHelp)) throw new Error('Missing coordination')
+  owner.retireInactive(h.current())
+  expect(h.current().workerHelp?.requests).toMatchObject([{ id: forwarded, status: 'open' }])
+  expect(h.store.get('process-delegation:active-help:' + card)).toBe(card)
+})
+
+it.each(['healthy', 'missing card', 'missing index', 'missing both after answer', 'old worker queue'] as const)(
+  'routes the upstream answer only to the original requester after restart (%s)', async mode => {
+    const { h, card } = await forwardedHelp()
+    const original = h.current().workerHelp!.requests[0]!
+    const artifact = { instanceId: 'group', ticketId: 'group-ticket', assignmentId: 'group-assignment',
+      version: { path: 'base.zip', size: 125, sha256: 'd'.repeat(64) } }
+    const answer = { id: original.id, revision: original.revision, assignmentId: original.assignmentId,
+      text: 'Use the approved base.', artifacts: [artifact] }
+    const answered = mode === 'missing both after answer' || mode === 'old worker queue'
+    if (answered) await h.answer(answer)
+    if (mode === 'missing card' || mode === 'missing both after answer') h.store.delete('process-delegation:help:' + card)
+    if (mode === 'missing index' || answered) {
+      const ticket = h.current()
+      delete ticket.workerHelp!.forwarded
+      // A former owner without the index would have queued this coordinator input for a local Worker.
+      if (mode === 'old worker queue') ticket.undelivered.push(ticket.inputs.find(input => input.kind === 'worker-help')!.id)
+      h.store.tickets.save(ticket)
+    }
+    h.restart()
+    if (!answered) {
+      await h.proxy.tick()
+      expect(h.current().workerHelp!.requests).toEqual([original])
+      await h.answer(answer)
+    }
+    if (!answered) expect(h.current().undelivered).toEqual([])
+    expect(h.inbound.handoff(h.current(), true)).toEqual([])
+    expect(h.inbound.isUpstreamMaterial(h.current(), artifact)).toBe(true)
+    for (let i = 0; i < 3; ++i) { h.advance(2000); await h.proxy.tick() }
+    expect(h.relays).toEqual([card])
+    expect(h.calls.filter(request => request.operation === 'help')).toMatchObject([
+      { targetInstanceId: 'qa0', help: { text: answer.text, artifacts: [artifact] } },
+    ])
+    expect(h.qa[0]!.ticket().workerHelp?.requests).toMatchObject([{ status: 'answered' }])
+    expect(h.qa[1]!.ticket().inputs.some(input => input.kind === 'worker-help')).toBe(false)
+    expect(h.current().undelivered).toEqual([])
+    expect(h.current().workerHelp!.requests).toMatchObject([{ id: original.id, status: 'resolved', revision: 3 }])
+    expect(h.current().workerHelp!.requests[0]?.superseded).toBeUndefined()
+    expect(h.current().inputs.filter(input => input.kind === 'worker-help')).toMatchObject([{ readAt: expect.any(String) }])
+  })
+
+it.each(['valid', 'superseded', 'changed input', 'already delivered', 'delivered then superseded'] as const)(
+  'recovers only a proven pending command and its artifact grant after losing the card (%s)', async mode => {
+    const { h, card } = await forwardedHelp()
+    const original = h.current().workerHelp!.requests[0]!
+    const artifact = { instanceId: 'group', ticketId: 'group-ticket', assignmentId: 'group-assignment',
+      version: { path: 'archive.zip', size: 125, sha256: 'd'.repeat(64) } }
+    await h.answer({ id: original.id, revision: original.revision, assignmentId: original.assignmentId,
+      text: 'Verified archive', source: 'group', artifacts: [artifact] })
+    h.advance(2000)
+    await h.proxy.tick()
+    expect(h.current().workerHelp!.requests).toMatchObject([{ status: 'resolved' }])
+    expect(h.qa[0]!.ticket().workerHelp!.requests).toMatchObject([{ status: 'open' }])
+    const pending = h.proxy.list().flatMap(row => Object.values(row.commands)).find(cmd => cmd.request.operation === 'help')!
+    expect(pending.request.help?.artifacts).toEqual([artifact])
+    expect(h.calls.some(request => request.operation === 'help')).toBe(false)
+    const child = h.qa[0]!.ticket()
+    const allowed = () => h.proxy.authorizePull('qa0', pending.request.delegationId, artifact, child.id, latestAssignment(child)!.id)
+    const delivered = mode === 'already delivered' || mode === 'delivered then superseded'
+    if (delivered) {
+      h.advance(2000)
+      await h.proxy.tick()
+      expect(allowed()).toBe(true)
+    }
+    const ticket = h.current()
+    if (mode === 'superseded' || mode === 'delivered then superseded') ticket.workerHelp!.requests[0]!.superseded = true
+    if (mode === 'changed input') {
+      const input = ticket.inputs.find(input => input.kind === 'worker-help')!
+      input.answer.text = 'Different answer'
+    }
+    h.store.tickets.save(ticket)
+    h.store.delete('process-delegation:help:' + card)
+    h.restart()
+    for (let i = 0; i < 4; ++i) { h.advance(2000); await h.proxy.tick() }
+    const sent = mode === 'valid' || delivered
+    expect(h.calls.filter(request => request.operation === 'help')).toEqual(sent ? [pending.request] : [])
+    expect(h.qa[0]!.ticket().workerHelp!.requests).toMatchObject([{ status: sent ? 'answered' : 'open' }])
+    expect(allowed()).toBe(mode === 'valid' || mode === 'already delivered')
+    expect(h.proxy.authorizePull('qa1', pending.request.delegationId, artifact, child.id, latestAssignment(child)!.id)).toBe(false)
+    if (sent) expect(h.relays).toEqual([card])
+  })
+
+async function transferAfterCardLoss(ticks: 1 | 2, lost: 'card' | 'both') {
+  const { h, card } = await forwardedHelp()
+  const team = h.qa[0]!, child = team.ticket(), previous = latestAssignment(child)!.id
+  const original = h.current().workerHelp!.requests[0]!
+  const artifact = { instanceId: 'group', ticketId: 'group-ticket', assignmentId: 'group-assignment',
+    version: { path: 'archive.zip', size: 125, sha256: 'd'.repeat(64) } }
+  await h.answer({ id: original.id, revision: original.revision, assignmentId: original.assignmentId,
+    text: 'Verified archive', source: 'group', artifacts: [artifact] })
+  const tick = async () => { h.advance(2000); await h.proxy.tick() }
+  const replies = () => h.calls.filter(request => request.operation === 'help')
+  for (let i = 0; i < ticks; ++i) await tick()
+  expect(replies()).toHaveLength(ticks - 1)
+  const delegation = h.proxy.list().find(row => row.parallelTarget === 'qa0')!.request.delegationId
+  h.store.delete('process-delegation:help:' + card)
+  if (lost === 'both') {
+    const ticket = h.current()
+    delete ticket.workerHelp!.forwarded
+    h.store.tickets.save(ticket)
+  }
+  team.engine.assignmentInterrupted(child.id, previous)
+  const replacement = latestAssignment(team.ticket())!.id
+  expect(replacement).not.toBe(previous)
+  team.engine.assignmentStarted(child.id, replacement)
+  const allowed = (assignmentId: string) => h.proxy.authorizePull('qa0', delegation, artifact, child.id, assignmentId)
+  expect(allowed(replacement)).toBe(false)
+  return { h, team, child, previous, replacement, card, original, artifact, tick, replies, delegation, allowed }
+}
+
+it.each([
+  { ticks: 1, lost: 'card' }, { ticks: 1, lost: 'both' },
+  { ticks: 2, lost: 'card' }, { ticks: 2, lost: 'both' },
+] as const)('transfers one forwarded answer across restart (polls=$ticks, lost=$lost)', async ({ ticks, lost }) => {
+  const { h, team, child, previous, replacement, card, original, artifact, tick, replies, delegation, allowed } =
+    await transferAfterCardLoss(ticks, lost)
+  for (let restart = 0; restart < 2; ++restart) {
+    h.restart()
+    for (let i = 0; i < 4; ++i) await tick()
+    expect(h.current().workerHelp!.requests).toMatchObject([{ id: original.id, status: 'resolved' }])
+    expect(team.ticket().workerHelp!.requests).toMatchObject([{ status: 'answered', assignmentId: replacement }])
+    expect(replies()).toMatchObject([{ targetInstanceId: 'qa0', help: { assignmentId: ticks === 1 ? replacement : previous,
+      text: 'Verified archive', artifacts: [artifact] } }])
+    expect(h.relays).toEqual([card])
+    expect(allowed(previous)).toBe(false)
+    expect(allowed(replacement)).toBe(true)
+    expect(h.proxy.authorizePull('qa1', delegation, artifact, child.id, replacement)).toBe(false)
+    const changed = { ...artifact, version: { ...artifact.version, sha256: 'e'.repeat(64) } }
+    expect(h.proxy.authorizePull('qa0', delegation, changed, child.id, replacement)).toBe(false)
+  }
+  team.receive()
+  h.qa.forEach(child => child.finish())
+  await tick()
+  expect(h.proxy.helpReady(h.current(), h.assignment(), true)).toBe(true)
+})
+
+it('retains proof of a resolved reply after a later replacement without transferring the artifact grant', async () => {
+  const { h, team, child, previous, replacement, tick, allowed, replies } = await transferAfterCardLoss(2, 'both')
+  h.restart()
+  await tick()
+  expect(allowed(replacement)).toBe(true)
+  team.receive()
+  await tick()
+  team.engine.assignmentInterrupted(child.id, replacement)
+  const next = latestAssignment(team.ticket())!.id
+  expect(next).not.toBe(replacement)
+  team.engine.assignmentStarted(child.id, next)
+  const inputs = team.ticket().undelivered
+  team.engine.inputsDelivered(child.id, next, inputs)
+  team.engine.inputsRead(child.id, inputs)
+  await tick()
+  expect([previous, replacement, next].map(allowed)).toEqual([false, false, false])
+  h.qa.forEach(child => child.finish())
+  h.restart()
+  for (let i = 0; i < 4; ++i) await tick()
+  expect(replies()).toHaveLength(1)
+  expect(h.proxy.helpReady(h.current(), h.assignment(), true)).toBe(true)
+})
+
+it.each(['changed input', 'new revision', 'withdrawn answer', 'revoked access'])(
+  'does not transfer an unverified grant after losing both forwarding records (%s)', async mode => {
+    const delivered = mode === 'withdrawn answer' || mode === 'revoked access'
+    const { h, team, replacement, replies, tick, allowed } = await transferAfterCardLoss(delivered ? 2 : 1, 'both')
+    const ticket = h.current()
+    if (mode === 'changed input') ticket.inputs.find(input => input.kind === 'worker-help')!.answer.text = 'Different answer'
+    if (mode === 'withdrawn answer') ticket.workerHelp!.requests[0]!.superseded = true
+    h.store.tickets.save(ticket)
+    if (mode === 'new revision') {
+      const request = team.ticket().workerHelp!.requests[0]!
+      team.engine.report(team.ticket().id, { state: 'progress', summary: 'Need a different version',
+        workerHelp: { request: { id: request.id, missing: request.missing, version: 'commit-456' } } })
+    }
+    h.restart()
+    for (let i = 0; i < 4; ++i) await tick()
+    if (mode === 'revoked access') {
+      expect(allowed(replacement)).toBe(true)
+      h.proxy.narrowCapabilities(['bash'], [])
+    }
+    expect(allowed(replacement)).toBe(false)
+    expect(replies()).toHaveLength(delivered ? 1 : 0)
+    expect(team.ticket().workerHelp!.requests).toMatchObject([{ status: delivered ? 'answered' : 'open' }])
+  })
+
+it('never restores a superseded answer for a newer child revision when the old card was lost', async () => {
+  const { h, card } = await forwardedHelp()
+  const original = h.current().workerHelp!.requests[0]!
+  await h.answer({ id: original.id, revision: original.revision, assignmentId: original.assignmentId, text: 'Old location' })
+  h.engine.finishForwardedHelp(h.current().id, original.assignmentId, original.id, true)
+  h.store.delete('process-delegation:help:' + card)
+  const child = h.qa[0]!, ticket = child.ticket(), old = ticket.workerHelp!.requests[0]!
+  child.engine.report(ticket.id, { state: 'progress', summary: 'Need the latest version',
+    workerHelp: { request: { id: old.id, missing: old.missing, version: 'commit-456' } } })
+  h.restart()
+  await h.proxy.tick()
+  await h.proxy.tick()
+  expect(h.current().workerHelp!.requests).toMatchObject([{ id: original.id, status: 'resolved', superseded: true }])
+  expect(child.ticket().workerHelp!.requests).toMatchObject([{ id: old.id, revision: 2, status: 'open' }])
+  expect(h.engine.router.help!.pending()).toMatchObject([{ id: h.relays[1] }])
+  expect(h.calls.some(request => request.operation === 'help')).toBe(false)
+})
+
+it('retires a stale card on an empty final checkpoint without accepting a rollback of observed help or closing a sibling', async () => {
+  const h = await delegatedFixture()
+  h.qa.forEach(team => team.ask())
+  await h.proxy.tick()
+  for (const id of h.relays) await h.proxy.resolveHelp({ request_id: id, action: 'escalate', summary: 'Need the original archive.' })
+  const owner = h.engine.router.help
+  if (!(owner instanceof ParentHelp)) throw new Error('Missing coordination')
+  const row = h.proxy.list().find(row => row.request.targetInstanceId === 'qa0')!
+  const snapshot: DelegationSnapshot = { ...row.snapshot!, status: 'completed', executionStopped: true, help: { sequence: 0, requests: [] } }
+  expect(() => verifyHelpSnapshot(row, snapshot)).toThrow()
+  // A historical card may survive when the corresponding checkpoint was never stored.
+  verifyHelpSnapshot({ ...row, snapshot: undefined }, snapshot)
+  const card = h.relays.find(id => h.store.get<{ delegationId: string }>('process-delegation:help:' + id)?.delegationId === row.request.delegationId)!
+  const record = h.store.get<{ forwarded: { id: string } }>('process-delegation:help:' + card)!
+  h.store.atomic(() => owner.observe({ ...row, snapshot }, h.current()))
+  expect(h.store.get('process-delegation:help:' + card)).toMatchObject({ superseded: true })
+  const state = h.current().workerHelp!
+  expect(state.requests.find(r => r.id === record.forwarded.id)).toMatchObject({ status: 'resolved', superseded: true })
+  expect(state.requests.find(r => r.id !== record.forwarded.id)).toMatchObject({ status: 'open' })
+})
+
+it('removes only the old coordinator queue entry from the ticket being authorized for continuation', async () => {
+  const h = await delegatedFixture()
+  h.qa.forEach(team => team.finish())
+  await h.proxy.tick()
+  await prepareContinuation(h)
+  const branch = h.proxy.list().find(row => row.request.targetInstanceId === 'qa0')!
+  const forward = h.engine.forwardWorkerHelp(h.current().id, h.assignment().id, { id: 'old-help', revision: 1,
+    sequence: 1, missing: 'archive', assignmentId: 'child-worker', status: 'open' }, branch.request.delegationId)
+  await h.answer({ id: forward.id, revision: forward.revision, assignmentId: forward.assignmentId, text: 'Old answer' })
+  h.engine.note(h.current().id, 'Keep this unrelated input')
+  const previous = h.current()
+  const unrelated = previous.inputs.find(input => input.kind === 'note')!.id
+  delete previous.workerHelp!.forwarded
+  previous.undelivered.push(previous.inputs.find(input => input.kind === 'worker-help')!.id)
+  h.store.tickets.save(previous)
+  h.restart()
+  const current = h.current()
+  h.proxy.authorizeReview(current, latestAssignment(current)!, { kind: 'continue', targetInstanceId: 'dev',
+    summary: 'Continue', instructions: 'Review outstanding inputs.' })
+  expect(current.undelivered).toEqual([unrelated])
+  expect(h.current().undelivered).toEqual([unrelated])
+  expect(current.workerHelp?.requests).toMatchObject([{ id: forward.id, status: 'resolved', superseded: true }])
+})
+
+it.each(['missing card', 'missing index', 'former assignment'])('repairs an orphaned forwarded request at review commit after restart (%s)', async history => {
+  const h = await delegatedFixture()
+  h.qa.forEach(team => team.finish())
+  await h.proxy.tick()
+  const resume = await prepareContinuation(h)
+  const target = history === 'former assignment' ? 'first' : 'qa0'
+  const branch = h.proxy.list().find(row => row.request.targetInstanceId === target)!
+  expect(branch.finished).toBe(true)
+  const forward = h.engine.forwardWorkerHelp(h.current().id, h.assignment().id, { id: 'old-help', revision: 1,
+    sequence: 1, missing: 'archive', assignmentId: 'child-worker', status: 'open' }, branch.request.delegationId)
+  if (history === 'missing index') {
+    const ticket = h.current()
+    delete ticket.workerHelp!.forwarded
+    h.store.tickets.save(ticket)
+  } else if (history === 'former assignment') {
+    // A retry transferred the outstanding request, but its old child card still names the original assignment.
+    const { delegationId, parentAssignmentId } = branch.request
+    const id = key('parent-help', delegationId, 'old-help', '1', 'child-worker')
+    h.store.set('process-delegation:help:' + id, { id, ticketId: h.current().id, assignmentId: parentAssignmentId, delegationId,
+      request: { id: 'old-help', revision: 1, sequence: 1, missing: 'archive', assignmentId: 'child-worker', status: 'open' },
+      forwarded: { id: forward.id, revision: 1 } })
+  }
+  h.restart()
+  expect(latestAssignment(resume())?.executionTarget).toBe('dev')
+  expect(h.current().workerHelp?.requests).toMatchObject([{ id: forward.id, status: 'resolved', forwarded: true, superseded: true }])
+  expect(h.current().workerHelp?.sequence).toBe(2)
+})
 
 it.each([2, 8])('joins %i exact demands, survives restart and returns only authorized references to the original assignments', async count => {
   const h = await fixture(count)
@@ -182,6 +550,18 @@ it.each([2, 8])('joins %i exact demands, survives restart and returns only autho
   expect(h.proxy.artifacts(h.current().id)).toEqual([])
   expect(h.assignment().resultReviews).toHaveLength(1)
   expect(h.calls.filter(r => r.operation === 'submit')).toHaveLength(count + 2)
+})
+
+it('does not attribute an unobserved timeout to a native help turn', async () => {
+  const h = await fixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  const id = h.relays[0]!, owner = h.engine.router.help!
+  const record = () => h.store.get<{ turns?: { turn: number }[] }>('process-delegation:help:' + id)!
+  owner.consumed(0, candidate => candidate === id)
+  expect(record().turns).toBeUndefined()
+  owner.consumed(1, candidate => candidate === id)
+  expect(record().turns).toMatchObject([{ turn: 1 }])
 })
 
 it('recovers only the omitted card after a successful Router turn and records a new provider failure on retry', async () => {

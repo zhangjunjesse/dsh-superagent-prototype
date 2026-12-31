@@ -4,6 +4,7 @@
  * implements these ports with real DSH Agents, AgentDelivery, jobs and subagents in the host.
  * A session view is an observation, never authority to execute a tool or deliver new work.
  */
+import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { RoleModel } from '../policy.ts'
 import type { Trigger } from '../core/index.ts'
@@ -39,7 +40,23 @@ export interface NativeSessionPolicy extends NativeSessionAuthority {
   initialModel: RoleModel | null;
   environment: Record<string, string | undefined>;
 }
+/** Live reasoning advances the idle clock without counting as a completed response. */
+export function isRouterActivity(frame: AssistantStreamFrame): boolean {
+  if (frame?.type !== 'chunk') return false
+  const { chunk } = frame
+  switch (chunk?.type) {
+    case 'reasoning-delta':
+    case 'text-delta': return !!chunk.text.trim()
+    case 'tool-call-delta': return !!(chunk.name?.trim() || chunk.argumentsDelta.trim())
+    case 'block-start': return chunk.blockType === 'tool-call'
+    case 'block-end': return chunk.block.type === 'tool-call' || chunk.block.type === 'text' && !!chunk.block.text.trim()
+    default: return false
+  }
+}
+
 export type NativeSessionEvent =
+  /** Transient stream activity only. No message content or terminal result crosses this boundary. */
+  | { kind: 'activity'; sessionId: string }
   /** Captured synchronously on real attachment and ordered before subsequent native events. */
   | { kind: 'restored'; sessionId: string; status: 'idle' | 'running'; inboxEmpty?: boolean;
     /** An idle Router has queued messages but no input currently claimed by the native agent. */
