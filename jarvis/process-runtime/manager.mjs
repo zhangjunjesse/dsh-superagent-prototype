@@ -3304,7 +3304,7 @@ export class ProcessManager {
           await this.workspaceAllocator.releaseTicketWorkspace({ ...request, saveWipEpoch: Date.now() });
           throw error;
         }
-        return result;
+        return binding?.allowedProjectIds ? { ...result, allowedProjectIds: binding.allowedProjectIds } : result;
       },
       releaseTicketWorkspace: async input => {
         if (!current()) throw new Error('组织已经重新启动，不能归还其他任务的目录。');
@@ -3661,7 +3661,7 @@ export class ProcessManager {
         if (!this.workspaceProtocol || this.closing || item.generation !== generation || item.child !== child ||
             !['starting', 'running'].includes(item.phase)) throw new Error('组织已停止，请重新打开任务。');
         return this.workspaceRuntime?.recordWorkspaceOrigin(item.config, triggerId,
-          ticketId && assignmentId ? { ticketId, assignmentId } : undefined);
+          ticketId && assignmentId ? { ticketId, assignmentId } : undefined, this.#orgTree());
       },
       'delegation.inspect': input => this.inspectDelegation(item, generation, input?.githubSourceVersion === 1),
       'githubNotifications.mode': async input => {
@@ -4351,7 +4351,7 @@ export class ProcessManager {
     if (capture) input = runtime.captureWorkspaceOrder(config, input);
     const result = await this.conversationCall(id, 'gateway', input, options);
     if (capture && result?.commandId && ['queued', 'replayed'].includes(result.status))
-      await runtime.recordWorkspaceOrigin(config, 'jarvis:' + result.commandId);
+      await runtime.recordWorkspaceOrigin(config, 'jarvis:' + result.commandId, undefined, this.#orgTree());
     return result;
   }
   stopChat(id, input, options) { return this.conversationCall(id, 'stopChat', input, options); }

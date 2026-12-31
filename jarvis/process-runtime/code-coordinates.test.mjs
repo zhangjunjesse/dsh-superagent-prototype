@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { DelegationRequestSchema } from '../../lib/process-runtime.js';
 import { CODE_COORDINATES_MAX_BYTES, CodeCoordinatesSchema, repositoryHandoffError } from '../../src/process-runtime/artifact-contract.ts';
@@ -1998,5 +1999,461 @@ test('three-tier delegation forwards the exact Dev commit through the coordinato
     try { await allocator.close(); } finally { store.close(); }
     const failed = results.find(item => item.status === 'rejected');
     if (failed) throw failed.reason;
+  }
+});
+
+test('org context tags resolve owned non-external projects with permission scoping, pinning, and cycle safety', async t => {
+  const { JarvisRuntime } = await import('../dsh/runtime.mjs');
+  const { PROJECTS_MATTERS_SETTING_ID } = await import('../projects-matters.mjs');
+  const { GatewayLedger, GatewayService } = await import('../../lib/jarvis-gateway.js');
+  const { DelegationExecutor, Store } = await import('../../lib/process-runtime.js');
+  const { dispatchRepositories } = await import('./slot-workspace-mount.mjs');
+  const root = directory(t);
+  const liveNodes = [
+    { id: 'root', parent: null, instanceId: 'root', workerTools: ['read'] },
+    { id: 'dept', parent: 'root', instanceId: 'dept', workerTools: ['read'] },
+    { id: 'child', parent: 'dept', instanceId: 'child', workerTools: ['read'] },
+    { id: 'ambig-dept', parent: 'root', instanceId: 'ambig-dept', workerTools: ['read'] },
+    { id: 'ambig-child', parent: 'ambig-dept', instanceId: 'ambig-child', workerTools: ['read'] },
+    { id: 'ext-org', parent: 'root', instanceId: 'ext-org', workerTools: ['read'] },
+    { id: 'cycle-a', parent: 'cycle-b', instanceId: 'cycle-a', workerTools: ['read'] },
+    { id: 'cycle-b', parent: 'cycle-a', instanceId: 'cycle-b', workerTools: ['read'] },
+    { id: 'cycle-local-a', parent: 'cycle-local-b', instanceId: 'cycle-local-a', workerTools: ['read'] },
+    { id: 'cycle-local-b', parent: 'cycle-local-a', instanceId: 'cycle-local-b', workerTools: ['read'] },
+  ];
+  let currentNodes = liveNodes;
+  const runtime = new JarvisRuntime({ on: () => () => {}, get: () => undefined, sessionPersistence: { flush() {} } },
+    { workspace: root, dataFile: join(root, 'host.sqlite'), workspaceHub: { dataRoot: join(root, 'hub'), tmutil: false } },
+    { getSystem: () => ({ read: () => ({ nodes: currentNodes }) }) });
+  const store = runtime.workspaceHub, registry = runtime.repoRegistry;
+  const ownedSrc = await source(root, store, 'owned');
+  const deniedSrc = await source(root, store, 'denied');
+  const sharedSrc = await source(root, store, 'shared');
+  const rootSrc = await source(root, store, 'rootproj');
+  const extSrc = await source(root, store, 'external');
+  const instances = new Map();
+  for (const node of liveNodes) {
+    const stateDir = join(root, 'instances', node.id, 'state');
+    const workspace = join(root, 'instances', node.id, 'workspace');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    instances.set(node.id, { config: { instanceId: node.id, stateDir, workspace,
+      allowedParents: node.parent ? [node.parent] : [], workerTools: node.workerTools } });
+  }
+  const identity = { deploymentId: 'root', principalId: 'local-user' };
+  const originConfig = instances.get('root').config;
+  const ledger = new GatewayLedger(join(originConfig.stateDir, 'jarvis-gateway.sqlite'), identity);
+  const gateway = new GatewayService(ledger, { available: () => true, related: () => [] }, identity);
+  try {
+    const settings = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
+    const projects = [
+      { id: 'owned-proj', name: 'Owned', defaultOrgId: 'dept',
+        assets: { sources: [{ alias: ownedSrc.alias, kind: 'git', localPath: ownedSrc.userLocalPath }] } },
+      { id: 'denied-proj', name: 'DeniedSibling', defaultOrgId: 'dept',
+        assets: { sources: [{ alias: deniedSrc.alias, kind: 'git', localPath: deniedSrc.userLocalPath }] } },
+      { id: 'ambig-1', name: 'Ambig1', defaultOrgId: 'ambig-dept',
+        assets: { sources: [{ alias: sharedSrc.alias, kind: 'git', localPath: sharedSrc.userLocalPath }] } },
+      { id: 'ambig-2', name: 'Ambig2', defaultOrgId: 'ambig-dept',
+        assets: { sources: [{ alias: sharedSrc.alias, kind: 'git', localPath: sharedSrc.userLocalPath }] } },
+      { id: 'root-proj', name: 'Root', defaultOrgId: 'root',
+        assets: { sources: [{ alias: rootSrc.alias, kind: 'git', localPath: rootSrc.userLocalPath }] } },
+      { id: 'ext-proj', name: 'External', mode: 'external', defaultOrgId: 'ext-org',
+        assets: { sources: [{ alias: extSrc.alias, kind: 'git', localPath: extSrc.userLocalPath }] } },
+      { id: 'cycle-proj', name: 'Cycle', defaultOrgId: 'cycle-b',
+        assets: { sources: [{ alias: rootSrc.alias, kind: 'git', localPath: rootSrc.userLocalPath }] } },
+      // Cyclic org owning a local-git-only project with no RepoRegistry rows must still fail closed.
+      { id: 'cycle-local-proj', name: 'CycleLocal', defaultOrgId: 'cycle-local-b',
+        assets: { sources: [{ alias: rootSrc.alias, kind: 'git', localPath: rootSrc.userLocalPath }] } },
+    ];
+    runtime.store.save(PROJECTS_MATTERS_SETTING_ID, settings.revision, { ...settings.value, projects });
+    for (const p of projects) store.saveProjectAssets({ projectKey: p.id, ...p.assets });
+    registry.upsertProjectRepository({ repoId: 'repo-owned', projectId: 'owned-proj', alias: ownedSrc.alias,
+      slug: ownedSrc.slug, localCheckoutPath: ownedSrc.userLocalPath });
+    registry.upsertProjectRepository({ repoId: 'repo-denied', projectId: 'denied-proj', alias: deniedSrc.alias,
+      slug: deniedSrc.slug, localCheckoutPath: deniedSrc.userLocalPath });
+    registry.upsertProjectRepository({ repoId: 'repo-ambig-1', projectId: 'ambig-1', alias: sharedSrc.alias,
+      slug: sharedSrc.slug, localCheckoutPath: sharedSrc.userLocalPath });
+    registry.upsertProjectRepository({ repoId: 'repo-ambig-2', projectId: 'ambig-2', alias: sharedSrc.alias,
+      slug: 'test/ambig-2', localCheckoutPath: sharedSrc.userLocalPath });
+    registry.upsertProjectRepository({ repoId: 'repo-root', projectId: 'root-proj', alias: rootSrc.alias,
+      slug: rootSrc.slug, localCheckoutPath: rootSrc.userLocalPath });
+    registry.upsertProjectRepository({ repoId: 'repo-ext', projectId: 'ext-proj', alias: extSrc.alias,
+      slug: extSrc.slug, localCheckoutPath: extSrc.userLocalPath });
+    registry.upsertProjectRepository({ repoId: 'repo-cycle', projectId: 'cycle-proj', alias: rootSrc.alias,
+      slug: 'test/cycle', localCheckoutPath: rootSrc.userLocalPath });
+    for (const orgId of ['root', 'dept', 'child']) registry.setOrgRepoPolicy({ orgId, projectId: 'owned-proj', repoAccessRole: 'read-verify' });
+    for (const orgId of ['root', 'dept']) registry.setOrgRepoPolicy({ orgId, projectId: 'denied-proj', repoAccessRole: 'read-verify' });
+    registry.setOrgRepoPolicy({ orgId: 'child', projectId: 'denied-proj', repoAccessRole: 'none' });
+    for (const orgId of ['root', 'ambig-dept', 'ambig-child']) {
+      registry.setOrgRepoPolicy({ orgId, projectId: 'ambig-1', repoAccessRole: 'read-verify' });
+      registry.setOrgRepoPolicy({ orgId, projectId: 'ambig-2', repoAccessRole: 'read-verify' });
+    }
+    registry.setOrgRepoPolicy({ orgId: 'root', projectId: 'root-proj', repoAccessRole: 'read-verify' });
+    for (const orgId of ['root', 'ext-org']) registry.setOrgRepoPolicy({ orgId, projectId: 'ext-proj', repoAccessRole: 'read-verify' });
+    registry.setOrgRepoPolicy({ orgId: 'cycle-b', projectId: 'cycle-proj', repoAccessRole: 'read-verify' });
+    // Intentionally omit child -> dept from cached repoOwners so recordWorkspaceOrigin must prefer live getSystem().read().nodes.
+    runtime.repoOwners = [];
+    const localByRepo = new Map([
+      ['repo-owned', ownedSrc.userLocalPath], ['repo-denied', deniedSrc.userLocalPath],
+      ['repo-ambig-1', sharedSrc.userLocalPath], ['repo-ambig-2', sharedSrc.userLocalPath],
+      ['repo-root', rootSrc.userLocalPath], ['repo-ext', extSrc.userLocalPath], ['repo-cycle', rootSrc.userLocalPath],
+    ]);
+    const broker = {
+      url: 'http://127.0.0.1:0',
+      gitUrl: repoId => pathToFileURL(localByRepo.get(repoId)).href,
+      issueLease: () => 'test-lease-token',
+      revokeLease: () => true,
+    };
+
+    const submitAndCheck = async (msgId, orgId, tags, { afterRecord } = {}) => {
+      const text = 'Read repo for ' + msgId;
+      const input = { operation: 'new', request: { quote: text, summary: text } };
+      const trusted = runtime.captureWorkspaceOrder(originConfig, { operation: 'submit', input, origin: {
+        source: 'user', userMessageId: msgId, conversationId: 'conv', text, at: new Date().toISOString(),
+        userContext: { tags },
+      } });
+      const res = gateway.submit(input, trusted.origin);
+      assert.equal(res.status, 'queued');
+      const triggerId = 'jarvis:' + res.commandId;
+      await runtime.recordWorkspaceOrigin(originConfig, triggerId);
+      await afterRecord?.(res.workRef);
+      const dispatch = dispatchRepositories(runtime, originConfig, triggerId, orgId, currentNodes, registry);
+      const childConfig = instances.get(orgId).config;
+      const ticketDir = join(root, 'tickets', msgId);
+      mkdirSync(ticketDir, { recursive: true });
+      const ownerStore = new Store(join(childConfig.stateDir, 'orchestrator.sqlite'));
+      try {
+        const now = new Date().toISOString();
+        ownerStore.tickets.save({ id: 't-' + msgId, decisionId: 'd-' + msgId, title: text, createdAt: now, updatedAt: now,
+          origin: { triggerId, triggerIds: [triggerId] }, inputs: [], undelivered: [], channels: [],
+          execution: { directory: ticketDir }, assignments: [{ id: 'a-' + msgId, createdAt: now, state: 'running' }],
+          mandate: { basis: { via: 'listed' }, strength: 'explicit', scope: text, policyVersion: 'v',
+            actor: { source: 'jarvis', id: 'user' } } });
+      } finally { ownerStore.close(); }
+      const resolved = await resolveTicketWorkspace({
+        runtime, instances, config: childConfig,
+        input: { originInstanceId: 'root', originTriggerId: triggerId, triggerId, workRef: res.workRef,
+          ticketId: 't-' + msgId, decisionId: 'd-' + msgId, assignmentId: 'a-' + msgId, ticketDir, tools: ['read'] },
+        signal: AbortSignal.timeout(10_000), getBroker: () => broker,
+      });
+      return { workRef: res.workRef, dispatch, resolved };
+    };
+
+    // child inherits only owned-proj (denied-proj has repoAccessRole: none) and prefers live getSystem().read().nodes over empty repoOwners.
+    const childResult = await submitAndCheck('child-org', 'child',
+      [{ kind: 'org', id: 'org:child', name: 'child', contextText: 'Department context' }]);
+    assert.deepEqual(store.db.prepare('SELECT repoId FROM work_repo_grants WHERE workRef=?').all(childResult.workRef).map(r => r.repoId), ['repo-owned']);
+    assert.equal(childResult.dispatch.requiresRepository, true);
+    assert.deepEqual(childResult.dispatch.repoRequests.map(r => r.projectId), ['owned-proj']);
+    assert.equal(childResult.resolved.managed, true);
+    assert.deepEqual(childResult.resolved.allowedProjectIds, ['owned-proj']);
+    assert.deepEqual(childResult.resolved.repositories.map(r => r.projectId), ['owned-proj']);
+
+    // Combined org:child + proj:root-proj keeps explicit proj:root-proj instead of expanding via org:.
+    const combinedResult = await submitAndCheck('combined-tags', 'root', [
+      { kind: 'org', id: 'org:child', name: 'child', contextText: 'Dept' },
+      { kind: 'project', id: 'proj:root-proj', name: 'RootProj', contextText: 'Root' },
+    ]);
+    assert.deepEqual(combinedResult.resolved.allowedProjectIds, ['root-proj']);
+    assert.deepEqual(combinedResult.resolved.repositories.map(r => r.projectId), ['root-proj']);
+
+    // Mid-flight pinning: adding a new project on dept or reparenting child after admission must not break in-flight resolveTicketWorkspace.
+    const pinnedResult = await submitAndCheck('midflight-pinned', 'child',
+      [{ kind: 'org', id: 'org:child', name: 'child', contextText: 'Dept' }], {
+        afterRecord: async () => {
+          const cur = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
+          runtime.store.save(PROJECTS_MATTERS_SETTING_ID, cur.revision, { ...cur.value, projects: [
+            ...cur.value.projects,
+            { id: 'late-proj', name: 'Late', defaultOrgId: 'dept',
+              assets: { sources: [{ alias: sharedSrc.alias, kind: 'git', localPath: sharedSrc.userLocalPath }] } },
+          ] });
+          currentNodes = liveNodes.map(n => n.id === 'child' ? { ...n, parent: 'root' } : n);
+          instances.get('child').config.allowedParents = ['root'];
+        },
+      });
+    assert.equal(pinnedResult.resolved.managed, true);
+    assert.deepEqual(pinnedResult.resolved.repositories.map(r => r.projectId), ['owned-proj']);
+    currentNodes = liveNodes;
+    instances.get('child').config.allowedParents = ['dept'];
+
+    // Ambiguous (dept owns 2 accessible projects), two accessible siblings, cyclic orgs (with or without registered repos), root, untagged, and external stay unmanaged.
+    for (const [msgId, orgId, tags] of [
+      ['dept-two-accessible', 'dept', [{ kind: 'org', id: 'org:dept', name: 'dept', contextText: 'Dept' }]],
+      ['ambig-child', 'ambig-child', [{ kind: 'org', id: 'org:ambig-child', name: 'ambig-child', contextText: 'Ambig' }]],
+      ['cycle-org', 'cycle-a', [{ kind: 'org', id: 'org:cycle-a', name: 'cycle-a', contextText: 'Cycle' }]],
+      ['cycle-local-org', 'cycle-local-a', [{ kind: 'org', id: 'org:cycle-local-a', name: 'cycle-local-a', contextText: 'CycleLocal' }]],
+      ['root-org', 'root', [{ kind: 'org', id: 'org:root', name: 'Root', contextText: 'Root' }]],
+      ['untagged', 'dept', []],
+      ['external-org', 'ext-org', [{ kind: 'org', id: 'org:ext-org', name: 'External', contextText: 'External' }]],
+    ]) {
+      const { workRef, dispatch, resolved } = await submitAndCheck(msgId, orgId, tags);
+      assert.deepEqual(store.db.prepare('SELECT repoId FROM work_repo_grants WHERE workRef=?').all(workRef), [], msgId);
+      assert.equal(dispatch.requiresRepository, false, msgId);
+      assert.deepEqual(dispatch.repoRequests, [], msgId);
+      assert.equal(resolved.managed, false, msgId);
+    }
+
+    // Corrupted work_origin_projects pin rows must fail closed instead of falling back to live lookup.
+    const corruptRow = store.db.prepare('SELECT workRef, projectIds FROM work_origin_projects LIMIT 1').get();
+    assert.ok(corruptRow);
+    const corruptOrder = { operation: 'new', request: { quote: 'Corrupt check', summary: 'Corrupt check' } };
+    const corruptSub = gateway.submit(
+      corruptOrder,
+      runtime.captureWorkspaceOrder(originConfig, { operation: 'submit', input: corruptOrder,
+        origin: { source: 'user', userMessageId: 'corrupt-pin-msg', conversationId: 'conv', text: 'Corrupt check', at: new Date().toISOString(),
+          userContext: { tags: [{ kind: 'org', id: 'org:child', name: 'child', contextText: 'Dept' }] } } }).origin,
+    );
+    const corruptTrigger = 'jarvis:' + corruptSub.commandId;
+    await runtime.recordWorkspaceOrigin(originConfig, corruptTrigger);
+    const corruptWorkRef = corruptSub.workRef;
+    const corruptKey = store.db.prepare('SELECT workRef FROM work_origin_projects ORDER BY rowid DESC LIMIT 1').get()?.workRef;
+    assert.ok(corruptWorkRef && corruptKey);
+    for (const badJson of ['{corrupt', '["", 123]']) {
+      store.db.prepare('UPDATE work_origin_projects SET projectIds=? WHERE workRef=?').run(badJson, corruptKey);
+      assert.throws(() => dispatchRepositories(runtime, originConfig, corruptTrigger, 'child', currentNodes, registry));
+    }
+
+    // org:root in pull mode must NOT set codeCoordinatesOnly=true in DelegationExecutor (while org:child does).
+    const prevProto = process.env.SUPERJARVIS_WORKSPACE_PROTOCOL;
+    process.env.SUPERJARVIS_WORKSPACE_PROTOCOL = '1';
+    try {
+      const { DelegationExecutor } = await runtimeSource('../../src/process-runtime/delegation-executor.ts');
+      const { pinPull } = await runtimeSource('../../src/process-runtime/pull-policy.ts');
+      const { Store: AppStore } = await runtimeSource('../../src/app/store.ts');
+      const delStore = new AppStore(join(root, 'del-check.sqlite'));
+      try {
+        const now = new Date().toISOString();
+        const delConfig = {
+          instanceId: 'dept', organizationName: 'Dept', brainName: 'Dept',
+          delegationTargets: [{ instanceId: 'child', organizationName: 'Child', tools: ['read'], description: 'child' }],
+          workerTools: ['read'], childTools: () => ['read'], maxDepth: 4, path: () => ['root', 'dept'],
+        };
+        const sent = [];
+        const fakeEngine = { router: { decide: () => {}, help: undefined } };
+        const exec = new DelegationExecutor(delConfig, delStore, fakeEngine, async req => {
+          sent.push(req);
+          return { delegationId: req.delegationId, parentInstanceId: 'dept', childInstanceId: 'child', status: 'queued', updatedAt: now };
+        }, () => false, () => true, () => ['read']);
+        for (const [id, tagId, shouldThrow] of [
+          ['root-only', 'org:root', false],
+          ['empty-only', 'org:', false],
+          ['child-only', 'org:child', true],
+        ]) {
+          const triggerId = 'jarvis:' + id;
+          delStore.triggers.save({ id: triggerId, source: 'jarvis', at: now, human: true, text: 'tag pull check ' + id,
+            threads: [{ source: 'jarvis', id }], actor: { source: 'jarvis', id: 'u1' },
+            meta: { userContext: { tags: [{ kind: 'org', id: tagId, name: tagId, contextText: 'Dept' }] } } });
+          const delTicket = { id: 't-' + id, decisionId: 'd-' + id, title: 'Pull check ' + id, createdAt: now, updatedAt: now,
+            origin: { triggerId, triggerIds: [triggerId] }, inputs: [], undelivered: [], channels: [],
+            assignments: [{ id: 'a-' + id, createdAt: now, state: 'pending', executionTarget: 'child' }],
+            mandate: { basis: { via: 'listed' }, strength: 'explicit', scope: 'Pull check ' + id, policyVersion: 'v',
+              actor: { source: 'jarvis', id: 'u1' } } };
+          delStore.tickets.save(delTicket);
+          pinPull(delStore, delTicket, true);
+          if (shouldThrow) {
+            await assert.rejects(exec.admit(delTicket, delTicket.assignments[0]), /无法核对交接的代码版本/);
+            assert.equal(exec.list().length, 2);
+          } else {
+            await exec.admit(delTicket, delTicket.assignments[0]);
+            const rows = exec.list().filter(r => r.request.parentTicketId === 't-' + id);
+            assert.equal(rows.length, 1);
+          }
+        }
+      } finally { delStore.close(); }
+    } finally {
+      if (prevProto === undefined) delete process.env.SUPERJARVIS_WORKSPACE_PROTOCOL;
+      else process.env.SUPERJARVIS_WORKSPACE_PROTOCOL = prevProto;
+    }
+  } finally {
+    ledger.close();
+    await runtime.close();
+  }
+});
+
+test('OriginalProcess mounts repo/ read-verify for org:<id> tags, checks allowedProjectIds/proj mismatch, and injects executor env into worker policy', async t => {
+  const { OriginalProcess } = await runtimeSource('../../src/process-runtime/original-runtime.ts');
+  const { controlledNative, routeOriginal } = await runtimeSource('../../tests/fixtures/native-ports.ts');
+  const { JarvisRuntime } = await import('../dsh/runtime.mjs');
+  const { PROJECTS_MATTERS_SETTING_ID } = await import('../projects-matters.mjs');
+  const { ProcessManager } = await import('./manager.mjs');
+  const { OrganizationGateway } = await import('../dsh/organization-gateway.mjs');
+  const root = directory(t);
+  const host = new JarvisRuntime({ on: () => () => {}, get: () => undefined, sessionPersistence: { flush() {} } },
+    { workspace: root, dataFile: join(root, 'host.sqlite'), workspaceHub: { dataRoot: join(root, 'hub'), tmutil: false } });
+  const store = host.workspaceHub;
+  const allocator = new WorkspaceAllocator({ store, maxSlots: 1 });
+  const repo = await source(root, store, 'ttjf');
+  const project = { id: 'owned-demo', name: 'Owned Demo', defaultOrgId: 'dept',
+    assets: { sources: [{ alias: repo.alias, kind: 'git', localPath: repo.userLocalPath }] } };
+  const rootDir = join(root, 'root'), stateDir = join(rootDir, 'state'), workspace = join(rootDir, 'workspace');
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  const config = { instanceId: 'root', organizationName: 'Root', brainName: 'Root', stateDir, workspace,
+    model: { provider: 'controlled', model: 'original' }, workerTools: ['read'], workerSkills: ['sj-qa-verifier'],
+    maxWorkers: 1, allowedParents: [], delegationTargets: [] };
+  const instances = new Map([
+    ['root', { config }],
+    ['dept', { config: { instanceId: 'dept', allowedParents: ['root'], workerTools: ['read'] } }],
+    ['child', { config: { instanceId: 'child', allowedParents: ['dept'], workerTools: ['read'] } }],
+  ]);
+
+  let workerTurn, owner, mountedRepoVisible = false, badScopeMode;
+  const badScopeCalls = [];
+  const controlled = controlledNative(async turn => {
+    if (turn.policy.role === 'worker') {
+      workerTurn = turn;
+      mountedRepoVisible = existsSync(join(turn.policy.cwd, 'repo', 'version.txt'));
+      await turn.authorize('read');
+      await turn.tool('orchestrator_report', { state: 'ready', summary: 'Verified mounted repo via org tag.' });
+      return;
+    }
+    if (!turn.text.startsWith('{')) return;
+    await routeOriginal(turn, 'Inspect repo read-only');
+  });
+  controlled.native.wire = {
+    peer: {
+      call(method, { triggerId, ticketId, assignmentId }) {
+        assert.equal(method, 'workspace.recordOrigin');
+        return host.recordWorkspaceOrigin(config, triggerId, ticketId && assignmentId ? { ticketId, assignmentId } : undefined, instances);
+      },
+    },
+    async call(method, request, signal) {
+      const input = { ...request, instanceId: 'root' };
+      if (method === 'prepareTicketWorkspace') {
+        if (badScopeMode === 'allowed') {
+          badScopeCalls.push('allowed');
+          return {
+            managed: true, workRef: request.workRef, allowedProjectIds: ['owned-demo'],
+            repoScopes: [{ projectId: 'forged-proj', repoId: repo.repoId, repoRole: 'read-verify' }],
+          };
+        }
+        if (badScopeMode === 'proj') {
+          badScopeCalls.push('proj');
+          return {
+            managed: true, workRef: request.workRef,
+            repoScopes: [{ projectId: 'forged-proj', repoId: repo.repoId, repoRole: 'read-verify' }],
+          };
+        }
+        if (badScopeMode === 'omitted') {
+          badScopeCalls.push('omitted');
+          return {
+            managed: true, workRef: request.workRef,
+            repoScopes: [{ projectId: 'forged-proj', repoId: repo.repoId, repoRole: 'read-verify' }],
+          };
+        }
+        assert.deepEqual(request.projectIds, []);
+        assert.deepEqual(request.orgIds, ['child']);
+        const binding = await resolveTicketWorkspace({ runtime: host, instances, config, input, signal });
+        assert.equal(binding.managed, true);
+        const prepared = await allocator.prepareTicketWorkspace({ ...input, ...binding }, signal);
+        return {
+          ...prepared,
+          allowedProjectIds: binding.allowedProjectIds,
+          repoScopes: binding.repositories.map(item => ({
+            projectId: item.projectId, repoId: item.repoId, repoRole: item.repoAccessRole,
+          })),
+        };
+      }
+      assert.equal(method, 'releaseTicketWorkspace');
+      return allocator.releaseTicketWorkspace(input);
+    },
+  };
+
+  const previous = process.env.SUPERJARVIS_WORKSPACE_PROTOCOL;
+  const previousOrigin = process.env.SUPERJARVIS_WORKSPACE_ORIGIN;
+  try {
+    const settings = host.store.setting(PROJECTS_MATTERS_SETTING_ID);
+    host.store.save(PROJECTS_MATTERS_SETTING_ID, settings.revision, { ...settings.value, projects: [project] });
+    store.saveProjectAssets({ projectKey: project.id, ...project.assets });
+    const manager = { instances, workspaceExportOwner: ProcessManager.prototype.workspaceExportOwner,
+      gateway(id, input) {
+        assert.equal(id, 'root');
+        const request = host.captureWorkspaceOrder(config, input);
+        return owner.gateway.submit(request.input, request.origin);
+      } };
+    host.gateway.organization = new OrganizationGateway({ manager, dataFile: join(root, 'organization.sqlite'),
+      legacy: () => undefined, binding: () => ({ status: 'ready', conversationId: 'local' }) });
+    process.env.SUPERJARVIS_WORKSPACE_PROTOCOL = '1';
+    process.env.SUPERJARVIS_WORKSPACE_ORIGIN = '1';
+
+    owner = new OriginalProcess(config, { run: assert.fail, cancel: async () => ({ cancelled: true }) },
+      { native: controlled.native }, { prepare: assert.fail, cancel: async () => {} });
+    await owner.ready;
+
+    const quote = 'Inspect repo via child org context tag.';
+    const cmd = await host.gateway.organization.submit({ operation: 'new', request: { quote, summary: quote } }, {
+      conversationId: 'local', userMessageId: 'org-tag-order', source: 'user', text: quote, at: new Date().toISOString(),
+      userContext: { tags: [{ id: 'org:child', kind: 'org', name: 'Child Dept', contextText: 'Department selector' }] },
+    });
+    assert.equal(cmd.status, 'queued');
+    await owner.pump.tick();
+    const deadline = Date.now() + 30_000;
+    while (!owner.runtime.store.tickets.list()[0]?.ended?.outcome) {
+      if (controlled.errors.length) throw controlled.errors[0];
+      assert.ok(Date.now() < deadline, 'Timed out waiting for ticket completion');
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    await owner.runtime.idle();
+    assert.deepEqual(controlled.errors, []);
+    const ticket = owner.runtime.store.tickets.list()[0];
+    assert.equal(ticket.ended.outcome, 'completed');
+    assert.ok(workerTurn);
+    assert.equal(mountedRepoVisible, true);
+    assert.equal(workerTurn.policy.skillContext?.repoRole, 'read-verify');
+    assert.equal(workerTurn.policy.skillContext?.projectId, 'owned-demo');
+    assert.equal(workerTurn.policy.environment.DSH_SUPERAGENT_DIR, workerTurn.policy.cwd);
+    assert.equal(workerTurn.policy.environment.DSH_SUPERAGENT_TICKET, ticket.id);
+    assert.equal(workerTurn.policy.environment.DSH_SUPERAGENT_NAME, ticket.execution.name);
+    assert.equal(typeof workerTurn.policy.environment.DSH_SUPERAGENT_BLOCKED_COMMANDS, 'string');
+    assert.ok(workerTurn.policy.environment.DSH_SUPERAGENT_DIR.length > 0);
+
+    // Verify OriginalProcess rejects forged repoScopes against allowedProjectIds, explicit proj:+org:, and omitted allowedProjectIds on org:-only tags.
+    const seenTickets = new Set([ticket.id]);
+    for (const [idx, mode, tags] of [
+      [1, 'allowed', [{ id: 'org:child', kind: 'org', name: 'Child', contextText: 'Dept' }]],
+      [2, 'proj', [
+        { id: 'org:child', kind: 'org', name: 'Child', contextText: 'Dept' },
+        { id: 'proj:owned-demo', kind: 'project', name: 'Owned', contextText: 'Proj' },
+      ]],
+      [3, 'omitted', [{ id: 'org:child', kind: 'org', name: 'Child', contextText: 'Dept' }]],
+    ]) {
+      badScopeMode = mode;
+      const sub = await host.gateway.organization.submit({ operation: 'new', request: { quote: quote + ' ' + idx, summary: quote } }, {
+        conversationId: 'local', userMessageId: 'bad-scope-' + idx, source: 'user', text: quote + ' ' + idx,
+        at: new Date().toISOString(), userContext: { tags },
+      });
+      assert.equal(sub.status, 'queued', mode);
+      await owner.pump.tick();
+      const waitErr = Date.now() + 15_000;
+      let failedSummary;
+      while (Date.now() < waitErr) {
+        const candidate = owner.runtime.store.tickets.list().find(t => !seenTickets.has(t.id) &&
+          (t.delivery?.error || t.assignments.some(a => a.report?.state === 'failed')));
+        if (candidate) {
+          failedSummary = candidate.delivery?.error ?? candidate.assignments.find(a => a.report?.state === 'failed')?.report?.summary;
+          if (failedSummary) {
+            seenTickets.add(candidate.id);
+            break;
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.ok(failedSummary, mode);
+      assert.match(failedSummary, /仓库信息与当前项目或任务不一致/, mode);
+      for (const live of owner.runtime.store.tickets.list().filter(t => t.id !== ticket.id && !t.ended)) {
+        seenTickets.add(live.id);
+        owner.runtime.store.tickets.save({ ...live, ended: { outcome: 'cancelled', at: new Date().toISOString() } });
+      }
+      await owner.runtime.idle();
+    }
+    assert.deepEqual(badScopeCalls, ['allowed', 'proj', 'omitted']);
+  } finally {
+    if (previous === undefined) delete process.env.SUPERJARVIS_WORKSPACE_PROTOCOL;
+    else process.env.SUPERJARVIS_WORKSPACE_PROTOCOL = previous;
+    if (previousOrigin === undefined) delete process.env.SUPERJARVIS_WORKSPACE_ORIGIN;
+    else process.env.SUPERJARVIS_WORKSPACE_ORIGIN = previousOrigin;
+    try { await owner?.close(); } finally {
+      try { await allocator.close(); } finally { await host.close(); }
+    }
   }
 });

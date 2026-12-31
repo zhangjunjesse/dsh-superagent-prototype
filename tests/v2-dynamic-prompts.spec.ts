@@ -152,8 +152,16 @@ describe('prompt composition on one cached revision', () => {
       } else {
         expect(preview.skills.github).not.toMatch(/pr_number|resolveReviewThread|--method POST/)
         expect(preview.skills.github).toContain('next_resource')
-        if (repoRole === 'read-verify') expect(preview.worker).toMatch(/仓库只读。.*codeCoordinates.*SHA.*AcceptanceSpec/)
-        if (repoRole === 'none') expect(preview.worker).toContain('没有仓库权限')
+        if (repoRole === 'read-verify') {
+          expect(preview.worker).toMatch(/仓库只读。.*codeCoordinates.*SHA.*AcceptanceSpec/)
+          expect(preview.worker).toContain('纯查询类核查可直接在已提供的 repo 目录及只读 Git/GitHub 命令下查看分支、提交和 PR 状态')
+        }
+        if (repoRole === 'none') {
+          expect(preview.worker).toContain('没有仓库权限')
+          expect(preview.orchestrator).toContain('当前阶段尚未为本轮准备仓库目录')
+          expect(preview.orchestrator).not.toContain('本次没有仓库权限')
+          expect(preview.orchestrator).not.toContain('不自行连接仓库')
+        }
         if (repoRole === 'release-merge') expect(preview.worker).toMatch(/用户明确确认。合并和生产发布分别核对授权/)
       }
       if (channelProfile === 'github' || channelProfile === 'feishu') {
@@ -893,3 +901,70 @@ it('allows authorization-gated and negated role skill prose under read-only cont
     expect(() => prompts.preview(badSave.config, { channelProfile: 'standalone', repoRole: 'none' }), bad).toThrow('仓库权限冲突')
   }
 })
+
+it('resolves single-skill sj-coordinator on a worker under read-verify repository access', async () => {
+  vi.stubEnv('SUPERJARVIS_WORKSPACE_PROTOCOL', '1')
+  const workspace = join(directory, 'workspace')
+  mkdirSync(workspace)
+  const finish = Promise.withResolvers<void>()
+  const native = controlledNative(async turn => {
+    if (turn.policy.role === 'orchestrator' && JSON.parse(turn.text).kind === 'candidate') await routeOriginal(turn)
+    else if (turn.policy.role === 'worker') {
+      await finish.promise
+      await turn.tool('orchestrator_report', { state: 'ready', summary: '仅协调岗位技能在只读仓库下完成核查。' })
+    }
+  })
+  const wire = {
+    async call(method: string, request: object) {
+      if (method !== 'prepareTicketWorkspace') {
+        const publication = (request as { publication?: string }).publication
+        return { managed: true, ...(publication === 'stage' && { candidateId: '00000000-0000-4000-8000-000000000001' }) }
+      }
+      const { ticketDir, workRef } = request as { ticketDir: string; workRef: string }
+      mkdirSync(ticketDir, { recursive: true })
+      return { managed: true, workRef, repoScopes: [{ projectId: 'app', repoId: 'web', repoRole: 'read-verify' }] }
+    },
+  }
+  const runtime = createProcessRuntime({ instanceId: 'root', organizationName: '研发管理部', brainName: '助理',
+    stateDir: join(directory, 'state'), workspace, model: { provider: 'fixture', model: 'test' }, maxWorkers: 1,
+    workerTools: ['read'], workerSkills: ['sj-coordinator'] }, {
+    run: async () => ({ text: '收到', status: 'complete' }), cancel: async () => ({}),
+  }, { native: { ...native.native, wire } })
+  try {
+    await runtime.ready
+    const text = '核对部门代码未合并情况'
+    await runtime.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
+      origin: { conversationId: 'app', userMessageId: 'coord-read', source: 'user', text, at: new Date().toISOString(),
+        userContext: { tags: [{ id: 'proj:app', kind: 'project', name: 'App', contextText: 'App' }] } } })
+    const workerTurn = await vi.waitFor(() => {
+      expect(native.errors).toEqual([])
+      const turn = native.deliveries.find(t => t.policy.role === 'worker')
+      if (!turn) throw new Error('Waiting for worker turn')
+      return turn
+    }, { timeout: 7000 })
+    expect(workerTurn.policy).toMatchObject({
+      skillContext: { roleSkill: 'sj-coordinator', repoRole: 'read-verify' },
+    })
+
+    const app = runtime['original'].runtime
+    const ticket = app.store.tickets.get(workerTurn.policy.ticketId!)!
+    const baseCtx = { role: 'worker' as const, version: app.prompts.runtimeVersion(), ticket }
+    for (const multi of [
+      ['sj-coordinator', 'sj-qa-verifier', 'sj-quality-reviewer'],
+      ['sj-coordinator', 'sj-developer'],
+    ]) {
+      expect(runtime['original']['taskPromptContext']({ ...baseCtx, selectedSkills: multi }))
+        .toMatchObject({ repoRole: 'read-verify', roleSkill: undefined })
+    }
+    const noMountCtx = runtime['original']['taskPromptContext']({ role: 'worker', version: app.prompts.runtimeVersion(),
+      selectedSkills: ['sj-coordinator'] })
+    expect(noMountCtx).toMatchObject({ repoRole: 'none', roleSkill: 'sj-coordinator' })
+    finish.resolve()
+    await vi.waitFor(() => expect(app.store.tickets.get(ticket.id)?.ended?.outcome).toBe('completed'), { timeout: 7000 })
+  } finally {
+    finish.resolve()
+    vi.unstubAllEnvs()
+    await native.idle()
+    await runtime.close({ suspendInFlight: true })
+  }
+}, 30_000)

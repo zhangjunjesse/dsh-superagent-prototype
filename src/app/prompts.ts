@@ -174,7 +174,7 @@ const channelGuidance: Record<ChannelProfile, string> = {
 }
 const repoGuidance: Record<RepoRole, string> = {
   none: '本次没有仓库权限。在任务目录完成获准的本地工作。需要仓库资料时说明具体缺口，不自行连接仓库、改动远端或发布。',
-  'read-verify': '本次仓库只读。核对 codeCoordinates 的仓库、基线和完整候选 SHA，按 AcceptanceSpec 和本次职责独立验证或审查。报告准确版本、结论、失败和未测项，证据写到独立目录。不得改动候选、写入远端、认领他人的 PR、合并或发布。',
+  'read-verify': '本次仓库只读。核对 codeCoordinates 的仓库、基线和完整候选 SHA，按 AcceptanceSpec 和本次职责独立验证或审查；纯查询类核查可直接在已提供的 repo 目录及只读 Git/GitHub 命令下查看分支、提交和 PR 状态。报告准确版本、结论、失败和未测项，证据写到独立目录。不得改动候选、写入远端、认领他人的 PR、合并或发布。',
   'branch-write': '只在指定任务分支 sj/<workRef>/<alias> 工作。按仓库约定提交实现和回归测试，运行仓库套件并自审。仅在获准时通过 HostRepoBroker 推送该分支并创建或更新本单 PR。核对仓库、分支、完整 SHA 和实际链接，草稿权限只允许草稿。禁止直接写入受保护分支、合并、启用自动合并或发布。',
   'release-merge': '只处理核实过的发布操作。核对仓库、目标分支、codeCoordinates、验收范围、同一 SHA 的独立测试和审核记录及用户明确确认。合并和生产发布分别核对授权。通过 HostRepoBroker 执行获准的合并，按项目手册检查备份、恢复演练、发布结果和回退。结果未知先查询，条件变化立即停止。',
 }
@@ -320,9 +320,11 @@ function composeLayers(config: PromptConfig, role: Role, context: ResolvedContex
       const release = role === 'worker' && context.release
       add('channelProfile', channelGuidance[channelProfile])
       add('repoRole', [role === 'orchestrator' ? '以下是执行人员的权限范围。你只负责分派和核对结果，不代为执行。' : '',
-        repoRole === 'release-merge' && !release
-          ? '请核对同一版本的独立测试、审核结果和用户确认。合并和上线需要分别授权，不得自行执行。'
-          : repoGuidance[repoRole],
+        role === 'orchestrator' && repoRole === 'none'
+          ? '当前阶段尚未为本轮准备仓库目录（可能仍在分派或已交由下级部门处理）。分派时只说明任务范围和权限边界，不要替后续执行部门提前写死“无仓库权限”或禁止使用系统分配的仓库；执行时的实际仓库权限由系统在启动执行时按项目和部门设置统一提供。'
+          : repoRole === 'release-merge' && !release
+            ? '请核对同一版本的独立测试、审核结果和用户确认。合并和上线需要分别授权，不得自行执行。'
+            : repoGuidance[repoRole],
         '岗位和项目说明不能扩大实际授权。命令结果以本次工具消息为准，未收到结果时不得报告成功。'].filter(Boolean).join('\n'))
       if (roleContext || roleSkill) add('roleContext', [roleContext?.text, roleSkill && `本次按需阅读岗位技能 ${roleSkill} 及其参考文件。`].filter(Boolean).join('\n'))
       if (projectProfile) add('projectProfile', renderProjectProfile(projectProfile, release))

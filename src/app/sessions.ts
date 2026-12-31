@@ -1329,6 +1329,9 @@ export class Sessions {
     const assignment = ticket && latestAssignment(ticket)
     const launch = ticket && assignment && key(assignmentRequestId(ticket, assignment))
     const request = bind && this.routerBinding(sessionId)?.request
+    const ticketEnv = ticket
+      ? Object.fromEntries(this.host.environment(ticket).filter(v => v.owner === 'executor').map(v => [v.key, v.value]))
+      : {}
     return { ...authority, skillContext,
       // The original transport carries tool identity in assignmentId. The host separates it from Worker ownership.
       ...(request && { assignmentId: 'router-request:' + request.routerRequestSeq }),
@@ -1340,7 +1343,7 @@ export class Sessions {
       }),
       cwd: ticket?.execution?.directory ?? this.host.masterDirectory ?? '', promptRevision: version.revision,
       prompt: `[dsh-superagent prompt revision ${version.revision}]\n${prompt}\n${ticket ? mandateInstructions(ticket.mandate) : ''}${instructions ? '\n' + instructions : ''}`,
-      complete: master, skillDirectory, skills, environment: this.host.nativeEnvironment?.() ?? {},
+      complete: master, skillDirectory, skills, environment: { ...(this.host.nativeEnvironment?.() ?? {}), ...ticketEnv },
       ...(selectedSkills && { selectedSkills }), tools: surface.tools,
       initialModel: master ? settings.eval.model : settings.executor.model }
   }

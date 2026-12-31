@@ -118,7 +118,7 @@ function physicalSkillRoot(path) {
 
 // Each Agent gets its own provider. Adding organization paths to the common
 // preset would advertise one team's skills in every other team's Session.
-export function organizationSkillConfig({ workspace, skillDirectory, customSkillDirs = [], bundledSkillDir }) {
+export function organizationSkillConfig({ workspace, skillDirectory, customSkillDirs = [], bundledSkillDir, includeRoleSkills = false }) {
   const roles = fileURLToPath(new URL('../../skills/sj-roles', import.meta.url));
   const directories = new Set();
   for (const base of [workspace, skillDirectory].filter(Boolean)) {
@@ -129,7 +129,7 @@ export function organizationSkillConfig({ workspace, skillDirectory, customSkill
       directories.add(root);
     }
   }
-  if (existsSync(roles)) directories.add(roles);
+  if (includeRoleSkills && existsSync(roles)) directories.add(roles);
   for (const path of [...customSkillDirs, bundledSkillDir, process.env.DSH_BUNDLED_SKILL_DIR]) if (path) directories.add(resolve(path));
   return { includeDefaultRoots: false, customSkillDirs: [...directories], watchFollowSymlinks: false,
     ...(process.platform === 'darwin' && { watchUsePolling: true, watchPollIntervalMs: 1000 }) };
@@ -1195,7 +1195,8 @@ export class NativeHost {
         toolName && !binding.effective.has(toolName))) throw new Error('Worker authorization changed during admission');
   }
   refreshSkills(binding) {
-    const signature = nativeHash([binding.policy.promptRevision, binding.policy.skillContext, binding.policy.skills, binding.policy.skillDirectory]);
+    const reserved = [...(binding.policy.reserved ?? [])].sort();
+    const signature = nativeHash([binding.policy.promptRevision, binding.policy.skillContext, binding.policy.skills, binding.policy.skillDirectory, reserved]);
     if (!binding.skillScope || binding.skillSignature === signature) return;
     binding.skillSignature = undefined;
     for (const dispose of binding.skills.splice(0)) dispose();

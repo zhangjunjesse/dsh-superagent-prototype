@@ -1177,22 +1177,124 @@ function verifiedTicket(config, input) {
   } finally { db.close(); }
 }
 
-function selectedProjects(runtime, command) {
+function workOriginKey(store, workRef) {
+  const normalized = workRef.normalize('NFC').toUpperCase();
+  return store?.projectKey ? store.projectKey('work-origin:' + normalized) : normalized;
+}
+
+function parsePinnedProjectIds(raw) {
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed) || !parsed.every(id => typeof id === 'string' && id.length > 0))
+    throw new Error('工单项目绑定记录格式无效。');
+  return parsed;
+}
+
+function readPinnedOrgProjects(store, workRef) {
+  const db = store?.db;
+  if (!db || !workRef) return;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_origin_projects'").get()) return;
+  const row = db.prepare('SELECT projectIds FROM work_origin_projects WHERE workRef=?').get(workOriginKey(store, workRef));
+  return row ? parsePinnedProjectIds(row.projectIds) : undefined;
+}
+
+function pinOrgProjects(store, workRef, projectIds) {
+  const db = store?.db;
+  if (!db || !workRef) return projectIds;
+  db.exec('CREATE TABLE IF NOT EXISTS work_origin_projects (workRef TEXT PRIMARY KEY, projectIds TEXT NOT NULL)');
+  const key = workOriginKey(store, workRef);
+  db.prepare('INSERT OR IGNORE INTO work_origin_projects(workRef,projectIds) VALUES (?,?)').run(key, JSON.stringify(projectIds));
+  const row = db.prepare('SELECT projectIds FROM work_origin_projects WHERE workRef=?').get(key);
+  if (!row) throw new Error('未能写入工单项目绑定记录。');
+  return parsePinnedProjectIds(row.projectIds);
+}
+
+function selectedProjects(runtime, command, orgNodes, registry) {
   const context = command.origin.userContext ?? {};
-  const projectIds = new Set(), matterIds = new Set();
+  const projectIds = new Set(), matterIds = new Set(), orgIds = new Set();
   for (const tag of context.tags ?? []) {
     if (tag.kind === 'project' && tag.id?.startsWith('proj:')) projectIds.add(tag.id.slice(5));
     if (tag.kind === 'matter' && tag.id?.startsWith('matter:')) matterIds.add(tag.id.slice(7));
+    if (tag.kind === 'org' && tag.id?.startsWith('org:')) {
+      const id = tag.id.slice(4);
+      if (id && id !== 'root') orgIds.add(id);
+    }
   }
   for (const item of context.requirementsBatch ?? (context.requirements ? [context.requirements] : [])) matterIds.add(item.matterId);
-  if (!projectIds.size && !matterIds.size) return [];
-  const data = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value;
+  if (!projectIds.size && !matterIds.size && !orgIds.size) return [];
+  const data = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value ?? {};
   for (const id of matterIds) {
-    const matter = data.matters.find(m => m.id === id);
+    const matter = (data.matters ?? []).find(m => m.id === id);
     if (!matter || (matter.conversationId && matter.conversationId !== command.origin.conversationId))
       throw new Error('工单对应的事项已改变，请重新核对。');
     if (matter.projectId) projectIds.add(matter.projectId);
   }
+  if (!projectIds.size && !matterIds.size && orgIds.size) {
+    const store = runtime.workspaceHub;
+    const pinned = readPinnedOrgProjects(store, command.workRef);
+    if (pinned !== undefined) {
+      for (const id of pinned) projectIds.add(id);
+    } else {
+      const systemNodes = runtime.getSystem?.()?.read?.()?.nodes;
+      const parentOf = new Map();
+      if (orgNodes instanceof Map && orgNodes.size) {
+        for (const [id, entry] of orgNodes) parentOf.set(id, entry?.config?.allowedParents?.[0]);
+      } else if (Array.isArray(orgNodes) && orgNodes.length) {
+        for (const node of orgNodes) parentOf.set(node.id ?? node.instanceId, node.parent ?? node.allowedParents?.[0]);
+      } else if (Array.isArray(systemNodes) && systemNodes.length) {
+        for (const node of systemNodes) parentOf.set(node.id, node.parent);
+      } else if (Array.isArray(runtime.repoOwners) && runtime.repoOwners.length) {
+        for (const owner of runtime.repoOwners) parentOf.set(owner.instanceId, owner.parent);
+      }
+      const orgTreeMap = new Map([...parentOf.entries()].map(([id, parent]) => [id, parent ?? undefined]));
+      for (const parent of [...orgTreeMap.values()]) {
+        if (parent && !orgTreeMap.has(parent)) orgTreeMap.set(parent, undefined);
+      }
+      for (const orgId of orgIds) if (!orgTreeMap.has(orgId)) orgTreeMap.set(orgId, undefined);
+      const orgTree = [...orgTreeMap.entries()].map(([id, parent]) => ({ id, ...(parent !== undefined && { parent }) }));
+      const reg = store?.repositories?.registry ?? runtime.repoRegistry ??
+        (registry && !store?.db ? registry : null) ?? (store?.db ? new RepoRegistry(store.db) : null);
+      const resolved = new Set();
+      for (const orgId of orgIds) {
+        const visited = new Set();
+        let cyclic = false;
+        for (let cur = orgId; cur && cur !== 'root'; cur = parentOf.get(cur)) {
+          if (visited.has(cur)) { cyclic = true; break; }
+          visited.add(cur);
+        }
+        if (cyclic) {
+          resolved.clear();
+          break;
+        }
+        let effectiveProjects;
+        for (let cur = orgId; cur && cur !== 'root'; cur = parentOf.get(cur)) {
+          const owned = (data.projects ?? []).filter(project =>
+            project.mode !== 'external' && project.defaultOrgId === cur);
+          if (!owned.length) continue;
+          const accessible = owned.filter(project => {
+            const repos = reg?.listProjectRepositories?.(project.id) ?? [];
+            if (!repos.length) return true;
+            if (!effectiveProjects) {
+              try {
+                effectiveProjects = new Set((reg.resolveEffectiveOrgRepos?.(orgId, orgTree) ?? [])
+                  .filter(repo => repo.repoAccessRole && repo.repoAccessRole !== 'none')
+                  .map(repo => repo.projectId));
+              } catch {
+                effectiveProjects = new Set();
+              }
+            }
+            return effectiveProjects.has(project.id);
+          });
+          if (accessible.length === 1) resolved.add(accessible[0].id);
+          break;
+        }
+      }
+      const pinnedIds = parentOf.size > 0 || resolved.size > 0
+        ? pinOrgProjects(store, command.workRef, [...resolved])
+        : [];
+      for (const id of pinnedIds) projectIds.add(id);
+    }
+  }
+  if (!projectIds.size && !matterIds.size) return [];
   const scopes = collectWorkAssetScopes(data, { projectIds: [...projectIds], matterIds: [...matterIds] });
   for (const projectId of projectIds) {
     if (!scopes.some(s => s.projectKey === projectId))
@@ -1350,13 +1452,13 @@ function workGrant(command, source, proof) {
 // Invoked after the Gateway commits a new command and again before the
 // child persists its Trigger. The database identity, selection and original
 // order are authoritative even when this call is replayed after a restart.
-export function recordWorkspaceOrigin(runtime, config, triggerId, attest) {
+export function recordWorkspaceOrigin(runtime, config, triggerId, attest, orgNodes) {
   const command = originalOrder(config, triggerId);
   if (!command || command.triggerId !== triggerId || command.origin.source !== 'user') throw invalidHandoff();
   const store = runtime.workspaceHub;
   const proof = attest(command);
   const since = Date.parse(command.receivedAt);
-  const scopes = selectedProjects(runtime, command);
+  const scopes = selectedProjects(runtime, command, orgNodes, runtime.repoRegistry);
   const grants = new Map();
   for (const scope of scopes) {
     const project = scope.projectKey;
@@ -1445,7 +1547,7 @@ export function dispatchRepositories(runtime, origin, triggerId, orgId, nodes, r
   const command = originalOrder(origin, triggerId);
   if (!command) return { repoRequests: [], requiresRepository: false };
   const { workRef } = command, store = runtime.workspaceHub;
-  const scopes = selectedProjects(runtime, command);
+  const scopes = selectedProjects(runtime, command, nodes, registry);
   const repoRequests = new Map();
   const permitted = scopes.length ? registry?.resolveEffectiveOrgRepos(orgId, nodes) ?? [] : [];
   for (const scope of scopes) {
@@ -1718,7 +1820,9 @@ export async function resolveTicketWorkspace({ runtime, instances, config, input
   // Older work snapshots omitted the default visibility. A genuine change
   // to a shared or operations-only scope must still invalidate the mount.
   const withVisibility = scope => ({ materialVisibility: 'matter_lineage', ...scope });
-  const store = runtime.workspaceHub, scopes = selectedProjects(runtime, command).map(normalizeAssetBranches);
+  const store = runtime.workspaceHub;
+  const registry = store.repositories?.registryFor(config.instanceId) ?? runtime.repoRegistry ?? new RepoRegistry(store.db);
+  const scopes = selectedProjects(runtime, command, instances, registry).map(normalizeAssetBranches);
   const { workRef } = command;
   const bindMaterials = () => store.bindMaterialWork?.({ instanceId: config.instanceId, ticketId: ticket.id,
     assignmentId: input.assignmentId, workRef });
@@ -1742,7 +1846,6 @@ export async function resolveTicketWorkspace({ runtime, instances, config, input
     workspaceOrigin: { originInstanceId: input.originInstanceId, originTriggerId: input.originTriggerId },
   }, orgTree, instances) : undefined;
   const codeCoordinates = preceding ?? inboundCoordinates(config, input.triggerId);
-  const registry = store.repositories?.registryFor(config.instanceId) ?? runtime.repoRegistry ?? new RepoRegistry(store.db);
   const context = { ...authority, instanceId: config.instanceId, assignmentId: input.assignmentId, workRef, signal,
     ticketId: ticket.id, originId: command.id, authorization: ticket.authorization,
     userOriginGrant: authority?.userOriginGrant ?? command.userOriginGrant ?? command.authorization?.userOriginGrant,
@@ -1760,5 +1863,6 @@ export async function resolveTicketWorkspace({ runtime, instances, config, input
   bindMaterials();
   if (!repositories.length) return { managed: false, project: true };
   const broker = repositories.some(repo => repo.registered) ? await getBroker() : undefined;
-  return { ...context, managed: true, workRef, repositories, broker, codeCoordinates };
+  return { ...context, managed: true, workRef, repositories, broker, codeCoordinates,
+    allowedProjectIds: scopes.map(scope => scope.projectKey) };
 }

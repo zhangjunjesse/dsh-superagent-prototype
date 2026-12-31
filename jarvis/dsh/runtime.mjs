@@ -440,7 +440,7 @@ export class JarvisRuntime {
     const files = offlineExports(body?.offlineSourceExports ?? body?.files ?? body);
     return this.gateway.authorizeOfflineSourceExports(workRef, files);
   }
-  async recordWorkspaceOrigin(config, triggerId, execution) {
+  async recordWorkspaceOrigin(config, triggerId, execution, orgNodes) {
     const { recordWorkspaceOrigin } = await import('../process-runtime/slot-workspace-mount.mjs');
     const store = this.openWorkspaceHub();
     let exportBinding;
@@ -461,7 +461,7 @@ export class JarvisRuntime {
         exportBinding = { ticketId: execution.ticketId, assignmentId: execution.assignmentId, triggerId };
       }
       return proof;
-    });
+    }, orgNodes);
     return exportBinding ? { ...receipt, exportBinding } : receipt;
   }
   async syncRepoRegistry(owners) {
@@ -2094,6 +2094,7 @@ class ProjectRepositories {
   unbound = new Set();
   controller = new AbortController();
   checks = new Map();
+  ownersSynced = false;
 
   constructor(runtime, store, registry, api) {
     Object.assign(this, { runtime, store, registry, api, db: store.db });
@@ -2144,6 +2145,34 @@ class ProjectRepositories {
     this.db.prepare('INSERT OR REPLACE INTO workspace_registry_defaults VALUES (?,?)').run(key, stamp);
   }
   projects() { return this.runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value.projects; }
+  ownerDefaultSources(project, assets) {
+    if (!project?.defaultOrgId || project.defaultOrgId === 'root' || project.mode === 'external') return new Map();
+    const ownerRepoSlug = owner => {
+      try {
+        const current = githubSubscriptionSource(owner);
+        if (current?.enabled !== true) return;
+        return githubSlug(current.config?.repository);
+      } catch { return; }
+    };
+    const defaultOwner = this.owners.find(o => o.instanceId === project.defaultOrgId);
+    let slug = defaultOwner && ownerRepoSlug(defaultOwner);
+    if (!slug) {
+      const slugs = new Map();
+      for (const child of this.owners) {
+        if (child.parent !== project.defaultOrgId) continue;
+        const candidate = ownerRepoSlug(child);
+        if (candidate && !slugs.has(candidate.toLowerCase())) slugs.set(candidate.toLowerCase(), candidate);
+      }
+      if (slugs.size === 1) [slug] = slugs.values();
+    }
+    if (!slug) return new Map();
+    return new Map([['main', {
+      slug, alias: 'main', localCheckoutPath: null, required: false,
+      remoteUrl: 'https://github.com/' + slug + '.git',
+      defaultBranch: undefined, defaultBranchSource: 'guessed',
+      dependencyCachePolicy: assets?.dependencyCache ?? null,
+    }]]);
+  }
   policies(projectId) {
     const { registry } = this;
     for (const { instanceId: orgId, workerTools = [] } of this.owners) {
@@ -2173,12 +2202,31 @@ class ProjectRepositories {
     this.validateSelection(projectId, assets, combined);
     return desired;
   }
-  syncProject(projectId, assets, project = this.projects().find(item => item.id === projectId)) {
+  syncProject(projectId, assets, project = this.projects().find(item => item.id === projectId), { preserveBeforeSync = true } = {}) {
     const { registry, store } = this;
-    const desired = this.validateAssets(projectId, assets, project);
+    const explicit = this.validateAssets(projectId, assets, project);
+    const hasLocalGit = (assets?.sources ?? []).some(s => s.kind === 'git');
+    if (preserveBeforeSync && !explicit.size && !hasLocalGit && !this.ownersSynced && project?.defaultOrgId && project.defaultOrgId !== 'root') return;
     const existing = registry.listProjectRepositories(projectId);
+    const manual = existing.filter(repo => !this.stamp(this.key('repository', repo.repoId)));
+    const stamped = existing.filter(repo => Boolean(this.stamp(this.key('repository', repo.repoId))));
+    const desired = explicit.size || hasLocalGit ? explicit
+      : (!manual.length || stamped.length > 0) ? this.ownerDefaultSources(project, assets) : new Map();
+    if (!explicit.size && desired.size) {
+      const combined = [...manual, ...[...desired.values()].filter(repo => !manual.some(m =>
+        m.alias.toLowerCase() === repo.alias.toLowerCase() || m.slug.toLowerCase() === repo.slug.toLowerCase()))];
+      try {
+        this.validateSelection(projectId, assets, combined);
+      } catch {
+        return;
+      }
+    }
     if (!existing.length && !desired.size) return;
-    for (const { slug } of desired.values()) {
+    for (const source of desired.values()) {
+      const { slug, alias } = source;
+      const prior = existing.find(r => r.alias.toLowerCase() === alias.toLowerCase());
+      const repoId = prior?.repoId ?? 'repo-' + this.key(projectId, alias, slug.toLowerCase()).slice(-32);
+      if (this.stamp(this.key('repository', repoId)) === 0) continue;
       if (this.owners.length && !this.owners.some(o => this.connections.has(this.accountKey(o.instanceId, slug))) &&
           !this.accountFor(null, slug)) void this.discover(null, slug);
     }
@@ -2210,7 +2258,9 @@ class ProjectRepositories {
         const input = { ...source, projectId, repoId, credentialId,
           defaultBranch, defaultBranchSource, isDefault: current.length ? source.isDefault ?? prior?.isDefault : true };
         if (input.isDefault === undefined) delete input.isDefault;
-        if (prior && Object.keys(input).every(k => isDeepStrictEqual(prior[k], input[k]))) continue;
+        if (prior && Object.keys(input).every(k => isDeepStrictEqual(prior[k], input[k]) ||
+            k === 'defaultBranch' && input.defaultBranchSource === 'guessed' && prior.defaultBranchSource === 'guessed' &&
+            input.defaultBranch?.toUpperCase() === 'HEAD' && prior.defaultBranch === 'main')) continue;
         this.remember(key, registry.upsertProjectRepository(input).updatedAt);
       }
       if (registry.listProjectRepositories(projectId).length) this.policies(projectId);
@@ -2235,6 +2285,7 @@ class ProjectRepositories {
   }
   syncOwners(owners) {
     this.owners = owners;
+    this.ownersSynced = true;
     this.accounts.clear();
     this.connections.clear();
     this.unbound.clear();
@@ -2769,7 +2820,7 @@ function openTaskStore(api, options, profilePrefix) {
       this.repositories?.validateAssets(this.projectId(assets.projectKey), assets);
       const result = super.saveProjectAssets({ ...(fromRepository && { sources: [] }), ...assets,
         projectKey: this.projectKey(assets.projectKey) });
-      this.repositories?.syncProject(result.projectKey, result);
+      this.repositories?.syncProject(this.projectId(result.projectKey), result);
       return result;
     }
     getProjectAssets(key) {
@@ -2780,7 +2831,7 @@ function openTaskStore(api, options, profilePrefix) {
     }
     deleteProjectAssets(key) {
       this.db.prepare('DELETE FROM project_assets WHERE projectKey=?').run(this.projectKey(key));
-      this.repositories?.syncProject(this.projectId(key), null);
+      this.repositories?.syncProject(this.projectId(key), null, undefined, { preserveBeforeSync: false });
     }
     registeredProjects() {
       return this.db.prepare('SELECT projectKey FROM project_assets WHERE projectKey GLOB ?')

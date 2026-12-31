@@ -184,7 +184,7 @@ async function managedCatalog(ctx, workspace, skillDirectory, modelVerification)
     await ctx.agentPresets.mount(scope, id);
     // The temporary Agent owns the provider. Use DSH's normal registry for
     // precedence, invocation policy, discovery errors and scope disposal.
-    scope.get('skills').registerProvider(control => organizationSkillProvider(scope, control, { workspace, skillDirectory }, false));
+    scope.get('skills').registerProvider(control => organizationSkillProvider(scope, control, { workspace, skillDirectory, includeRoleSkills: true }, false));
   } };
   return workerCatalog({ agents: ctx.agents, agentPresets }, skillDirectory, workspace, 'dsh-superagent-worker', !!modelVerification);
 }
