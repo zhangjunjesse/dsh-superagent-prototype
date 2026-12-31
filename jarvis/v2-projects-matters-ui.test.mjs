@@ -219,6 +219,28 @@ test('one top alert cycles between orphan actions, blocked progress and exhauste
   assert.equal(chat.length, 0);
 });
 
+test('paused history asks for a resume target and only sends the explicitly selected work', async t => {
+  const { pm, view, requests, chat, find, click, w } = await page(t, {
+    status: 'paused', workRefs: [current, previous], activeWorkRef: null,
+  });
+  pm.openMatter(base.id);
+  await click('#pm-sheet-resume-btn');
+  const select = find('[aria-label="选择要恢复的任务"]');
+  assert.ok(select);
+  assert.equal(select.value, '');
+  assert.ok(find('#pm-confirm-resume-btn').disabled);
+  assert.equal(requests.length, 0);
+  select.value = previous;
+  select.dispatchEvent(new w.Event('change'));
+  view.matters[0].status = 'active';
+  await click('#pm-confirm-resume-btn');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/matters/m-test/resume');
+  assert.equal(requests[0].body.workRef, previous);
+  assert.equal(chat.length, 0);
+  assert.equal(find('#pm-confirm-resume-btn'), null);
+});
+
 test('historical work is selectable even after stop, without inheriting a closed question', async t => {
   const { pm, find, send, chat, click } = await page(t, { workRefs: [current, previous], activeWorkCanSubmit: false, activeQuestionId: 'closed' });
   pm.openMatter('m-test');
@@ -300,6 +322,372 @@ test('named previews bypass chat while changes and mixed requests reach the ordi
   for (const text of changes) await send(text);
   assert.deepEqual(chat.map(item => item.text), changes);
   assert.equal(requests.length, reads.length);
+});
+
+const unbound = { activeWorkRef: null, workRefs: [], activeWorkCanSubmit: false };
+const planning = { ...unbound, status: 'attention', actionType: 'decide',
+  options: [{ id: 'choose', title: '直接推进到更新生产', desc: '先核实需求' }] };
+
+function commitChoice({ view, options }) {
+  const reply = options.reply;
+  options.reply = req => {
+    const item = view.matters[0];
+    const choice = item.options.find(opt => opt.id === req.body.optionId);
+    Object.assign(item, { status: 'active', options: [], actionType: null,
+      decisions: [{ actorRole: 'user', chosen: choice.title }] });
+    return reply(req);
+  };
+}
+
+test('dispatch: planning commits once, sends the updated project context through chat and closes on admission', async t => {
+  const ui = await page(t, { ...planning, targetMilestone: '更新生产' });
+  const { w, view, pm, find, requests, confirms, chat } = ui;
+  commitChoice(ui);
+  view.projects[0].defaultOrgId = 'team';
+  w.jarvis.contextTags = { resolveSnapshotForIds: ids => ids.includes('org:team') ? [{ id: 'org:team' }] : [] };
+  const admitted = Promise.withResolvers();
+  const send = w.fetch;
+  w.fetch = async (...args) => { await admitted.promise; return send(...args); };
+  pm.openMatter(base.id);
+  const res = pm.confirmOptionOnMatter(pm.getMatter(base.id), 0);
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/matters/m-test/answer');
+  assert.equal(requests[0].body.optionId, 'choose');
+  assert.equal(requests[0].body.confirmedRelease, undefined);
+  assert.equal(confirms.length, 0);
+  assert.equal(pm.getMatter(base.id).decisions[0].chosen, '直接推进到更新生产');
+  find('#pm-dispatch-matter-btn').click();
+  assert.equal(find('#input').value, '');
+  assert.equal(pm.isSheetOpen(), true);
+  admitted.resolve();
+  assert.equal((await res).ok, true);
+  assert.equal(pm.isSheetOpen(), false);
+  assert.equal(chat.length, 1);
+  assert.deepEqual(chat[0].contextTagIds, ['matter:m-test', 'proj:p-test', 'org:team']);
+  assert.equal(chat[0].text, '关于事项「小程序设置」，我已确认采用方案「直接推进到更新生产」（先核实需求），请直接按此方案推进并交办负责部门。');
+  assert.equal(chat[0].cancelReplyContext, true);
+  assert.equal(chat[0].selectedWorkRef, undefined);
+  assert.match(find('#pm-toast').textContent, /已确认方案.*已交给贾维斯安排派单/);
+});
+
+test('dispatch: a second click while waiting for admission cannot create a duplicate request or draft', async t => {
+  const { w, pm, find, chat } = await page(t, unbound);
+  const pending = Promise.withResolvers();
+  const fetch = w.fetch;
+  w.fetch = async (...args) => { await pending.promise; return fetch(...args); };
+  pm.openMatter(base.id);
+  find('#pm-dispatch-matter-btn').click();
+  find('#pm-dispatch-matter-btn').click();
+  assert.equal(find('#input').value, '');
+  assert.ok(pm.isSheetOpen());
+  pending.resolve();
+  await setImmediate();
+  assert.equal(chat.length, 1);
+  assert.equal(pm.isSheetOpen(), false);
+});
+
+test('dispatch: a concurrent pause, deletion, assignment or change to manual tracking cancels automatic handoff', async t => {
+  for (const change of [
+    view => { view.matters[0].status = 'paused'; },
+    view => { view.matters = []; },
+    view => { Object.assign(view.matters[0], base); },
+    view => { view.projects[0].mode = 'external'; },
+  ]) {
+    const ui = await page(t, planning);
+    commitChoice(ui);
+    const { options, pm, chat, find } = ui;
+    const reply = options.reply;
+    options.reply = req => {
+      const view = reply(req);
+      change(view);
+      return view;
+    };
+    await pm.confirmOptionOnMatter(pm.getMatter(base.id), 0);
+    assert.equal(chat.length, 0);
+    assert.match(find('#pm-toast.warning').textContent, /已有变化/);
+  }
+});
+
+test('dispatch: busy chat leaves decision untouched, rejected admission keeps it for retry, later failure warns', async t => {
+  const ui = await page(t, { ...planning, options: [{ id: 'choose', title: '方案一', replyText: '  先处理导航  ' }] });
+  const { w, pm, requests, find, click } = ui;
+  commitChoice(ui);
+  pm.openMatter(base.id);
+  w.jarvis.canSubmitFromMatter = () => false;
+  const result = await pm.confirmOptionOnMatter(pm.getMatter(base.id), 0);
+  assert.deepEqual({ ...result }, { ok: false, busy: true });
+  assert.equal(requests.length, 0);
+  assert.equal(pm.getMatter(base.id).status, 'attention');
+  assert.match(find('#pm-toast.warning').textContent, /主对话当前忙碌或尚未就绪/);
+  w.jarvis.canSubmitFromMatter = () => true;
+  const sent = [];
+  const settled = Promise.withResolvers();
+  w.jarvis.submitFromMatter = async payload => {
+    sent.push(payload);
+    return { admitted: Promise.resolve(sent.length === 1 ? { ok: false, error: '未连接' } : { ok: true }),
+      settled: settled.promise };
+  };
+  await click('[data-option-id=choose]');
+  assert.equal(sent[0].text, '先处理导航');
+  assert.equal(pm.getMatter(base.id).status, 'active');
+  assert.match(find('#pm-toast.warning').textContent, /已记录方案「方案一」.*未连接.*交给贾维斯安排/);
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /方案一/);
+  assert.equal(requests.length, 1, 'retry must not record another decision');
+  assert.equal(pm.isSheetOpen(), false);
+  assert.equal(find('#pm-toast').textContent, '已交给贾维斯安排派单');
+  settled.resolve({ ok: false, error: '已断开', hasWork: false });
+  await setImmediate();
+  assert.match(find('#pm-toast.warning').textContent, /未能完成自动派单.*已断开.*重试/);
+});
+
+test('dispatch: existing work and external manual decisions only save the choice even with busy chat', async t => {
+  for (const external of [false, true]) {
+    const ui = await page(t, { ...(external ? unbound : {}), status: 'attention', actionType: 'decide',
+      options: [{ id: 'choose', title: '先核对' }] });
+    const { view, pm, w, requests, chat, find, click } = ui;
+    commitChoice(ui);
+    if (external) view.projects[0].mode = 'external';
+    await pm.refresh();
+    w.jarvis.canSubmitFromMatter = () => false;
+    w.jarvis.submitFromMatter = async payload => { chat.push(payload); };
+    pm.openMatter(base.id);
+    await click('[data-option-id=choose]');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].body.workRef, external ? undefined : current);
+    assert.equal(pm.getMatter(base.id).status, 'active');
+    assert.equal(find('#pm-toast').textContent, '已决定：先核对');
+    assert.deepEqual(chat, []);
+    assert.equal(find('#pm-dispatch-matter-btn'), null);
+    assert.doesNotMatch(find('.pm-status-chip').textContent, /待安排/);
+    assert.equal(pm.isWaitingForDispatch(pm.getMatter(base.id)), false);
+  }
+});
+
+test('dispatch: release options on existing work and explicit confirmation on unbound plans stay protected', async t => {
+  for (const change of [
+    { activeWorkRef: current, workRefs: [current] }, { workRefs: [previous] },
+    { requiresReleaseConfirmation: true }, { options: [{ id: 'choose', title: '采用', requiresReleaseConfirmation: true }] },
+    { releaseCandidate: candidate('deploy'), options: [{ id: 'choose', title: '采用' }] },
+    { releaseCandidate: candidate('deploy') }, { releaseCandidates: [candidate('deploy'), { ...candidate('deploy'), prNumber: 43 }] },
+  ]) {
+    const { pm, requests, chat, click, find, confirms } = await page(t, { ...planning, ...change });
+    pm.openMatter(base.id);
+    await click('[data-option-id=choose]');
+    assert.equal(requests.length, 0);
+    assert.equal(chat.length, 0);
+    if (change.releaseCandidate || change.releaseCandidates) assert.match(confirms[0], /发布到生产环境/);
+    else assert.match(find('#pm-toast').textContent, /核对要合并或发布的版本/);
+  }
+});
+
+test('dispatch: confirming without an option sends only the matter when unassigned and requires the chat bridge', async t => {
+  for (const chatAvailable of [true, false]) {
+    const { pm, w, chat, requests, find, options, view } = await page(t, { ...planning, projectId: null, options: [] });
+    if (!chatAvailable) delete w.jarvis.submitFromMatter;
+    const reply = options.reply;
+    options.reply = () => {
+      Object.assign(view.matters[0], { status: 'active', actionType: null });
+      return reply();
+    };
+    pm.openMatter(base.id);
+    const result = await pm.confirmOptionOnMatter(pm.getMatter(base.id), 0);
+    assert.equal(result.ok, chatAvailable);
+    assert.equal(chat.length, chatAvailable ? 1 : 0);
+    if (chatAvailable) {
+      assert.equal(requests[0].body.answer, '确认继续推进');
+      assert.deepEqual(chat[0].contextTagIds, ['matter:m-test']);
+      assert.equal(chat[0].text, '关于事项「小程序设置」，我已确认继续推进，请安排负责部门处理。');
+    } else {
+      assert.equal(requests.length, 0);
+      assert.equal(pm.getMatter(base.id).status, 'attention');
+      assert.ok(pm.isSheetOpen());
+      assert.equal(find('#pm-toast.warning').textContent, '主对话尚未就绪，暂时无法提交给贾维斯派单，请稍后再试');
+    }
+  }
+});
+
+test('dispatch: removing the project during confirmation drops both previous project and department tags', async t => {
+  const ui = await page(t, planning);
+  const { w, pm, view, options, chat } = ui;
+  view.projects[0].defaultOrgId = 'old';
+  w.jarvis.contextTags = { resolveSnapshotForIds: ids => ids.map(id => ({ id })) };
+  await pm.refresh();
+  commitChoice(ui);
+  const reply = options.reply;
+  options.reply = req => {
+    view.matters[0].projectId = null;
+    return reply(req);
+  };
+  await pm.confirmOptionOnMatter(pm.getMatter(base.id), 0);
+  assert.equal(pm.getMatter(base.id).projectId, null);
+  assert.deepEqual(chat[0].contextTagIds, ['matter:m-test']);
+});
+
+test('dispatch: reopening during a streaming reply cannot create a duplicate draft and retry works after it ends', async t => {
+  const { w, pm, find, click, chat } = await page(t, unbound);
+  const fetch = w.fetch;
+  let finish;
+  w.fetch = async (path, init) => {
+    const payload = JSON.parse(init.body);
+    chat.push(payload);
+    const turn = { ...payload, user: payload.text, assistant: '' };
+    return new Response(new ReadableStream({
+      start(controller) {
+        const send = (type, status) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ type, turn: { ...turn, status } }) + '\n'));
+        send('start', 'streaming');
+        finish = () => { send('done', 'complete'); controller.close(); };
+      },
+    }));
+  };
+  pm.openMatter(base.id);
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(pm.isSheetOpen(), false);
+  assert.equal(w.jarvis.canSubmitFromMatter(), false);
+  pm.openMatter(base.id);
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(find('#input').value, '');
+  assert.equal(chat.length, 1);
+  assert.match(find('#pm-toast').textContent, /已发给贾维斯，正在处理中/);
+  finish();
+  await setImmediate();
+  // A project-wide submission may also include this matter without going through the sheet.
+  const batch = await w.jarvis.submitFromMatter({
+    text: '请安排项目里的两项工作', contextTagIds: ['proj:p-test', 'matter:other', 'matter:m-test'],
+  });
+  assert.ok((await batch.admitted).ok);
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(find('#input').value, '');
+  assert.equal(chat.length, 2);
+  finish();
+  await batch.done;
+  w.fetch = fetch;
+  pm.openMatter(base.id);
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(chat.length, 3);
+});
+
+test('dispatch: delayed admission leaves a new edit, inline action or reopened sheet intact', async t => {
+  for (const action of ['edit', 'pause', 'reopen']) {
+    const { w, pm, find, click } = await page(t, unbound);
+    const admission = Promise.withResolvers();
+    w.jarvis.submitFromMatter = async () => ({ admitted: admission.promise });
+    pm.openMatter(base.id);
+    await click('#pm-dispatch-matter-btn');
+    if (action === 'edit') {
+      await click('#pm-sheet-edit-btn');
+      find('#pm-edit-title').value = '新草稿';
+      find('#pm-edit-title').dispatchEvent(new w.Event('input'));
+    } else if (action === 'pause') await click('#pm-sheet-pause-btn');
+    else { pm.closeSheet(); pm.openMatter(base.id); }
+    admission.resolve({ ok: true });
+    await setImmediate();
+    assert.equal(pm.isSheetOpen(), true, action);
+    assert.equal(find('#pm-toast').textContent, '已交给贾维斯安排派单');
+    if (action === 'edit') assert.equal(find('#pm-edit-title').value, '新草稿');
+    if (action === 'pause') assert.ok(find('#pm-confirm-pause-btn'));
+  }
+});
+
+test('dispatch: chat, sheet and sidebar agree about pending and live work, one click sends the latest user decision', async t => {
+  const { pm, view, w, find, click, chat } = await page(t, { ...unbound, scope: '设置页', acceptanceCriteria: '核对导航',
+    decisions: [{ actorRole: 'root', chosen: '内部选择' }, { actorRole: 'user', chosen: '用横版' },
+      { actorRole: 'user', chosen: '旧选择' }] },
+  { turns: [{ id: 'msg', user: '继续', assistant: '收到', status: 'complete', matterId: base.id }] });
+  pm.openMatter(base.id);
+  const waiting = () => {
+    assert.equal(find('.anchor-status').textContent, '待安排');
+    assert.equal(find('.anchor-cta').textContent, '查看事项 →');
+    assert.equal(find('.pm-status-chip').textContent, '待安排');
+    assert.match(find('.pm-row-top').textContent, /待安排/);
+    assert.equal(find('#pm-dispatch-matter-btn').textContent, '交给贾维斯安排');
+    assert.equal(find('#pm-dispatch-matter-btn').nextElementSibling.id, 'pm-discuss-btn');
+  };
+  waiting();
+  Object.assign(view.matters[0], { workRefs: [current], activeWorkRef: current, activeWorkCanSubmit: true });
+  await pm.refresh();
+  assert.equal(find('.anchor-status').textContent, '进行中');
+  assert.doesNotMatch(find('.pm-row-top').textContent, /待安排/);
+  assert.equal(find('.pm-status-chip').textContent, '推进中');
+  assert.equal(find('#pm-dispatch-matter-btn'), null);
+  view.matters[0].activeWorkCanSubmit = false;
+  view.projects[0].defaultOrgId = 'old';
+  w.jarvis.contextTags = { resolveSnapshotForIds: () => [] };
+  await pm.refresh();
+  waiting();
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(chat.length, 1);
+  assert.deepEqual(chat[0].contextTagIds, ['matter:m-test', 'proj:p-test']);
+  for (const part of [base.title, '用横版', '设置页', '交互 Demo', '核对导航', '负责部门']) assert.ok(chat[0].text.includes(part), part);
+  assert.doesNotMatch(chat[0].text, /内部选择|旧选择/);
+  assert.equal(chat[0].selectedWorkRef, undefined);
+  assert.equal(pm.isSheetOpen(), false);
+});
+
+test('dispatch: an old conversation cannot send or fill a new conversation with its matter', async t => {
+  const { pm, w, find, click, chat } = await page(t, { ...unbound, conversationId: 'old' }, { contextTags: true });
+  pm.openMatter(base.id);
+  for (const ready of [true, false]) {
+    w.jarvis.canSubmitFromMatter = () => ready;
+    await click('#pm-dispatch-matter-btn');
+    assert.equal(chat.length, 0);
+    assert.equal(find('#input').value, '');
+    assert.ok(pm.isSheetOpen());
+    assert.match(find('#pm-toast.warning').textContent, /不在当前对话/);
+  }
+});
+
+test('dispatch: busy fallback prepares a fresh tagged draft even with multiple historical refs and protects existing input', async t => {
+  const { pm, w, find, click, chat } = await page(t, { ...unbound, workRefs: [current, previous] }, { contextTags: true });
+  w.jarvis.canSubmitFromMatter = () => false;
+  pm.openMatter(base.id);
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(pm.isSheetOpen(), false);
+  assert.match(find('#input').value, /小程序设置.*负责部门/s);
+  assert.ok(w.jarvis.contextTags.getSelectedIds().includes('matter:m-test'));
+  assert.equal(find('.reply-context').hidden, true);
+  assert.equal(find('#pm-toast.warning').textContent, '主对话当前忙碌，已将安排内容填入输入框，请稍后发送');
+  find('#input').value = '保留我的文字';
+  pm.openMatter(base.id);
+  await click('#pm-dispatch-matter-btn');
+  assert.equal(find('#input').value, '保留我的文字');
+  assert.doesNotMatch(find('#pm-toast.warning').textContent, /已将安排内容填入/);
+  assert.equal(chat.length, 0);
+});
+
+test('the option title cannot name a different PR from its reply or release confirmation', async t => {
+  const { pm, view, requests, confirms, click, options } = await page(t, {
+    status: 'attention', actionType: 'decide', targetMilestone: '提交待审 PR', releaseCandidate: candidate('merge'),
+    options: [{ id: 'use', title: '合并 PR #99', replyText: '合并 PR #42' }],
+  });
+  pm.openMatter(base.id);
+  options.confirm = true;
+  await click('[data-option-id=use]');
+  assert.equal(requests.length, 0);
+  assert.equal(confirms.length, 0);
+  view.matters[0].options[0].title = '合并 PR #42';
+  await pm.refresh();
+  await click('[data-option-id=use]');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].body.releaseCandidate, candidate('merge'));
+});
+
+test('question options ignore already completed releases but still check an outstanding request', async t => {
+  const { pm, view, requests, click } = await page(t, {
+    status: 'attention', actionType: 'clarify', targetMilestone: '提交待审 PR', activeQuestionId: 'q',
+    needAction: '请确认合并 PR #42', options: [{ id: 'ok', title: '同意' }],
+  });
+  pm.openMatter(base.id);
+  await click('[data-option-id=ok]');
+  assert.equal(requests.length, 0);
+  view.matters[0].needAction = 'PR #42 已合并，是否结束？';
+  await pm.refresh();
+  await click('[data-option-id=ok]');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.questionId, 'q');
+  assert.equal(requests[0].body.confirmedRelease, undefined);
 });
 
 test('release risk is confirmed on both resume and answer, including an option whose title omits the risk', async t => {
@@ -518,6 +906,20 @@ test('shared work lists each owner and sibling navigation keeps actions bound to
   sibling.click();
   assert.equal(find('.pm-sheet-title').textContent, '小程序设置');
   assert.equal(requests.length, 0);
+});
+
+test('dispatch: pending operations suppress dispatch even after all associated tasks ended', async t => {
+  const { pm, view, find, chat } = await page(t, { workActivity: 'ended', activeWorkCanSubmit: true });
+  pm.openMatter(base.id);
+  assert.ok(find('#pm-dispatch-matter-btn'));
+  for (const state of ['waiting', 'pending']) {
+    view.matters[0].control = { state };
+    await pm.refresh();
+    assert.equal(find('#pm-dispatch-matter-btn'), null);
+    assert.equal(find('.pm-status-chip').textContent, '状态待核实');
+    await pm.dispatchMatter(pm.getMatter(base.id));
+    assert.equal(chat.length, 0);
+  }
 });
 
 test('waiting for an external result never shows success, and a stale confirmation never executes', async t => {

@@ -767,6 +767,7 @@
 .pm-status-chip.attention { background: #fef3c7; color: #b45309; }
 .pm-status-chip.blocked { background: #fef3c7; color: #b45309; }
 .pm-status-chip.active { background: var(--primary-soft); color: #1d4ed8; }
+.pm-status-chip.waiting,
 .pm-status-chip.paused { background: var(--surface); color: var(--text-secondary); }
 .pm-status-chip.done { background: #ecfdf5; color: #047857; }
 .pm-status-chip.cancelled { background: var(--surface); color: var(--muted); }

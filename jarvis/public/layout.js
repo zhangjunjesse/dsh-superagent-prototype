@@ -79,8 +79,8 @@
 
   window.addEventListener('hashchange', () => {
     if (menu) menu.open = false;
-    window.jarvisProjectsMatters?.closeSheet?.();
     const isWorkspace = !location.hash || location.hash === '#';
+    if (!isWorkspace) window.jarvisProjectsMatters?.closeSheet?.();
     if (isWorkspace) {
       if (!userCollapsed && isDesktopViewport() && sidebar?.hidden) setOverview(true, false, { fromUser: false });
     } else if (sidebar && !sidebar.hidden) {

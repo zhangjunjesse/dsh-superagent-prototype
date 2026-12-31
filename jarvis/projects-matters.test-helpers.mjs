@@ -1,7 +1,48 @@
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { duplexPair, Readable } from 'node:stream';
 import { join } from 'node:path';
 import { createApp } from './server.mjs';
+import { readProjectsMattersView } from './projects-matters.mjs';
+import { ExternalOperationLedger } from './workspace-hub/repo-registry.mjs';
+
+function matterRuntime(store, options) {
+  const service = {
+    work: () => store.sessionBinding(),
+    query: ({ workRef }) => options.inspectWork?.(workRef),
+  };
+  return {
+    store, projectsMatters: () => readProjectsMattersView(store, options),
+    gateway: { service: () => service }, allowed: () => Boolean(options.inspectWork),
+    externalOperationLedger: new ExternalOperationLedger(store.db),
+  };
+}
+
+// Keep unbound settings tests independent of the conversation until a control
+// actually needs one. Once bound, use the same persistent command handler as DSH.
+export function createMatterControlFixture(store, options = {}) {
+  let control;
+  return async (path, body) => {
+    control ??= import('./dsh/matter-control.mjs').then(({ registerMatterControl }) => {
+      store.initializeSessionBinding();
+      return registerMatterControl(matterRuntime(store, options), {});
+    });
+    return (await control)(path, body, () => {});
+  };
+}
+
+// The standalone chat server does not serve DSH matter commands. Mount just
+// that route on a paired HTTP connection with the same origin, CSRF and store.
+export async function createMatterControlTransport({ app, origin, request }) {
+  const { createJarvisHandler } = await import('./dsh/index.mjs');
+  const { csrf } = await (await request(new URL('/api/state', origin))).json();
+  const browserPeer = { principal: { kind: 'owner' } };
+  const handler = createJarvisHandler({
+    webServer: { port: Number(new URL(origin).port) },
+    connection: { browserPeer, admit: () => ({ peer: browserPeer }), requestRejection: () => undefined },
+  }, matterRuntime(app.store, {}), { csrf });
+  const send = pairedFetch(createServer(handler));
+  return (url, options) => send(new URL('/jarvis' + url.pathname, url), options);
+}
 
 // Keep the real HTTP parsers and handlers even when loopback sockets are unavailable.
 function pairedFetch(server) {

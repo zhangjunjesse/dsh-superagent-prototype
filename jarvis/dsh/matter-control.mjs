@@ -14,7 +14,7 @@ import { ensureWorkMatterLinks } from './work-matter-ledger.mjs';
 import { describeRemoteObservation } from '../workspace-hub/host-repo-broker.mjs';
 import {
   PROJECTS_MATTERS_SETTING_ID as setting, LIMITS, MILESTONES, isWorkRef, getMatterById, mutateMatter,
-  matterRequirements, executeProjectTool, projectWriteToolName, reworkRequest, requirementReceiptFor,
+  matterRequirements, executeProjectTool, projectWriteToolName, reworkRequest, requirementReceiptFor, clearStandaloneRelease,
 } from '../projects-matters.mjs';
 
 const matterControlActions = new Set(['pause', 'resume', 'cancel', 'complete', 'reopen', 'review', 'answer']);
@@ -416,7 +416,7 @@ function currentReleaseCandidates(runtime, matter, value = runtime.store.setting
     // A standalone host-reviewed matter can have a stored candidate before
     // dispatch. Never use it as a fallback for missing or stale ticket proof.
     if (!saved.activeWorkRef && !saved.workRefs?.length)
-      return saved.releaseCandidate ? { pending: [releaseCandidate(saved.releaseCandidate)], settled: [] } : undefined;
+      return saved.releaseCandidate && !saved.releaseCandidates ? { pending: [releaseCandidate(saved.releaseCandidate)], settled: [] } : undefined;
     const workRef = saved.activeWorkRef;
     if (!workRef || workRef !== matter.activeWorkRef || !saved.workRefs.includes(workRef)) return;
     const { conversationId } = binding;
@@ -440,13 +440,16 @@ function currentReleaseCandidates(runtime, matter, value = runtime.store.setting
 // on success. Preserve failures from later steps, such as missing materials.
 function pausedRemoteControl(ledger, matter, command, control) {
   const workRef = matter.activeWorkRef ?? (matter.workRefs?.length === 1 ? matter.workRefs[0] : undefined);
-  if (!workRef || command.workRef !== workRef || command.createdAt !== matter.createdAt ||
+  const refs = command.pausedWorkRefs ?? [workRef];
+  if (command.pausedWorkRefs ? workRef || !isDeepStrictEqual(refs, matter.workRefs) : !workRef || command.workRef !== workRef)
+    return control;
+  if (command.createdAt !== matter.createdAt ||
       command.binding?.conversationId !== matter.conversationId || !command.externalIds?.length ||
       command.observations || command.sent || command.receipt) return control;
   const operations = command.externalIds.map(id => ledger.getOperation(id));
-  if (operations.some(op => op?.workRef !== workRef)) return control;
+  if (operations.some(op => !refs.includes(op?.workRef))) return control;
   const details = operations.map(describeRemoteObservation).join('');
-  const outstanding = ledger.getUnresolvedOperations({ workRef, includeIncompletePulls: true });
+  const outstanding = unresolvedOperations(ledger, refs);
   if (!outstanding.length && operations.every(op => ['observed', 'not_applied'].includes(op.state))) {
     return { ...control, state: 'paused', status: '已暂停', reason: '已核实远端结果，可继续推进。' + details };
   }
@@ -496,7 +499,8 @@ export function matterControlView(runtime, view) {
         releaseCandidate: candidates?.length === 1 ? releaseCandidate(candidates[0]) : undefined,
         releaseCandidates: candidates?.length > 1 ? candidates : undefined,
         settledReleaseCandidates: settled?.length ? settled : undefined,
-        ...(['更新生产', '合并 main'].includes(matter.targetMilestone) && { requiresReleaseConfirmation: true }),
+        ...(!matter.activeQuestionId && (matter.workRefs?.length || candidates) && ['更新生产', '合并 main'].includes(matter.targetMilestone)
+          && { requiresReleaseConfirmation: true }),
         ...(matter.involvement === 'auto' && { autonomyGrant: { ...matter.autonomyGrant, ...(grant ?? { valid: false, remaining: 0 }) },
           autonomyGranted: !!grant?.valid && grant.remaining > 0 }),
         ...(reuse.length && { pendingReuse: reuse }),
@@ -523,9 +527,37 @@ async function inspect(runtime, command, workRef) {
   assertPermission(runtime);
   assertSession(runtime.store, command);
   const service = assertWorkOwner(runtime, command, workRef);
-  const item = await service.query({ operation: 'get', workRef });
+  return checkedWork(await service.query({ operation: 'get', workRef }), workRef);
+}
+function checkedWork(item, workRef) {
   if (item?.workRef !== workRef || !item.status || ['not_found', 'unavailable', 'unknown'].includes(item.status)) notReady();
   return item;
+}
+
+function requireEnded(action, item) {
+  if (!ended.has(item.status))
+    conflict(action === 'pause' ? '请先选中要操作的工作。' : '还有其他工作在进行，请逐项确认后再结束事项。');
+}
+
+// Earlier inspections may predate a ticket waking while a peer was queried
+// or an external operation reconciled. Read the ticket owners again without
+// yielding between this snapshot and saving the matter.
+function verifyEndedHistory(runtime, command, refs) {
+  assertPermission(runtime);
+  for (const ref of refs) assertWorkOwner(runtime, command, ref);
+  const service = runtime.gateway.service();
+  const { tasks } = hostFor(runtime);
+  let items;
+  if (service.submissionHints) items = service.submissionHints(refs, { includeStatus: true });
+  else if (tasks?.list) {
+    const query = new URLSearchParams({ conversationId: command.binding.conversationId });
+    for (const ref of refs) query.append('workRef', ref);
+    const page = tasks.list(query);
+    if (!page.available) notReady();
+    items = page.items;
+  } else notReady(); // Sequential or parallel async queries cannot guarantee a current snapshot.
+  const current = new Map(items.map(item => [item.workRef, item]));
+  for (const ref of refs) requireEnded(command.input.action, checkedWork(current.get(ref), ref));
 }
 
 function fencesFor(runtime, command, workRef) {
@@ -645,20 +677,23 @@ export async function reconcileRemoteOperation(runtime, op) {
 
 const observationText = command => (command.observations ?? []).map(row => row.description).join('');
 
-async function resumeChecks(runtime, command) {
-  const { workRef, input } = command;
-  const externalLedger = ledgerFor(runtime);
-  const pending = externalLedger.getUnresolvedOperations({ workRef, includeIncompletePulls: true });
-  const paused = pausedCommand(runtime.store, input.matterId, workRef);
-  // A startup check can have resolved the operation between pause and resume.
-  // Retain its evidence even if it is no longer in the outstanding list.
-  command.externalIds = [...new Set([...(command.externalIds ?? []), ...(paused?.externalIds ?? []),
-    ...pending.map(op => op.operationId)])];
+function unresolvedOperations(ledger, refs) {
+  return refs.flatMap(workRef => ledger.getUnresolvedOperations({ workRef, includeIncompletePulls: true }));
+}
+
+function rememberOperations(command, operations, prior = []) {
+  command.externalIds = [...new Set([...(command.externalIds ?? []), ...prior, ...operations.map(op => op.operationId)])];
+}
+
+function markInterrupted(ledger, operations) {
+  for (const op of operations) ledger.markUnknown(op.operationId, { requireRemoteInspection: true });
+}
+
+async function reconcileWorkOperations(runtime, workRef, pending) {
   // A repository broker may scan the whole work. Inspect every interrupted
   // merge and deployment first, including attempts from older profiles.
   const others = new Set();
   for (const op of pending) {
-    if (op.workRef !== workRef) conflict('找不到原来的操作记录，请先核对。');
     if (op.state === 'conflict') continue;
     if (['prod_deploy', 'gh_pr_merge'].includes(op.kind)) await reconcileRemoteOperation(runtime, op);
     else others.add(op.orgId);
@@ -667,16 +702,35 @@ async function resumeChecks(runtime, command) {
     const broker = await runtime.repoBrokerForRecovery?.(orgId);
     if (broker) await broker.reconcilePendingOperations({ workRef, orgId });
   }
+}
+
+async function resumeChecks(runtime, command, workRefs) {
+  const { workRef, input } = command;
+  const externalLedger = ledgerFor(runtime);
+  const paused = workRef && pausedCommand(runtime.store, input.matterId, workRef);
+  // A pause without a selected work covers all its references. Selecting one
+  // for resume must not silently discard an interrupted operation on another.
+  if (!workRefs && paused?.pausedWorkRefs) command.pausedWorkRefs = paused.pausedWorkRefs;
+  const refs = workRefs ?? command.pausedWorkRefs ?? [workRef];
+  for (const ref of refs) if (ref !== workRef) assertWorkOwner(runtime, command, ref);
+  const pending = unresolvedOperations(externalLedger, refs);
+  // A startup check can have resolved the operation between pause and resume.
+  // Retain its evidence even if it is no longer in the outstanding list.
+  rememberOperations(command, pending, paused?.externalIds);
+  for (const [ref, operations] of Map.groupBy(pending, op => op.workRef)) {
+    if (!refs.includes(ref)) conflict('找不到原来的操作记录，请先核对。');
+    await reconcileWorkOperations(runtime, ref, operations);
+  }
   const observations = [];
   for (const operationId of command.externalIds) {
     const observed = externalLedger.getOperation(operationId);
-    if (observed?.workRef !== workRef) conflict('找不到原来的操作记录，请先核对。');
+    if (!refs.includes(observed?.workRef)) conflict('找不到原来的操作记录，请先核对。');
     const description = describeRemoteObservation(observed);
     if (observed?.state === 'conflict') conflict(description + '远端结果与预期不符，请先核对。');
     if (!['observed', 'not_applied', 'failed'].includes(observed?.state)) conflict(description + '外部结果待核实，暂时不能继续。');
     observations.push({ operationId, kind: observed.kind, state: observed.state, description });
   }
-  if (externalLedger.getUnresolvedOperations({ workRef, includeIncompletePulls: true }).length)
+  if (unresolvedOperations(externalLedger, refs).length)
     conflict('外部结果待核实，暂时不能继续。');
   return observations;
 }
@@ -711,11 +765,20 @@ function validate(input) {
   if (mode === 'force' && input.confirmedForce !== true) conflict('请再次确认是否要强行中断，外部结果可能需要核实。');
 }
 
+// Only a selected work can be stopped. Pausing a selected work leaves its
+// history alone, but pausing just the matter requires all work to have ended.
+function requiresEndedHistory(action, workRef) {
+  return action === 'cancel' || action === 'complete' || (action === 'pause' && !workRef);
+}
+
 function findWork(matter, input) {
   if (input.ghostWork) return input.workRef;
   if (input.workRef && (!matter.workRefs.includes(input.workRef) || matter.activeWorkRef && input.workRef !== matter.activeWorkRef))
     conflict('所选工作与当前事项不一致。');
-  if (!matter.activeWorkRef && !input.workRef && matter.workRefs.length > 1) conflict('请先选中要操作的工作。');
+  if (!matter.activeWorkRef && !input.workRef && matter.workRefs.length > 1) {
+    if (input.action === 'reopen' || requiresEndedHistory(input.action)) return;
+    conflict('请先选中要操作的工作。');
+  }
   return input.workRef || matter.activeWorkRef || matter.workRefs[0];
 }
 
@@ -743,14 +806,18 @@ function checkedMatter(runtime, command) {
   }
   if (!matter) throw new UserError('找不到这个事项。', 404);
   if (matter.conversationId && matter.conversationId !== binding.conversationId ||
-      command.createdAt && command.createdAt !== matter.createdAt || workRef !== findWork(matter, input)) conflict();
+      command.createdAt !== undefined && command.createdAt !== matter.createdAt || workRef !== findWork(matter, input)) conflict();
   if (workRef && (input.ghostWork || ['pause', 'resume', 'answer', 'review'].includes(input.action)) &&
       hasLivePeers(store, matter, workRef, binding)) conflict('这项工作还关联其他进行中的事项，请先核对影响范围。');
   return found;
 }
 const historicalRelease = /已(?:经)?(?:在?生产)?(?:合并|更新生产|发布到?生产|部署到?生产|上线)/gu;
 
-function requiresConfirmation(input, matter, text, { questionText } = {}) {
+function selectedOption(input, matter) {
+  return input.optionId ? matter?.options?.find(row => row.id === input.optionId) : matter?.options?.[input.optionIndex];
+}
+
+function requiresConfirmation(input, matter, text, { questionText, workRef } = {}) {
   if (input.decision === 'accept_advance' && !input.nextMilestone)
     throw new UserError('请先选择下一步要交付的成果。');
   const action = value => {
@@ -760,28 +827,33 @@ function requiresConfirmation(input, matter, text, { questionText } = {}) {
     if (merge && deploy) conflict('请分别确认合并和上线，每次只确认一项操作。');
     return merge ? 'merge' : deploy ? 'deploy' : undefined;
   };
-  const promptAction = value => (typeof value === 'string' && value) ? action(value.replace(historicalRelease, '')) : undefined;
-  const option = input.optionId ? matter?.options?.find(row => row.id === input.optionId) : matter?.options?.[input.optionIndex];
+  const option = selectedOption(input, matter);
   if (input.nextMilestone) {
     const milestoneAction = action(input.nextMilestone);
     if (milestoneAction) return milestoneAction;
   }
   if (!['answer', 'resume'].includes(input.action)) return;
-  const direct = action(text) || action(option?.title);
-  if (direct) return direct;
-  const clarification = input.action === 'answer' && !option && Boolean(matter?.activeQuestionId) && !matter?.options?.length;
-  if (clarification) return promptAction([questionText, matter?.needAction].filter(Boolean).join(' '));
-  return action(matter?.needAction) || action(matter?.targetMilestone);
+  // A plan may name its end goal before any version exists. A stored
+  // candidate, even one we cannot verify, must never use this exception.
+  const explicit = option?.requiresReleaseConfirmation || matter?.requiresReleaseConfirmation ||
+    matter?.releaseCandidate || matter?.releaseCandidates;
+  if (input.action === 'answer' && !workRef && !explicit) return;
+  const clarification = input.action === 'answer' && workRef && matter?.activeQuestionId;
+  const question = clarification && [questionText, matter.needAction].filter(Boolean).join(' ');
+  const prompt = question && question.replace(historicalRelease, '');
+  const direct = action([text, option?.title, prompt].filter(Boolean).join(' '));
+  if (clarification) return direct || (explicit && (option || prompt === question) && 'candidate');
+  return direct || action(matter?.needAction) || action(matter?.targetMilestone) || (explicit && 'candidate');
 }
 
 function approvalFor(runtime, command, matter, text, options) {
   const { input, binding, workRef } = command;
-  const expected = requiresConfirmation(input, matter, text, options);
+  const expected = requiresConfirmation(input, matter, text, { ...options, workRef });
   if (!expected && !input.confirmedRelease && input.releaseCandidate === undefined && input.releaseCandidates === undefined) return;
   if (!expected || input.confirmedRelease !== true) conflict('请先确认要合并或发布的版本。');
   const { pending: observed, settled = [] } = (matter ? currentReleaseCandidates(runtime, matter) : undefined) ?? {};
   const listed = input.releaseCandidates === undefined ? [input.releaseCandidate] : input.releaseCandidates;
-  const summary = [text, matter.needAction, options?.questionText].filter(Boolean).join(' ');
+  const summary = [text, selectedOption(input, matter)?.title, matter.needAction, options?.questionText].filter(Boolean).join(' ');
   const numbers = [...summary.matchAll(/(?:\bPR|合并请求)\s*#?\s*([1-9]\d*)/giu)].map(match => Number(match[1]));
   const known = new Set([...(observed ?? []), ...settled].map(candidate => candidate.prNumber));
   if (!observed || !Array.isArray(listed) || observed.length !== listed.length ||
@@ -790,11 +862,14 @@ function approvalFor(runtime, command, matter, text, options) {
       numbers.some(number => !known.has(number)))
     conflict('要合并或发布的版本已变化，请刷新事项后重新确认。');
   const remaining = new Set(observed);
+  // A neutral option with an explicit confirmation flag takes its action
+  // from the verified version, never the browser payload.
+  const requiredAction = expected === 'candidate' ? observed[0]?.action : expected;
   return listed.map(item => {
     const candidate = releaseCandidate(item);
     const match = observed.find(row => (item.repoId === undefined || item.repoId === row.repoId) &&
       isDeepStrictEqual(releaseCandidate(row), candidate));
-    if (candidate.action !== expected || !remaining.delete(match))
+    if (candidate.action !== requiredAction || !remaining.delete(match))
       conflict('要合并或发布的版本已变化，请刷新事项后重新确认。');
     return { ...candidate, repoId: match.repoId, matterId: matter.id, workRef, requestId: input.requestId, userId: 'local-user',
       conversationId: binding.conversationId, generation: binding.generation, manual: true, source: 'user' };
@@ -803,11 +878,11 @@ function approvalFor(runtime, command, matter, text, options) {
 
 // Verify the live observation a second time after all asynchronous checks.
 // Never turn an old boolean stored in an outbox command into an approval.
-function commitApproval(runtime, command) {
+function commitApproval(runtime, command, questionText) {
   if (!command.input.confirmedRelease) return;
   const matter = getMatterById(runtime.store, command.input.matterId)?.matter;
   const text = command.input.action === 'resume' ? '' : controlText(command, matter);
-  const approvals = approvalFor(runtime, command, matter, text);
+  const approvals = approvalFor(runtime, command, matter, text, { questionText });
   runtime.store.recordReleaseApprovals(approvals);
 }
 
@@ -816,7 +891,7 @@ async function planChange(runtime, command, found, turn) {
   const { matter } = found;
   const { store } = runtime;
   const plan = draftOf(store), { draft } = plan;
-  const change = data => mutateMatter(draft, { id: input.matterId, revision: plan.revision, ...data }, { deletedBy: turn ? 'jarvis' : 'user' });
+  const change = data => mutateMatter(draft, { id: input.matterId, revision: plan.revision, ...data }, { deletedBy: turn ? 'jarvis' : 'user', workRef });
   if (input.ghostWork && input.action === 'cancel') return null;
   if (input.ghostWork && input.action === 'reopen' && matter?.status === 'paused') {
     if (matter.activeWorkRef && matter.activeWorkRef !== workRef) conflict('事项已换到另一项工作，请先核对。');
@@ -857,6 +932,9 @@ async function planChange(runtime, command, found, turn) {
   }
   const changed = plan.value.matters.find(row => row.id === (command.recoveredId ?? input.matterId));
   if (matter && changed) {
+    // Only a successful commitApproval saves this draft. A status edit
+    // alone must never consume a pending standalone confirmation.
+    if (!workRef && input.confirmedRelease === true) clearStandaloneRelease(changed);
     // Older domain actions treated a resume or a decision as fresh consent.
     for (const key of ['autonomyGrant', 'autoContinueCount', 'countedAutonomyIds']) {
       if (matter[key] === undefined) delete changed[key];
@@ -869,7 +947,7 @@ async function planChange(runtime, command, found, turn) {
 function controlText(command, matter) {
   const { input } = command;
   if (input.action === 'answer') {
-    const option = input.optionId ? matter.options.find(row => row.id === input.optionId) : matter.options[input.optionIndex];
+    const option = selectedOption(input, matter);
     return option?.replyText || option?.title || input.answer;
   }
   if (input.action === 'review') {
@@ -2613,7 +2691,7 @@ async function send(runtime, command, info, operation, text, plan, checkAccess) 
   const raw = { operation, request, ...(operation === 'new' ? { references: [] } : { targetToken: info.targetToken }),
     ...(question && { questionToken: question }) };
   runtime.store.atomic(() => {
-    commitApproval(runtime, command);
+    commitApproval(runtime, command, question && info.question.text);
     origin = materialDispatch(runtime, service, operation, origin, target?.id);
     command.sent = { operation, ...(origin.constraintsRequired && { constraintsRequired: true,
       materialSignatures: origin.materialConstraints.map(rule => rule.signature) }), userMessageId: origin.userMessageId, quoteDigest: digest(request.quote),
@@ -2636,7 +2714,9 @@ async function send(runtime, command, info, operation, text, plan, checkAccess) 
 
 function pausedCommand(store, matterId, workRef) {
   const row = store.db.prepare(`SELECT payload FROM work_control_outbox WHERE matter_id=? AND action='pause'
-    AND state IN ('paused','paused_unknown') AND json_extract(payload,'$.workRef')=? ORDER BY rowid DESC LIMIT 1`).get(matterId, workRef);
+    AND state IN ('paused','paused_unknown') AND (json_extract(payload,'$.workRef')=?
+      OR EXISTS (SELECT 1 FROM json_each(payload,'$.pausedWorkRefs') WHERE value=?))
+    ORDER BY rowid DESC LIMIT 1`).get(matterId, workRef, workRef);
   return row && JSON.parse(row.payload);
 }
 
@@ -2645,6 +2725,7 @@ export async function resumeMatter(runtime, command, info, plan, checkAccess) {
   command.observations = await resumeChecks(runtime, command);
   checkScope(runtime, command, plan, checkAccess);
   if (info.question) {
+    if (plan.changed.activeWorkRef !== workRef) plan.changed.options = [];
     Object.assign(plan.changed, { status: 'attention', activeQuestionId: info.question.id, needAction: info.question.text,
       actionType: 'clarify', shortSub: '团队还在等待你的回答。' });
     return;
@@ -2665,11 +2746,19 @@ function finish(runtime, command, plan, result) {
     writable(runtime);
     assertSession(store, command);
     if (plan) checkRevision(store, plan.revision);
+    if (plan?.history) {
+      verifyEndedHistory(runtime, command, plan.history);
+      if (input.action !== 'pause' && unresolvedOperations(ledgerFor(runtime), plan.history).length)
+        return record(store, command, { state: 'waiting', reason: '团队已停止，外部结果待核实。' });
+    }
+    if (plan?.interrupted?.length) markInterrupted(ledgerFor(runtime), plan.interrupted);
     if (!command.sent) commitApproval(runtime, command);
+    // Returning to an open question selects its owner without submitting a new message.
+    const resumed = input.action === 'resume' && (receipt || plan?.changed?.activeQuestionId);
     if (plan) {
       if (workRef) ensureWorkMatterLinks(store, workRef, command.binding.conversationId);
       const { changed } = plan;
-      if (changed && (command.recoveredId || input.ghostWork || receipt?.workRef)) {
+      if (changed && (command.recoveredId || input.ghostWork || receipt?.workRef || resumed)) {
         const ref = receipt?.workRef ?? workRef;
         if (receipt && ref !== workRef) {
           store.db.prepare('INSERT INTO work_lineage(work_ref, predecessor_work_ref, matter_id) VALUES (?,?,?)')
@@ -2697,7 +2786,7 @@ function finish(runtime, command, plan, result) {
     }
     // Keep both stop records until the owner has durably accepted the resume.
     // Retrying this final step only settles the same immutable fence IDs.
-    if (workRef && (input.action === 'resume' && (receipt || plan.changed?.activeQuestionId) || command.reattachedPaused ||
+    if (workRef && (resumed || command.reattachedPaused ||
         ['cancel','complete'].includes(input.action))) {
       const paused = pausedCommand(store, input.matterId, workRef);
       if (paused) changeFences(runtime, paused.fences, 'settled');
@@ -2709,34 +2798,41 @@ function finish(runtime, command, plan, result) {
       ...(receipt && { commandId: receipt.commandId, submitted: true }) });
   });
 }
-async function pauseWork(runtime, command, plan, checkAccess) {
+async function pauseWork(runtime, command, plan, checkAccess, interrupt) {
   const { workRef, input } = command;
   const externalLedger = ledgerFor(runtime);
-  const before = externalLedger.getActiveSubmittedOperations({ workRef });
+  const refs = plan.history ?? [workRef];
+  if (plan.history) command.pausedWorkRefs = refs;
+  const before = interrupt ? externalLedger.getActiveSubmittedOperations({ workRef }) : [];
   checkScope(runtime, command, plan, checkAccess);
-  fenceWork(runtime, command, workRef);
-  const active = externalLedger.getActiveSubmittedOperations({ workRef });
-  command.externalIds = [...new Set([...(command.externalIds ?? []), ...before.concat(active).map(op => op.operationId)])];
+  if (interrupt) fenceWork(runtime, command, workRef);
+  const active = refs.flatMap(ref => externalLedger.getActiveSubmittedOperations({ workRef: ref }));
+  rememberOperations(command, before.concat(active));
   if (input.mode !== 'force' && active.length) {
     return record(runtime.store, command, { state: 'waiting', mode: 'safe', reason: '等当前这步完成后暂停' });
   }
-  for (const op of active) externalLedger.markUnknown(op.operationId, { requireRemoteInspection: true });
-  await interruptLocalWork(runtime, command);
-  const unknown = externalLedger.getUnresolvedOperations({ workRef, includeIncompletePulls: true });
-  command.externalIds = [...new Set([...command.externalIds, ...unknown.map(op => op.operationId)])];
+  if (interrupt) {
+    markInterrupted(externalLedger, active);
+    await interruptLocalWork(runtime, command);
+  } else {
+    // No worker to interrupt. Change the ledger only with a verified pause.
+    plan.interrupted = active;
+  }
+  const unknown = unresolvedOperations(externalLedger, refs);
+  rememberOperations(command, unknown);
   return finish(runtime, command, plan, unknown.length
     ? { state: 'paused_unknown', status: '暂停待核实', reason: '已请求暂停 · 外部结果待核实', mode: input.mode ?? 'safe' }
-    : { state: 'paused', mode: input.mode ?? 'safe', reason: '已暂停' });
+    : { state: 'paused', mode: input.mode ?? 'safe', reason: !interrupt && workRef ? '原工作已结束，继续时会关联原工作。' : '已暂停' });
 }
 
 async function stopWork(runtime, command, info, plan, checkAccess) {
-  const { workRef, input } = command;
+  const { workRef } = command;
   const externalLedger = ledgerFor(runtime);
   // The result of a cancellation is independent of the outcome of a deployment.
   // Mark it uncertain before interrupting the worker and never issue it again.
   const active = externalLedger.getActiveSubmittedOperations({ workRef });
   checkScope(runtime, command, plan, checkAccess);
-  command.externalIds = [...new Set([...(command.externalIds ?? []), ...active.map(op => op.operationId)])];
+  rememberOperations(command, active);
   if (command.sent && !command.receipt && !ended.has(info.status) && info.status !== 'cancelling') {
     const retired = await recoverReceipt(runtime, command);
     if (retired) return retired;
@@ -2744,7 +2840,7 @@ async function stopWork(runtime, command, info, plan, checkAccess) {
   }
   if (!ended.has(info.status) && !command.sent && info.status !== 'cancelling') {
     if (!info.targetToken) return record(runtime.store, command, { state: 'waiting', reason: '团队尚未接单，正在等候停止确认。' });
-    for (const op of active) externalLedger.markUnknown(op.operationId, { requireRemoteInspection: true });
+    markInterrupted(externalLedger, active);
     await send(runtime, command, info, 'stop', controlText(command), plan, checkAccess);
     info = await inspect(runtime, command, workRef);
   }
@@ -2756,12 +2852,20 @@ async function stopWork(runtime, command, info, plan, checkAccess) {
     }
     if (!ended.has(info.status)) return record(runtime.store, command, { state: 'waiting', reason: '已请求停止，等待团队确认。' });
   }
-  const unresolved = externalLedger.getUnresolvedOperations({ workRef, includeIncompletePulls: true });
-  if (unresolved.length || command.externalIds.length) {
-    try { command.observations = await resumeChecks(runtime, command); }
+  return settleEnded(runtime, command, plan, checkAccess);
+}
+
+async function settleEnded(runtime, command, plan, checkAccess) {
+  const { input, workRef } = command;
+  const refs = plan?.history ?? [workRef];
+  const pause = input.action === 'pause';
+  if (!pause && (unresolvedOperations(ledgerFor(runtime), refs).length || command.externalIds?.length)) {
+    try { command.observations = await resumeChecks(runtime, command, refs); }
     catch (error) { return record(runtime.store, command, { state: 'waiting',
       reason: '团队已停止，' + (error instanceof UserError ? error.message : '外部结果待核实。') }); }
   }
+  checkScope(runtime, command, plan, checkAccess);
+  if (pause) return pauseWork(runtime, command, plan, checkAccess, false);
   return finish(runtime, command, plan, { state: 'done', reason: input.delete ? '已确认停止，事项已移入回收站。' : '已确认停止。' });
 }
 
@@ -2784,20 +2888,23 @@ async function runCommand(runtime, command, checkAccess, turn) {
     }
     if (!ended.has(prefetched.status)) conflict('这项工作还关联其他进行中的事项，请先核对影响范围。');
   }
+  const checkHistory = !input.ghostWork && matter.workRefs.length > 1 && requiresEndedHistory(input.action, workRef);
+  if (checkHistory && !workRef) assertPermission(runtime);
   const plan = await planChange(runtime, command, found, turn);
   checkScope(runtime, command, plan, checkAccess);
-  if (!workRef) return finish(runtime, command, plan, { state: input.action === 'pause' ? 'paused' : 'done' });
-  const info = prefetched ?? await inspect(runtime, command, workRef);
-  if (['cancel','complete'].includes(input.action) && !input.ghostWork) {
-    for (const other of matter.workRefs) {
-      if (other !== workRef && !ended.has((await inspect(runtime, command, other)).status))
-        conflict('还有其他工作在进行，请逐项确认后再结束事项。');
-    }
+  const info = workRef ? prefetched ?? await inspect(runtime, command, workRef) : undefined;
+  if (checkHistory) {
+    plan.history = matter.workRefs;
+    for (const other of plan.history)
+      if (other !== workRef) requireEnded(input.action, await inspect(runtime, command, other));
+    if (!workRef) assertPermission(runtime);
   }
-  checkScope(runtime, command, plan, checkAccess);
+  if (workRef || checkHistory) checkScope(runtime, command, plan, checkAccess);
+  if (checkHistory && !workRef) return settleEnded(runtime, command, plan, checkAccess);
+  if (!workRef) return finish(runtime, command, plan, { state: input.action === 'pause' ? 'paused' : 'done' });
   if (input.action === 'pause') {
-    if (!ended.has(info.status)) return pauseWork(runtime, command, plan, checkAccess);
-    return finish(runtime, command, plan, { state: 'paused', reason: '原工作已结束，继续时会关联原工作。' });
+    if (!ended.has(info.status)) return pauseWork(runtime, command, plan, checkAccess, true);
+    return settleEnded(runtime, command, plan, checkAccess);
   }
   if (['cancel', 'complete'].includes(input.action)) return stopWork(runtime, command, info, plan, checkAccess);
   if (input.action === 'resume' && !command.receipt) await resumeMatter(runtime, command, info, plan, checkAccess);
@@ -2885,7 +2992,10 @@ export async function controlMatter(runtime, input, { checkAccess } = {}) {
   const command = { input, binding, turnId: turn?.id, workRef, createdAt: matter?.createdAt, at: new Date().toISOString(),
     epoch: Date.now(), ...(turn && { turnDigest: digest(turn.user), turnAt: origin.at }) };
   const text = ['review', 'answer'].includes(input.action) ? controlText(command, matter) : '';
-  approvalFor(runtime, command, matter, text);
+  // A card can summarize the prompt. Validate an explicit answer against
+  // the owner's current question after inspection and again before sending.
+  if (!(input.action === 'answer' && input.confirmedRelease && workRef && matter?.activeQuestionId))
+    approvalFor(runtime, command, matter, text);
   store.atomic(() => {
     const pending = store.db.prepare(`SELECT * FROM work_control_outbox WHERE state IN ('pending','waiting')
       AND (matter_id=? OR json_extract(payload,'$.workRef')=?)`).get(input.matterId, workRef ?? null);

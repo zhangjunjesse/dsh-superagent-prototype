@@ -2239,6 +2239,10 @@
     if (matter.status === 'paused') return { text: '已暂停', cta: '查看事项 →' };
     if (matter.status === 'done') return { text: '已完成', cta: '查看事项 →' };
     if (matter.status === 'cancelled') return { text: '已取消', cta: '查看事项 →' };
+    const pm = window.jarvisProjectsMatters;
+    // The archived turn summary cannot tell whether work is still running.
+    const label = pm?.getState?.().loaded && pm.dispatchLabel?.(matter);
+    if (label) return { text: label, cta: '查看事项 →' };
     return { text: matter.kind === 'inquiry' && matter.status === 'active' ? '查询中' : '进行中', cta: '查看事项 →' };
   }
   const anchorCopyTimers = new Map();
@@ -2311,7 +2315,7 @@
   }
   function matterLinkForTurn(turn, pm, state) {
     const matter = pm?.findMatterForTurn?.(turn) ||
-      (!state?.loaded && turn.matterSummary ? { ...turn.matterSummary, workRefs: [] } : null);
+      (!state?.loaded ? turn.matterSummary : null);
     const references = new Set(taskReferences(turn).map(item => item.workRef));
     if (turn.workRef) references.add(turn.workRef);
     const owners = (state?.matters || []).filter(row =>
@@ -3433,6 +3437,12 @@
     }
   }
   jarvis.canSubmitFromMatter = () => !busy && canChat() && Boolean(jarvis.state?.model?.value?.endpoint);
+  jarvis.isHandlingMatter = matterId => {
+    // A batch or an in-progress reply restored from the server can include this matter too.
+    const current = activeStream && !activeStream.interrupted
+      ? activeStream.entry.payload : turns.find(turn => turn.id === activeId && turn.status === 'streaming');
+    return Boolean(!current?.selectedWorkRef && current?.contextTagIds?.includes('matter:' + matterId));
+  };
   jarvis.submitFromMatter = async ({ matterId, text, workRef, questionId, contextTagIds } = {}) => {
     if (!jarvis.canSubmitFromMatter()) {
       const error = '对话正忙或尚未就绪';

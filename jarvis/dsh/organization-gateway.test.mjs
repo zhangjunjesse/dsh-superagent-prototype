@@ -115,6 +115,23 @@ test('matter badges query each durable owner once, validate the batch and never 
   assert.equal(f.bridge.db.prepare('SELECT count(*) n FROM targets').get().n, 0);
 });
 
+test('status-aware availability distinguishes queued work, resumable completions and offline owners without creating targets', async t => {
+  const f = fixture(t);
+  f.bridge.rememberWork('JW-queued', 'root', 'daily-conversation');
+  f.bridge.rememberWork('JW-offline', 'child', 'daily-conversation');
+  f.manager.gateway = async (owner, input) => {
+    if (owner === 'child') throw new Error('offline');
+    return input.workRefs.map(workRef => ({ workRef, canSubmit: false, ...(input.includeStatus && { status: 'queued' }) }));
+  };
+  f.legacy.workAvailability = (refs, options) => new Map(refs.map(ref =>
+    [ref, { canSubmit: true, ...(options?.includeStatus && { status: 'completed' }) }]));
+  const rows = await f.bridge.workAvailability(['JW-queued', 'JW-old', 'JW-offline'], { includeStatus: true });
+  assert.deepEqual(rows.get('JW-queued'), { canSubmit: false, status: 'queued' });
+  assert.deepEqual(rows.get('JW-old'), { canSubmit: true, status: 'completed' });
+  assert.deepEqual(rows.get('JW-offline'), { canSubmit: false, status: 'unavailable' });
+  assert.equal(f.bridge.db.prepare('SELECT count(*) n FROM targets').get().n, 0);
+});
+
 test('new tasks use the real organization destination and durable routing survives adapter restart', async t => {
   const f = fixture(t), turn = origin();
   const first = await f.bridge.submit(request(turn), turn);

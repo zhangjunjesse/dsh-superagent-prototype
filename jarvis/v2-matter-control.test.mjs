@@ -14,7 +14,7 @@ import { JarvisRuntime } from './dsh/runtime.mjs';
 import { controlMatter, materialDispatch, matterControlView, recoverMatterControls, registerMatterControl, verifyRequiredMaterials } from './dsh/matter-control.mjs';
 import { bindMatterRuntime, createOrgManagementExecutor, orgControlToolName } from './dsh/org-management-tools.mjs';
 import { Store } from './store.mjs';
-import { mutateMatter, mutateProject, readProjectsMattersView, getMatterById } from './projects-matters.mjs';
+import { extractAndApplyMatterUpdate, mutateMatter, mutateProject, mutateTrash, readProjectsMattersView, getMatterById } from './projects-matters.mjs';
 import { ExternalOperationLedger } from './workspace-hub/repo-registry.mjs';
 
 const ref = 'JW-matter-1';
@@ -112,6 +112,232 @@ test('direct HTTP control verifies login, origin, CSRF, browser owner, revision 
   }
   assert.equal(store.db.prepare('SELECT count(*) n FROM work_control_outbox').get().n, 5);
   assert.deepEqual(store.turns(), []);
+});
+
+test('planning before dispatch records a decision without creating a release approval or starting work', async t => {
+  for (const targetMilestone of ['更新生产', '合并 main']) {
+    const title = '直接推进到' + targetMilestone;
+    const { runtime, store, request, read, calls } = await setup(t, {
+      status: 'attention', actionType: 'decide', targetMilestone, options: [{ id: 'plan', title }],
+    });
+    const card = matterControlView(runtime, await readProjectsMattersView(store)).matters[0];
+    assert.ok(!card.requiresReleaseConfirmation);
+    const result = await request('answer', { optionId: 'plan' });
+    assert.equal(result.status, 200, JSON.stringify(result));
+    assert.equal(read().status, 'active');
+    assert.equal(read().decisions[0].chosen, title);
+    assert.deepEqual(read().workRefs, []);
+    assert.equal((await request('answer', { optionId: 'plan', revision: 2 })).status, 200);
+    assert.equal(read().decisions.length, 1);
+    assert.deepEqual(calls, []);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM release_approvals').get().n, 0);
+  }
+});
+
+const standaloneVersion = { repository: 'team/app', action: 'merge', prNumber: 43, baseRef: 'main',
+  baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40), candidateTreeSha: 'c'.repeat(40), acceptanceSpecDigest: 'd'.repeat(64) };
+
+test('standalone release safeguards survive unrelated writes and old records without a creation date', async t => {
+  const version = standaloneVersion;
+  for (const extra of [{ releaseCandidate: version }, { releaseCandidates: [version, { ...version, prNumber: 44 }] },
+    { releaseCandidate: version, createdAt: undefined }]) {
+    const { store, request, read } = await setup(t, { ...extra, status: 'attention', actionType: 'decide',
+      options: [{ id: 'use', title: '合并 main' }] });
+    await mutateMatter(store, { action: 'create', id: 'other', title: '无关事项', revision: 2 });
+    assert.equal((await request('answer', { optionId: 'use' })).status, 409);
+    assert.equal(read().status, 'attention');
+    if (!extra.createdAt && 'createdAt' in extra) {
+      assert.equal((await request('answer', { optionId: 'use', confirmedRelease: true, releaseCandidate: version })).status, 409);
+    }
+  }
+  for (const flag of ['matter', 'option']) {
+    const { store, request } = await setup(t, { status: 'attention', actionType: 'decide',
+      releaseCandidate: version, requiresReleaseConfirmation: flag === 'matter',
+      options: [{ id: 'use', title: '采用', requiresReleaseConfirmation: flag === 'option' }] });
+    await mutateMatter(store, { action: 'create', id: 'other', title: '无关事项', revision: 2 });
+    const answer = releaseCandidate => request('answer', { optionId: 'use', confirmedRelease: true, releaseCandidate });
+    assert.equal((await answer({ ...version, action: 'deploy' })).status, 409);
+    assert.equal((await answer(version)).status, 200);
+    assert.equal(store.findReleaseApproval(version).action, 'merge');
+  }
+});
+
+test('a changed scope invalidates the old release version without turning it into an unprotected plan', async t => {
+  const { request, store, runtime } = await setup(t, { status: 'attention', actionType: 'decide',
+    releaseCandidate: standaloneVersion, options: [{ id: 'use', title: '合并 main' }] });
+  await mutateMatter(store, { action: 'update', id: 'order', scope: '另一个需求', revision: 2 });
+  const card = matterControlView(runtime, await readProjectsMattersView(store)).matters[0];
+  assert.equal(card.releaseCandidate, undefined);
+  assert.equal(card.requiresReleaseConfirmation, true);
+  assert.equal((await request('answer', { optionId: 'use' })).status, 409);
+  assert.equal((await request('answer', { optionId: 'use', confirmedRelease: true, releaseCandidate: standaloneVersion })).status, 409);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM release_approvals').get().n, 0);
+});
+
+async function pendingRelease(t) {
+  const control = await setup(t, { status: 'attention', actionType: 'decide', projectId: 'p', scope: 'A',
+    targetMilestone: '提交待审 PR', releaseCandidate: standaloneVersion });
+  const { store, runtime } = control;
+  const settings = () => store.setting('projects-matters');
+  const { revision, value } = settings();
+  value.projects.push({ id: 'p', name: '网站', mode: 'sj', goal: 'A' });
+  store.save('projects-matters', revision, value);
+  return { ...control, revision: () => settings().revision,
+    change: fields => mutateMatter(store, { id: 'order', revision: settings().revision, action: 'update', ...fields }),
+    card: async () => matterControlView(runtime, await readProjectsMattersView(store)).matters[0] };
+}
+
+test('a standalone version survives status changes and batch rollback without implicit approval', async t => {
+  for (const path of ['active', 'blocked', 'pause', 'batch']) {
+    const { request, change, read, store, card } = await pendingRelease(t);
+    if (path === 'pause' || path === 'batch') assert.equal((await request('pause')).status, 200);
+    if (path === 'batch') {
+      await change({ action: 'batch_dispatch', ids: ['order'] });
+      assert.equal(read().status, 'active');
+      await change({ status: 'paused' });
+    } else await change({ status: path === 'pause' ? 'active' : path });
+    await change({ status: 'attention' });
+    const answer = { answer: '合并 main' };
+    assert.equal((await request('answer', answer)).status, 409, path);
+    assert.equal(store.findReleaseApproval(standaloneVersion), undefined);
+    assert.deepEqual((await card()).releaseCandidate, standaloneVersion);
+    assert.equal((await request('answer', { ...answer, confirmedRelease: true, releaseCandidate: standaloneVersion })).status, 200);
+    assert.equal(store.findReleaseApproval(standaloneVersion).action, 'merge');
+    assert.equal((await card()).releaseCandidate, undefined);
+  }
+});
+
+test('changing requirements in chat invalidates a standalone version, even after a status change', async t => {
+  const { request, read, store, card, change, binding } = await pendingRelease(t);
+  const directive = { op: 'upsert', matterId: 'order', scope: 'B', status: 'attention', actionType: 'decide' };
+  extractAndApplyMatterUpdate(store, { kind: 'user', conversationId: binding.conversationId, userText: '把范围改为 B',
+    contextTags: [{ kind: 'matter', id: 'matter:order', matterId: 'order' }],
+    turn: { assistant: ['```jarvis-matter', JSON.stringify(directive), '```'].join('\n') } });
+  assert.equal(read().scope, 'B');
+  assert.equal((await card()).releaseCandidate, undefined);
+  await change({ status: 'active' });
+  await change({ status: 'attention' });
+  assert.equal((await card()).requiresReleaseConfirmation, true);
+  assert.equal((await request('answer', { answer: '合并 main' })).status, 409);
+  assert.equal((await request('answer', { answer: '合并 main', confirmedRelease: true, releaseCandidate: standaloneVersion })).status, 409);
+  assert.equal(store.findReleaseApproval(standaloneVersion), undefined);
+});
+
+test('restoring a standalone version checks the project requirements from before deletion', async t => {
+  for (const goals of [[], ['B'], ['B', 'A']]) {
+    const { request, store, revision, change, card } = await pendingRelease(t);
+    const deleted = await change({ action: 'delete' });
+    for (const goal of goals) await mutateProject(store, { action: 'update', id: 'p', goal, revision: revision() });
+    await mutateTrash(store, { action: 'restore', trashId: deleted.trash[0].id, revision: revision() });
+    assert.equal((await card()).requiresReleaseConfirmation, true);
+    assert.equal((await request('answer', { answer: '合并 main' })).status, 409);
+    const result = await request('answer', { answer: '合并 main', confirmedRelease: true, releaseCandidate: standaloneVersion });
+    assert.equal(result.status, goals.length ? 409 : 200, goals.join(' -> '));
+    assert.equal(Boolean(store.findReleaseApproval(standaloneVersion)), goals.length === 0);
+  }
+});
+
+test('the PR number in an option title must agree with the verified version even when replyText omits it', async t => {
+  for (const replyText of ['同意', '合并 PR #43']) {
+    const { request, store } = await setup(t, { status: 'attention', actionType: 'decide', releaseCandidate: standaloneVersion,
+      options: [{ id: 'use', title: '合并 PR #99', replyText }] });
+    assert.equal((await request('answer', { optionId: 'use', confirmedRelease: true, releaseCandidate: standaloneVersion })).status, 409);
+    assert.equal(store.findReleaseApproval(standaloneVersion), undefined);
+  }
+});
+
+test('a neutral answer respects an explicit release requirement unless the question describes a completed release', async t => {
+  for (const [prompt, expected] of [['请确认', 409], ['已在生产上线，是否结束？', 200]]) {
+    const { request, info, calls } = await setup(t, { workRefs: [ref], activeWorkRef: ref, status: 'attention',
+      actionType: 'clarify', activeQuestionId: 'q', needAction: prompt, requiresReleaseConfirmation: true, options: [] });
+    info.question = { id: 'q', text: prompt };
+    assert.equal((await request('answer', { questionId: 'q', answer: '同意' })).status, expected);
+    assert.equal(calls.length, expected === 200 ? 1 : 0);
+  }
+});
+
+test('a verified approval can answer a live merge question even when the card only says please confirm', async t => {
+  const { card, request, store, info, calls } = await managedReleaseTicket(t);
+  const { releaseCandidate } = card();
+  const { value, revision } = store.setting('projects-matters');
+  info.question = { id: 'q', text: '请确认合并 PR #5' };
+  Object.assign(value.matters[0], { actionType: 'clarify', activeQuestionId: 'q', needAction: '请确认',
+    options: [{ id: 'ok', title: '同意' }] });
+  store.save('projects-matters', revision, value);
+  const result = await request('answer', { questionId: 'q', optionId: 'ok', confirmedRelease: true, releaseCandidate });
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(calls.length, 1);
+  assert.equal(store.findReleaseApproval(releaseCandidate).action, 'merge');
+});
+
+test('question options check the live release prompt without treating historical results as requests', async t => {
+  for (const [prompt, expected] of [['请确认合并 PR #43', 409], ['请确认发布到生产', 409], ['PR #43 已合并，是否结束？', 200]]) {
+    const { request, info, calls, runtime, store } = await setup(t, { workRefs: [ref], activeWorkRef: ref, status: 'attention',
+      actionType: 'clarify', activeQuestionId: 'q', needAction: '请确认', targetMilestone: expected === 200 ? '更新生产' : '提交待审 PR',
+      options: [{ id: 'ok', title: '同意' }] });
+    info.question = { id: 'q', text: prompt };
+    assert.ok(!matterControlView(runtime, await readProjectsMattersView(store)).matters[0].requiresReleaseConfirmation);
+    assert.equal((await request('answer', { questionId: 'q', optionId: 'ok' })).status, expected, prompt);
+    assert.equal(calls.length, expected === 200 ? 1 : 0);
+  }
+  const { card, request, store, info, calls } = await managedReleaseTicket(t);
+  const { releaseCandidate } = card();
+  const { value, revision } = store.setting('projects-matters');
+  info.question = { id: 'q', text: '请确认合并 PR #5' };
+  Object.assign(value.matters[0], { actionType: 'clarify', activeQuestionId: 'q', needAction: info.question.text,
+    options: [{ id: 'ok', title: '同意' }] });
+  store.save('projects-matters', revision, value);
+  const answer = { questionId: 'q', optionId: 'ok' };
+  assert.equal((await request('answer', answer)).status, 409);
+  assert.equal((await request('answer', { ...answer, confirmedRelease: true, releaseCandidate })).status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(store.findReleaseApproval(releaseCandidate).action, 'merge');
+});
+
+test('release candidates, explicit flags, existing work and resume still require confirmation', async t => {
+  const version = standaloneVersion;
+  for (const overrides of [
+    { workRefs: [ref], activeWorkRef: ref }, { workRefs: [ref] }, { releaseCandidate: version },
+    { releaseCandidates: [version, { ...version, prNumber: 44 }] }, { requiresReleaseConfirmation: true },
+    { options: [{ id: 'use', title: '采用', requiresReleaseConfirmation: true }] },
+    { status: 'paused', targetMilestone: '合并 main' },
+  ]) {
+    const { request, read, store, calls } = await setup(t, {
+      status: 'attention', actionType: 'decide', options: [{ id: 'use', title: '合并 main' }], ...overrides,
+    });
+    const res = overrides.status === 'paused' ? await request('resume') : await request('answer', { optionId: 'use' });
+    assert.equal(res.status, 409, JSON.stringify(overrides));
+    assert.equal(read().status, overrides.status || 'attention');
+    assert.equal(read().decisions.length, 0);
+    assert.deepEqual(calls, []);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM release_approvals').get().n, 0);
+  }
+});
+
+test('pausing before dispatch retains the exact pending release for confirmation on resume', async t => {
+  for (const targetMilestone of ['合并 main', '提交待审 PR']) {
+    const { request, store, runtime, read, calls } = await setup(t, {
+      status: 'attention', actionType: 'decide', targetMilestone, releaseCandidate: standaloneVersion,
+      options: [{ id: 'merge', title: '合并 main' }],
+    });
+    assert.equal((await request('pause')).status, 200);
+    const card = matterControlView(runtime, await readProjectsMattersView(store)).matters[0];
+    assert.deepEqual(card.releaseCandidate, standaloneVersion);
+    assert.equal((await request('resume')).status, 409);
+    const confirm = releaseCandidate => request('resume', { confirmedRelease: true, releaseCandidate });
+    assert.equal((await confirm({ ...standaloneVersion, prNumber: 99 })).status, 409);
+    assert.equal(read().status, 'paused');
+    assert.equal((await confirm(standaloneVersion)).status, 200);
+    assert.equal(read().status, 'active');
+    assert.equal(store.findReleaseApproval(standaloneVersion).action, 'merge');
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('resuming without work reports that dispatch is still pending', async t => {
+  const { request, read } = await setup(t, { status: 'paused' });
+  assert.equal((await request('resume')).status, 200);
+  assert.equal(read().shortSub, '已恢复，等待安排处理');
 });
 
 test('review advances only after explicit release approval and retains acceptance evidence until then', async t => {
@@ -3082,6 +3308,250 @@ test('non-release clarification answers succeed without releaseCandidate while e
   })).status, 409);
   assert.equal(prMismatch.calls.length, 0);
   assert.equal(prMismatch.store.db.prepare('SELECT count(*) AS n FROM release_approvals').get().n, 0);
+});
+
+async function unselectedHistory(t, status = 'active') {
+  const workRefs = [ref, 'JW-matter-2'];
+  const page = await setup(t, { status, activeWorkRef: null, workRefs });
+  const queries = [];
+  const states = new Map([[ref, 'completed'], [workRefs[1], 'stopped']]);
+  page.runtime.gateway.service().submissionHints = refs => refs.map(workRef => ({ workRef, status: states.get(workRef) }));
+  page.runtime.gateway.service().query = ({ workRef }) => {
+    queries.push(workRef);
+    return { workRef, status: states.get(workRef) };
+  };
+  return { ...page, workRefs, queries, states };
+}
+
+function submitDeployment(runtime, workRef) {
+  const ledger = runtime.externalOperationLedger;
+  const op = ledger.prepareOperation({ kind: 'prod_deploy', environment: 'production', workRef, orgId: 'root',
+    repoId: 'source-' + workRef, assignmentId: 'job-a', runId: 'local', targetRef: '42', executionEpoch: 1,
+    authorityRevision: 2, idempotencyKey: 'deploy-' + workRef, expectedBefore: { version: 'old' }, expectedAfter: { version: 'new' } });
+  return ledger.markSubmitted(op.operationId);
+}
+
+test('unselected history waits for external operations on every work before closing, deleting or pausing', async t => {
+  for (const [action, expected] of [['cancel', 'cancelled'], ['complete', 'done'], ['delete', undefined], ['pause', 'paused']]) {
+    const { request, runtime, read, store, workRefs, calls } = await unselectedHistory(t);
+    const ledger = runtime.externalOperationLedger;
+    const ops = workRefs.map(workRef => submitDeployment(runtime, workRef));
+    const submit = () => action === 'delete' ? request('cancel', { delete: true, revision: 2 }) : request(action, { revision: 2 });
+    const first = await submit();
+    assert.equal(first.control?.state, 'waiting', JSON.stringify(first));
+    assert.deepEqual((await submit()).control, first.control);
+    const observers = { inspectProductionDeployment: row => ({ operationId: row.operationId, snapshot: row.expectedAfter }) };
+    runtime.config = { systemManagement: { externalObservers: observers } };
+    for (const op of ops) {
+      assert.equal(read().status, 'active');
+      assert.equal(store.setting('projects-matters').revision, 2);
+      ledger.clearSending(op.operationId);
+      if (action === 'pause') await ledger.reconcileDeployOperation(op.operationId, { observers });
+      await recoverMatterControls(runtime);
+      assert.equal(ledger.getOperation(op.operationId).state, 'observed');
+    }
+    assert.equal(read()?.status, expected);
+    assert.equal(store.setting('projects-matters').revision, 3);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('an explicit stop target cannot hide a deployment on another ended work', async t => {
+  for (const action of ['cancel', 'complete']) {
+    const { request, runtime, read, workRefs, calls } = await unselectedHistory(t);
+    submitDeployment(runtime, workRefs[1]);
+    const result = await request(action, { workRef: ref });
+    assert.equal(result.control?.state, 'waiting', JSON.stringify(result));
+    assert.equal(read().status, 'active');
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('unselected history requires a current ticket snapshot and leaves remote writes untouched if unavailable', async t => {
+  for (const action of ['cancel', 'complete', 'pause']) {
+    const { request, runtime, read, workRefs } = await unselectedHistory(t);
+    const service = runtime.gateway.service();
+    delete service.submissionHints;
+    const op = action === 'pause' && submitDeployment(runtime, workRefs[1]);
+    const result = await request(action, op ? { mode: 'force', confirmedForce: true } : {});
+    assert.equal(result.status, 503, JSON.stringify(result));
+    assert.equal(read().status, 'active');
+    if (op) assert.equal(runtime.externalOperationLedger.getOperation(op.operationId).state, 'submitted');
+  }
+});
+
+test('unselected history force pause preserves remote uncertainty when resuming a different work', async t => {
+  const { request, runtime, workRefs, read, calls } = await unselectedHistory(t);
+  const op = submitDeployment(runtime, workRefs[1]);
+  assert.equal((await request('pause')).control.state, 'waiting');
+  const forced = await request('pause', { requestId: 'force-pause', mode: 'force', confirmedForce: true });
+  assert.equal(forced.control?.state, 'paused_unknown', JSON.stringify(forced));
+  assert.equal(runtime.externalOperationLedger.getOperation(op.operationId).state, 'unknown');
+  assert.match(read().shortSub, /外部结果待核实/);
+  runtime.gateway.service().query = () => ({ workRef: ref, status: 'completed', canSubmit: false });
+  const resume = await request('resume', { workRef: ref });
+  assert.equal(resume.status, 409);
+  assert.match(resume.error, /核实/);
+  assert.deepEqual(calls, []);
+  const ledger = runtime.externalOperationLedger;
+  ledger.clearSending(op.operationId);
+  await ledger.reconcileDeployOperation(op.operationId, {
+    observers: { inspectProductionDeployment: row => ({ operationId: row.operationId, snapshot: row.expectedAfter }) },
+  });
+  const refreshed = matterControlView(runtime, await runtime.projectsMatters()).matters[0];
+  assert.equal(refreshed.control.state, 'paused');
+  assert.match(refreshed.shortSub, /已核实远端结果/);
+});
+
+test('unselected history resumes the chosen work with an accurate progress message', async t => {
+  const { runtime, request, read, info } = await unselectedHistory(t, 'paused');
+  runtime.gateway.service().query = () => info;
+  const result = await request('resume', { workRef: ref });
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(read().activeWorkRef, ref);
+  assert.equal(read().shortSub, '已恢复推进，等待团队接续');
+});
+
+test('unselected history binds the chosen work when resume finds an unanswered question', async t => {
+  const { runtime, request, read, info, calls } = await unselectedHistory(t, 'paused');
+  info.question = { id: 'current-question', text: '请选择测试范围' };
+  runtime.gateway.service().query = () => info;
+  const resumed = await request('resume', { workRef: ref });
+  assert.equal(resumed.status, 200, JSON.stringify(resumed));
+  assert.equal(read().status, 'attention');
+  assert.equal(read().activeWorkRef, ref);
+  assert.equal(read().activeQuestionId, info.question.id);
+  assert.equal(calls.length, 0);
+  const answer = await request('answer', { questionId: info.question.id, answer: '覆盖全部页面' });
+  assert.equal(answer.status, 200, JSON.stringify(answer));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].origin.selectedWorkRef, ref);
+});
+
+test('unselected history rejects closing or pausing when the engine wakes a previously inspected ticket', async t => {
+  const { Engine } = await import('../lib/index.js');
+  const { GatewayService } = await import('../lib/jarvis-gateway.js');
+  const { TaskVisibility } = await import('./dsh/task-visibility.mjs');
+  for (const action of ['cancel', 'complete', 'pause']) for (const local of [true, false]) {
+    const { runtime, request, workRefs, binding, read } = await unselectedHistory(t);
+    const identity = { deploymentId: 'root', principalId: 'local-user' };
+    const dir = mkdtempSync(join(tmpdir(), 'sj-history-'));
+    const state = join(dir, 'instances', 'root', 'state');
+    mkdirSync(state, { recursive: true });
+    const core = new CoreStore(join(state, 'orchestrator.sqlite')), ledger = new GatewayLedger(join(state, 'jarvis-gateway.sqlite'), identity);
+    t.after(() => { ledger.close(); core.close(); rmSync(dir, { recursive: true, force: true }); });
+    const at = new Date().toISOString();
+    const engine = new Engine({ repo: core, now: () => at, policy: () => ({ version: 'v', revalidate: () => true }),
+      executor: { start: (ticket, assignment) => engine.assignmentStarted(ticket.id, assignment.id), deliver() {} } });
+    const service = new GatewayService(ledger, { available: () => true, ticket: id => core.tickets.get(id), related: () => [] }, identity);
+    const gateway = local ? service : {
+      work: workRef => ledger.work(workRef),
+      query: async input => service.query(input),
+    };
+    runtime.gateway.service = () => gateway;
+    if (!local) {
+      const system = { rootDir: dir, nodes: [{ id: 'root', name: '集团' }],
+        manager: { status: () => ({ instances: [{ instanceId: 'root', phase: 'running' }] }) } };
+      registerMatterControl(runtime, { tasks: new TaskVisibility({ runtime, system }), system });
+    }
+    for (const workRef of workRefs) {
+      const ticketId = 'ticket-' + workRef, triggerId = 'jarvis:' + workRef;
+      ledger.enqueue({ id: workRef, workRef, triggerId, threadId: ticketId, identity, hash: ticketId,
+        operation: 'new', receivedAt: at, summary: '确认订单', quote: '确认订单', references: [],
+        origin: { conversationId: binding.conversationId, source: 'user', userMessageId: workRef, text: '确认订单', at } });
+      ledger.settle(workRef, { commandId: workRef, payloadHash: ticketId, triggerId, outcome: 'applied', ticketId, at });
+      core.tickets.save({ id: ticketId, title: '订单', decisionId: 'decision', createdAt: at, updatedAt: at,
+        origin: { triggerId, triggerIds: [triggerId] }, inputs: [{ id: 'reply', kind: 'trigger', human: true, triggerId, at }],
+        undelivered: ['reply'], channels: [], assignments: [{ id: 'original', state: 'completed', createdAt: at }],
+        mandate: { basis: { via: 'listed' }, strength: 'explicit', scope: '订单', policyVersion: 'v',
+          actor: { source: 'jarvis', id: 'owner' } }, ended: { outcome: 'completed', at } });
+    }
+    const query = service.query.bind(service);
+    service.query = input => {
+      if (input.workRef === workRefs[1]) engine.tickets.wake('ticket-' + ref);
+      return query(input);
+    };
+    const result = await request(action);
+    assert.equal(core.tickets.get('ticket-' + ref).assignments.at(-1).state, 'running', JSON.stringify(result));
+    assert.equal(result.status, 409, JSON.stringify(result));
+    assert.match(result.error, action === 'pause' ? /请先选中/ : /还有其他工作在进行/);
+    assert.equal(read().status, 'active');
+  }
+});
+
+test('unselected history permits matter-only changes after every work ended, including replay and delete', async t => {
+  for (const [action, expected] of [['cancel', 'cancelled'], ['complete', 'done'], ['pause', 'paused'], ['delete', undefined]]) {
+    const { request, queries, workRefs, read, calls, store } = await unselectedHistory(t);
+    const submit = () => action === 'delete' ? request('cancel', { delete: true, revision: 2 }) : request(action, { revision: 2 });
+    const result = await submit();
+    assert.equal(result.status, 200, JSON.stringify(result));
+    assert.equal(result.control.state, action === 'pause' ? 'paused' : 'done');
+    assert.equal(result.control.workRef, undefined);
+    assert.equal(read()?.status, expected);
+    const saved = store.setting('projects-matters').value;
+    assert.deepEqual((action === 'delete' ? saved.trash[0].matter : read()).workRefs, workRefs);
+    assert.deepEqual((await submit()).control, result.control);
+    assert.equal(store.setting('projects-matters').revision, 3);
+    assert.deepEqual(queries.toSorted(), workRefs);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('unselected history blocks live work and still requires a target for resume, answer and review', async t => {
+  const { request, states, workRefs, store, calls, queries } = await unselectedHistory(t);
+  states.set(workRefs[1], 'running');
+  for (const [action, fields] of [['cancel', {}], ['complete', {}], ['cancel', { delete: true, requestId: 'delete-live' }], ['pause', {}]]) {
+    queries.length = 0;
+    const response = await request(action, fields);
+    assert.equal(response.status, 409);
+    assert.match(response.error, action === 'pause' ? /请先选中要操作的工作/ : /还有其他工作在进行/);
+    assert.deepEqual(queries.toSorted(), workRefs);
+  }
+  queries.length = 0;
+  for (const [action, fields] of [['resume', {}], ['answer', { answer: '同意' }], ['review', { decision: 'accept_done' }]]) {
+    const response = await request(action, fields);
+    assert.equal(response.status, 409);
+    assert.match(response.error, /请先选中要操作的工作/);
+  }
+  assert.deepEqual(queries, []);
+  assert.deepEqual(calls, []);
+  assert.equal(store.setting('projects-matters').revision, 2);
+});
+
+test('unselected history reopens only the matter without choosing or submitting to a work', async t => {
+  for (const state of ['completed', 'running']) {
+    const { request, states, workRefs, queries, read, calls } = await unselectedHistory(t, 'done');
+    states.set(ref, state);
+    const result = await request('reopen');
+    assert.equal(result.status, 200, JSON.stringify(result));
+    assert.equal(read().status, 'active');
+    assert.equal(read().activeWorkRef, null);
+    assert.deepEqual(read().workRefs, workRefs);
+    assert.deepEqual(queries, []);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('unselected history must remain authorized and current through the last inspection', async t => {
+  for (const [change, expected] of [['denied', 403], ['revoked', 403], ['owner', 403], ['revised', 409], ['unknown', 503]]) {
+    const { request, runtime, ctx, store, workRefs, read, calls, queries, states } = await unselectedHistory(t);
+    const service = runtime.gateway.service(), query = service.query;
+    if (change === 'denied') runtime.allowed = () => false;
+    if (change === 'unknown') states.set(workRefs[1], 'unknown');
+    service.query = async input => {
+      if (input.workRef === workRefs[1]) {
+        if (change === 'revoked') runtime.allowed = () => false;
+        if (change === 'owner') ctx.connection.admit = () => ({ peer: {} });
+        if (change === 'revised') await mutateMatter(store, { action: 'update', id: 'order', revision: 2, title: '已另行编辑' });
+      }
+      return query(input);
+    };
+    assert.equal((await request('cancel')).status, expected, change);
+    assert.equal(read().status, 'active');
+    assert.deepEqual(queries.toSorted(), change === 'denied' ? [] : workRefs);
+    if (change === 'revised') assert.equal(read().title, '已另行编辑');
+    assert.deepEqual(calls, []);
+  }
 });
 
 test('shared workRef keeps active conflicts on cancel/complete/pause while allowing sequential cleanup once the work has ended', async t => {

@@ -732,6 +732,11 @@
     return wrap;
   }
 
+  function openSheetAction(id, mode) {
+    pmBridge()?.openMatterAfterNav?.(id, mode);
+    if (location.hash) location.hash = '';
+  }
+
   function buildFocusRow(item, project, stateSnap) {
     const isSj = Boolean(project && project.mode !== 'external');
     const unmet = getUnmetDeps(item.depIds, stateSnap);
@@ -772,6 +777,12 @@
     } else if (unmet.length > 0) {
       pillClass = 'ph-pill-neutral';
       pillText = '等待前置事项';
+    } else {
+      const label = pmBridge()?.dispatchLabel?.(item);
+      if (label) {
+        pillClass = 'ph-pill-neutral';
+        pillText = label;
+      }
     }
     meta.append(el('span', `ph-pill ${pillClass}`, pillText));
 
@@ -789,6 +800,7 @@
       btn.disabled = isBusy();
       btn.addEventListener('click', async ev => {
         ev.stopPropagation();
+        if (pmBridge()?.needsResumeSelection?.(item)) return openSheetAction(item.id, 'resume');
         await runMutation('/api/projects-matters/matters', { action: 'resume', id: item.id }, '已恢复推进', item);
       });
       meta.append(btn, el('span', 'ph-chevron-hint', '›'));
@@ -2319,24 +2331,27 @@
             }
           });
           acts.append(passBtn);
-          const curIdx = MILESTONES.indexOf(item.targetMilestone || '方案设计');
-          const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
-          if (!isInquiry && nextMs) {
-            const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', `通过，进入「${nextMs}」`);
+          const advance = pmBridge().nextAdvanceMilestone(item);
+          if (advance?.nextMs) {
+            const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', advance.label);
             advBtn.type = 'button';
             advBtn.disabled = isBusy();
             advBtn.addEventListener('click', async () => {
-              await commitDrawerAction(() => pmBridge()?.acceptAdvanceOnMatter?.(item, nextMs));
+              await commitDrawerAction(() => pmBridge().acceptAdvanceOnMatter(item, advance.nextMs));
             });
             acts.append(advBtn);
           }
           const rejBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '退回修改');
           rejBtn.type = 'button';
+          const openRework = () => openSheetAction(item.id, 'rework');
           rejBtn.addEventListener('click', () => {
+            if (isDirty()) {
+              uiState.unsavedModal = { afterDiscard: openRework };
+              renderUnsavedModal();
+              return;
+            }
             closeDrawer();
-            location.hash = '';
-            pmBridge()?.openInMainChatWithTag?.(item, '退回修改：', { bindWork: Boolean(item.activeWorkRef) });
-            setTimeout(() => document.getElementById('input')?.focus(), 0);
+            openRework();
           });
           acts.append(rejBtn);
           box.append(acts);
@@ -2356,7 +2371,7 @@
           chatBtn.addEventListener('click', () => {
             closeDrawer();
             location.hash = '';
-            pmBridge()?.openInMainChatWithTag?.(item, '', { bindWork: Boolean(item.activeWorkRef) });
+            pmBridge()?.openInMainChatWithTag?.(item);
           });
           acts.append(chatBtn);
           box.append(acts);
@@ -2784,6 +2799,19 @@
       sdBtn.disabled = isBusy();
       sdBtn.addEventListener('click', () => applySave(true));
       rightActs.append(sdBtn);
+    } else if (pmBridge()?.isWaitingForDispatch?.(item)) {
+      const dispatchBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', '交给贾维斯安排');
+      dispatchBtn.type = 'button';
+      dispatchBtn.id = 'ph-dr-dispatch';
+      dispatchBtn.disabled = isBusy();
+      dispatchBtn.addEventListener('click', () => {
+        if (drawerHasEdits(draft)) {
+          showToast('请先保存修改，再交给贾维斯安排。');
+          return;
+        }
+        pmBridge().dispatchMatter(item);
+      });
+      rightActs.append(dispatchBtn);
     }
     const saveBtn = el('button', 'ph-btn ph-btn-sm ph-btn-primary', '保存修改');
     saveBtn.type = 'button';
@@ -3459,7 +3487,7 @@
       unsavedBackdropEl.replaceChildren();
       return;
     }
-    const targetHash = uiState.unsavedModal.targetHash;
+    const { targetHash, afterDiscard } = uiState.unsavedModal;
     unsavedBackdropEl.hidden = false;
     const modal = el('div', 'ph-modal');
     modal.setAttribute('role', 'dialog');
@@ -3483,7 +3511,8 @@
     discardBtn.id = 'ph-unsaved-discard';
     discardBtn.addEventListener('click', () => {
       discard();
-      location.hash = targetHash || '';
+      if (afterDiscard) afterDiscard();
+      else location.hash = targetHash || '';
     });
     foot.append(stayBtn, discardBtn);
     modal.append(head, body, foot);

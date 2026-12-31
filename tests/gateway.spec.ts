@@ -450,6 +450,8 @@ describe('Gateway commands and durable transport', () => {
     }) as ProcessRuntime
     const query = (workRefs: string[]) => runtime.gatewayRequest({ operation: 'workAvailability', workRefs })
     const { workRef } = receipt
+    const withStatus = () => runtime.gatewayRequest({ operation: 'workAvailability', workRefs: [workRef], includeStatus: true })
+    expect(await withStatus()).toEqual([{ workRef, canSubmit:false, status:'queued' }])
     expect(await query([workRef, 'JW-unknown'])).toEqual([{ workRef, canSubmit:false }, { workRef:'JW-unknown', canSubmit:false }])
     expect(h.submit).not.toHaveBeenCalled()
     await expect(query([])).rejects.toThrow()
@@ -459,14 +461,17 @@ describe('Gateway commands and durable transport', () => {
     const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
     h.advance(); await h.pump().tick()
     expect(await query([workRef])).toEqual([{ workRef, canSubmit:true }])
+    expect(await withStatus()).toEqual([{ workRef, canSubmit:true, status:'working' }])
     h.engine.assignmentStarted(ticketId, h.repo.tickets.get(ticketId)!.assignments[0]!.id)
     h.engine.report(ticketId, { state:'ready', summary:'Complete' })
     h.advance(); await h.pump().tick()
     expect(h.repo.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
     expect(await query([workRef])).toEqual([{ workRef, canSubmit:true }])
     expect(h.service().workAvailability([workRef]).get(workRef)).toEqual({ canSubmit:true })
+    expect(h.service().workAvailability([workRef], { includeStatus: true }).get(workRef)).toEqual({ canSubmit:true, status:'completed' })
     h.offline()
     expect(await query([workRef])).toEqual([{ workRef, canSubmit:false }])
+    expect(await withStatus()).toEqual([{ workRef, canSubmit:false, status:'unavailable' }])
     expect(target).not.toHaveBeenCalled()
     Object.assign(runtime, { stopping: true })
     await expect(query([workRef])).rejects.toThrow(/stopping/)
