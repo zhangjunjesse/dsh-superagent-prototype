@@ -610,7 +610,9 @@ export class DelegationExecutor {
     const original = !inherited && pull && workspaceProtocol
       ? this.store.triggers.get(ticket.origin.triggerId) : undefined
     const context = original?.source === 'jarvis' ? delegationSourceOf(original).userContext : undefined
-    const codeCoordinatesOnly = !!(workspaceOrigin || context?.tags?.some(item => item.kind === 'project' || item.kind === 'matter')
+    const codeCoordinatesOnly = !!(workspaceOrigin || context?.tags?.some(item =>
+      item.kind === 'project' || item.kind === 'matter' ||
+      item.kind === 'org' && !!item.id?.startsWith('org:') && item.id.slice(4).length > 0 && item.id.slice(4) !== 'root')
       || context?.requirements || context?.requirementsBatch?.length)
     if (codeCoordinatesOnly && !this.taskMaterials) throw new Error('无法核对交接的代码版本，请检查项目仓库。')
     if (((!inherited && !pull) || codeCoordinatesOnly) && this.taskMaterials) {

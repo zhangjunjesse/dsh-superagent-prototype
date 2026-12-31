@@ -203,6 +203,7 @@ const WorkspaceResult = z.object({ managed: z.boolean(), project: z.boolean().op
     baseSha: z.string(), headSha: z.string(), taskBaseSha: z.string().optional(),
     changedFileCount: z.number().int().nonnegative(), changedFiles: z.array(z.string()) }).optional(),
   repoScopes: z.array(RepoScope).optional(),
+  allowedProjectIds: z.array(z.string().min(1)).optional(),
   repositories: z.array(z.string().min(1)).optional(), workRef: z.string().min(1).optional(),
   taskBranches: z.array(z.string().min(1)).optional(), candidateId: z.string().uuid().optional(),
   taskBranchBindings: z.array(z.object({ repoId: z.string().min(1), repository: z.string().min(1).optional(),
@@ -322,14 +323,18 @@ export class OriginalProcess {
       originTriggerId = source.triggerId
       context = source.userContext
     } else return
-    const projectIds = new Set<string>(), matterIds = new Set<string>()
+    const projectIds = new Set<string>(), matterIds = new Set<string>(), orgIds = new Set<string>()
     for (const tag of context?.tags ?? []) {
       if (tag.kind === 'project' && tag.id?.startsWith('proj:')) projectIds.add(tag.id.slice(5))
       if (tag.kind === 'matter' && tag.id?.startsWith('matter:')) matterIds.add(tag.id.slice(7))
+      if (tag.kind === 'org' && tag.id?.startsWith('org:')) {
+        const id = tag.id.slice(4)
+        if (id && id !== 'root') orgIds.add(id)
+      }
     }
     if (context?.requirements) matterIds.add(context.requirements.matterId)
     for (const item of context?.requirementsBatch ?? []) matterIds.add(item.matterId)
-    return { originInstanceId, originTriggerId, workRef, projectIds: [...projectIds], matterIds: [...matterIds] }
+    return { originInstanceId, originTriggerId, workRef, projectIds: [...projectIds], matterIds: [...matterIds], orgIds: [...orgIds] }
   }
 
   /** Only the original command can supply the initial requirements. */
@@ -422,6 +427,7 @@ export class OriginalProcess {
     else if (repoRole === 'read-verify') {
       const qa = roles.has('sj-qa-verifier'), audit = roles.has('sj-quality-reviewer')
       if (qa !== audit) roleSkill = qa ? 'sj-qa-verifier' : 'sj-quality-reviewer'
+      else if (roles.has('sj-coordinator') && roles.size === 1) roleSkill = 'sj-coordinator'
     } else if (repoRole === 'branch-write' && roles.has('sj-developer')) roleSkill = 'sj-developer'
     else if (repoRole === 'release-merge' && roles.has('sj-release-ops')) roleSkill = 'sj-release-ops'
     else if (roles.has('sj-coordinator') && roles.size === 1) roleSkill = 'sj-coordinator'
@@ -638,7 +644,7 @@ export class OriginalProcess {
         if (!trigger || binding.triggerId !== trigger.id || binding.decisionId !== ticket.decisionId)
           throw new Error('工单关联的工作目录已变化，请重新核对。')
         const source = this.workspaceOrigin(ticket, trigger)
-        if (!source || !source.projectIds.length && !source.matterIds.length) return { managed: false }
+        if (!source || !source.projectIds.length && !source.matterIds.length && !source.orgIds.length) return { managed: false }
         const current = () => {
           signal.throwIfAborted()
           const live = store.tickets.get(ticket.id)
@@ -661,7 +667,10 @@ export class OriginalProcess {
         requested.add(assignment.id)
         const result = WorkspaceResult.parse(await wire.call('prepareTicketWorkspace', request, signal, 900_000))
         if (result.managed && result.repoScopes?.length && (source.workRef && source.workRef !== result.workRef ||
-            result.repoScopes.some(scope => !source.matterIds.length && !source.projectIds.includes(scope.projectId)) ||
+            !source.matterIds.length && !source.projectIds.length && source.orgIds.length > 0 && !result.allowedProjectIds ||
+            result.allowedProjectIds && result.repoScopes.some(scope => !result.allowedProjectIds!.includes(scope.projectId)) ||
+            !source.matterIds.length && (source.projectIds.length > 0 || !source.orgIds.length) &&
+              result.repoScopes.some(scope => !source.projectIds.includes(scope.projectId)) ||
             new Set(result.repoScopes.map(scope => scope.repoId)).size !== result.repoScopes.length))
           throw new Error('仓库信息与当前项目或任务不一致，请重新核对。')
         if (!result.managed) requested.delete(assignment.id)

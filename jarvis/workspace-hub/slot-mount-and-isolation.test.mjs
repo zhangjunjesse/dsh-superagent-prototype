@@ -1687,3 +1687,204 @@ test('GitHub collector shares one notifications read across three business proce
     try { await manager.close(); } finally { await runtime.close(); }
   }
 });
+
+test('ProjectRepositories auto-derives from defaultOrgId or unanimous children, preserves manual state, and guards startup sync', async t => {
+  const { PROJECTS_MATTERS_SETTING_ID } = await import('../projects-matters.mjs');
+  const { Store } = await import('../../lib/process-runtime.js');
+  const { runtime, root, request, csrf, save } = await authenticatedRegistry(t);
+  const setupOrg = (instanceId, parent, { slug, enabled = true, workerTools = ['read'] } = {}) => {
+    const stateDir = join(root, 'orgs', instanceId);
+    if (slug !== undefined) {
+      const store = new Store(join(stateDir, 'orchestrator.sqlite'));
+      const cli = join(stateDir, 'gh');
+      try {
+        const current = store.settings();
+        store.saveSettings({ ...current, sources: { ...current.sources, github: { enabled, config: { repository: slug, cli } } } });
+      } finally { store.close(); }
+      put(join(stateDir, 'process-instance.json'), JSON.stringify({ instanceId }));
+      if (enabled) put(join(stateDir, 'github-connection.json'), JSON.stringify({ status: 'connected', repository: slug, login: instanceId, cli }));
+    }
+    return { instanceId, parent, stateDir, workerTools };
+  };
+  const owners = [
+    setupOrg('root', null, { slug: 'example/root-repo', enabled: true, workerTools: ['read'] }),
+    setupOrg('lead', 'root', { slug: 'example/lead-repo', enabled: true, workerTools: ['read', 'write'] }),
+    setupOrg('reader', 'lead', { workerTools: ['read'] }),
+    setupOrg('locked', 'root', { workerTools: [] }),
+    setupOrg('parent-only', 'root', { slug: 'example/disabled-parent', enabled: false, workerTools: ['read'] }),
+    setupOrg('child-a', 'parent-only', { slug: 'example/unanimous-repo', enabled: true, workerTools: ['read'] }),
+    setupOrg('child-b', 'parent-only', { slug: 'example/unanimous-repo', enabled: true, workerTools: ['read', 'edit'] }),
+    setupOrg('child-off', 'parent-only', { slug: 'example/disabled-child', enabled: false, workerTools: ['read'] }),
+    setupOrg('grandchild', 'child-a', { slug: 'example/grandchild-ignored', enabled: true, workerTools: ['read'] }),
+    setupOrg('split-parent', 'root', { workerTools: ['read'] }),
+    setupOrg('split-a', 'split-parent', { slug: 'example/split-a', enabled: true }),
+    setupOrg('split-b', 'split-parent', { slug: 'example/split-b', enabled: true }),
+    setupOrg('cap-lead', 'root', { slug: 'example/cap-extra', enabled: true }),
+  ];
+  const projects = [
+    // Keep maxed/overflowing projects first to confirm validation failure never aborts later projects.
+    { id: 'p-manual-max', name: 'Max Manual', defaultOrgId: 'lead' },
+    { id: 'p-cap-overflow', name: 'Cap Overflow', defaultOrgId: 'cap-lead' },
+    { id: 'p-manual-one', name: 'One Manual', defaultOrgId: 'lead' },
+    { id: 'p-manual-default', name: 'Manual Default', defaultOrgId: 'lead' },
+    { id: 'p-ext', name: 'External', mode: 'external', defaultOrgId: 'lead' },
+    { id: 'p-direct', name: 'Direct Lead', defaultOrgId: 'lead' },
+    { id: 'p-child', name: 'Unanimous Child', defaultOrgId: 'parent-only' },
+    { id: 'p-split', name: 'Split Children', defaultOrgId: 'split-parent' },
+    { id: 'p-root', name: 'Root Default', defaultOrgId: 'root' },
+    { id: 'p-null', name: 'Null Default', defaultOrgId: null },
+  ];
+  const current = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
+  runtime.store.save(PROJECTS_MATTERS_SETTING_ID, current.revision, { ...current.value, projects });
+  for (let i = 0; i < 8; ++i) {
+    runtime.repoRegistry.upsertProjectRepository({ repoId: 'manual-max-' + i, projectId: 'p-manual-max',
+      alias: 'manual-' + i, slug: 'example/manual-' + i });
+  }
+  runtime.repoRegistry.upsertProjectRepository({ repoId: 'manual-one', projectId: 'p-manual-one',
+    alias: 'custom', slug: 'example/manual-only' });
+  // Pre-seed 8 manual repos + 1 stamped valid repo so desired overflows 8-repo cap and validateSelection preserves existing rows.
+  for (let i = 0; i < 8; ++i) {
+    runtime.repoRegistry.upsertProjectRepository({ repoId: 'manual-cap-' + i, projectId: 'p-cap-overflow',
+      alias: 'mcap-' + i, slug: 'example/mcap-' + i });
+  }
+  const overflowKey = runtime.workspaceHub.repositories.key('repository', 'overflow-stamped');
+  const overflowRepo = runtime.repoRegistry.upsertProjectRepository({ repoId: 'overflow-stamped', projectId: 'p-cap-overflow',
+    alias: 'existing', slug: 'example/ok', defaultBranch: 'main' });
+  runtime.workspaceHub.repositories.remember(overflowKey, overflowRepo.updatedAt);
+
+  await runtime.syncRepoRegistry(owners);
+
+  assert.equal(runtime.repoRegistry.listProjectRepositories('p-cap-overflow').length, 9);
+  assert.ok(runtime.repoRegistry.listProjectRepositories('p-cap-overflow').some(r => r.repoId === 'overflow-stamped'));
+
+  const directRepos = runtime.repoRegistry.listProjectRepositories('p-direct');
+  assert.equal(directRepos.length, 1);
+  const [directRepo] = directRepos;
+  assert.equal(directRepo.alias, 'main');
+  assert.equal(directRepo.slug, 'example/lead-repo');
+  assert.equal(directRepo.remoteUrl, 'https://github.com/example/lead-repo.git');
+  assert.equal(directRepo.localCheckoutPath, null);
+  assert.equal(directRepo.isDefault, true);
+  assert.equal(directRepo.defaultBranch, 'main');
+  assert.equal(directRepo.defaultBranchSource, 'guessed');
+  assert.equal(runtime.repoRegistry.getOrgRepoPolicy('lead', 'p-direct')?.repoAccessRole, 'branch-write');
+  assert.equal(runtime.repoRegistry.getOrgRepoPolicy('reader', 'p-direct')?.repoAccessRole, 'read-verify');
+  assert.equal(runtime.repoRegistry.getOrgRepoPolicy('locked', 'p-direct')?.repoAccessRole, 'none');
+
+  const childRepos = runtime.repoRegistry.listProjectRepositories('p-child');
+  assert.equal(childRepos.length, 1);
+  const [childRepo] = childRepos;
+  assert.equal(childRepo.slug, 'example/unanimous-repo');
+  assert.equal(childRepo.alias, 'main');
+  assert.equal(childRepo.isDefault, true);
+
+  for (const emptyId of ['p-split', 'p-root', 'p-null', 'p-ext']) {
+    assert.deepEqual(runtime.repoRegistry.listProjectRepositories(emptyId), [], emptyId);
+  }
+  assert.deepEqual(runtime.repoRegistry.listProjectRepositories('p-manual-one').map(r => r.slug), ['example/manual-only']);
+  assert.equal(runtime.repoRegistry.listProjectRepositories('p-manual-max').length, 8);
+
+  // Manual default on a project with a stamped auto-derived repo stays default across syncOwners() without updatedAt churn.
+  const [autoForManualDefault] = runtime.repoRegistry.listProjectRepositories('p-manual-default');
+  assert.equal(autoForManualDefault.isDefault, true);
+  const customDefaultRes = await save({ repoId: 'custom-default', projectId: 'p-manual-default', alias: 'custom',
+    slug: 'example/custom-default', isDefault: true });
+  assert.equal(customDefaultRes.status, 200, JSON.stringify(customDefaultRes.body));
+  const customDefaultBefore = runtime.repoRegistry.getProjectRepository('custom-default');
+  assert.equal(customDefaultBefore.isDefault, true);
+  const stampedNonDefaultBefore = runtime.repoRegistry.getProjectRepository(autoForManualDefault.repoId);
+  assert.equal(stampedNonDefaultBefore.isDefault, false);
+
+  const initialUpdated = directRepo.updatedAt;
+  await delay(5);
+  await runtime.syncRepoRegistry(owners);
+  assert.equal(runtime.repoRegistry.listProjectRepositories('p-direct')[0].updatedAt, initialUpdated);
+  assert.equal(runtime.repoRegistry.getProjectRepository('custom-default').isDefault, true);
+  assert.equal(runtime.repoRegistry.getProjectRepository('custom-default').updatedAt, customDefaultBefore.updatedAt);
+  assert.equal(runtime.repoRegistry.getProjectRepository(autoForManualDefault.repoId).isDefault, false);
+  assert.equal(runtime.repoRegistry.getProjectRepository(autoForManualDefault.repoId).updatedAt, stampedNonDefaultBefore.updatedAt);
+
+  const hub = runtime.workspaceHub;
+  hub.repositories.ownersSynced = false;
+  await delay(5);
+  hub.repositories.syncProject('p-direct', null, projects.find(p => p.id === 'p-direct'));
+  const afterPreSync = runtime.repoRegistry.listProjectRepositories('p-direct');
+  assert.equal(afterPreSync.length, 1);
+  assert.equal(afterPreSync[0].updatedAt, initialUpdated);
+  await runtime.syncRepoRegistry(owners);
+
+  // Manual DELETE (stamp === 0) suppresses re-creation AND skips outbound discover().
+  const discoverSpy = t.mock.method(hub.repositories, 'discover');
+  const deletedChild = await request('DELETE', { projectRepository: { repoId: childRepo.repoId } }, { csrf });
+  assert.equal(deletedChild.status, 200, JSON.stringify(deletedChild.body));
+  assert.equal(hub.repositories.stamp(hub.repositories.key('repository', childRepo.repoId)), 0);
+  discoverSpy.mock.resetCalls();
+  await runtime.syncRepoRegistry(owners);
+  assert.deepEqual(runtime.repoRegistry.listProjectRepositories('p-child'), []);
+  assert.equal(discoverSpy.mock.calls.some(call => call.arguments[1] === childRepo.slug), false);
+  discoverSpy.mock.restore();
+
+  // Replacing an auto-derived repo via DELETE + POST new repoId keeps manual override across syncOwners().
+  assert.equal((await request('DELETE', { projectRepository: { repoId: directRepo.repoId } }, { csrf })).status, 200);
+  const replaced = await save({ repoId: 'direct-override', projectId: 'p-direct', alias: 'main', slug: 'example/manual-override' });
+  assert.equal(replaced.status, 200, JSON.stringify(replaced.body));
+  const branchUpdated = await save({ repoId: 'direct-override', projectId: 'p-direct', alias: 'main',
+    slug: 'example/manual-override', defaultBranch: 'develop' });
+  assert.equal(branchUpdated.status, 200, JSON.stringify(branchUpdated.body));
+  await runtime.syncRepoRegistry(owners);
+  const finalDirect = runtime.repoRegistry.listProjectRepositories('p-direct');
+  assert.equal(finalDirect.length, 1);
+  assert.equal(finalDirect[0].slug, 'example/manual-override');
+  assert.equal(finalDirect[0].defaultBranch, 'develop');
+});
+
+test('migrateCordisPatch strips shipped, symlinked, normalized and release-snapshotted sj-roles while preserving user skill dirs, and organizationSkillConfig gates role skills', async t => {
+  const { resolve } = await import('node:path');
+  const root = temporary(t);
+  const workspace = join(root, 'org-workspace'), skillDirectory = join(root, 'org-skills');
+  const userCustom = join(root, 'user-custom-skills');
+  const unrelatedReleases = '/tmp/self-update/releases/custom/skills/sj-roles';
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(skillDirectory, { recursive: true });
+  mkdirSync(userCustom, { recursive: true });
+
+  const shippedRoles = resolve('skills/sj-roles');
+  assert.equal(existsSync(shippedRoles), true);
+  const dotSegmentRoles = shippedRoles.replace('/skills/sj-roles', '/jarvis/../skills/sj-roles');
+  const symlinkedRoles = join(root, 'linked-sj-roles');
+  symlinkSync(shippedRoles, symlinkedRoles, 'dir');
+  // Symlink named .../skills/sj-roles pointing to an unrelated package subdir (not ending in /skills/sj-roles) must NOT be stripped.
+  const userPkgSubdirSymlink = join(root, 'custom/skills/sj-roles');
+  mkdirSync(join(root, 'custom/skills'), { recursive: true });
+  symlinkSync(resolve('docs'), userPkgSubdirSymlink, 'dir');
+  const snapshottedRoles = '/tmp/jarvis/self-update/releases/rel-1798656291246-a042bc2e9abd-3ae70ca0/snapshot/skills/sj-roles';
+  const legacyRolesWin = 'C:\\jarvis\\self-update\\releases\\rel-1\\snapshot\\skills\\sj-roles\\';
+  const rawPatch = [{
+    config: {
+      id: 'dsh-superagent-worker',
+      plugins: [
+        { id: 'skill-filesystem', config: { customSkillDirs: [
+          shippedRoles, dotSegmentRoles, symlinkedRoles, snapshottedRoles, legacyRolesWin, userCustom, unrelatedReleases, userPkgSubdirSymlink,
+        ] } },
+        { id: 'agent-instructions', config: { maxBytes: 65536 } },
+      ],
+    },
+  }];
+  const migrated = migrateCordisPatch(rawPatch);
+  const dirs = migrated[0].config.plugins[0].config.customSkillDirs;
+  for (const removed of [shippedRoles, dotSegmentRoles, symlinkedRoles, snapshottedRoles, legacyRolesWin]) {
+    assert.equal(dirs.includes(removed), false, removed);
+  }
+  assert.equal(dirs.includes(userCustom), true);
+  assert.equal(dirs.includes(unrelatedReleases), true);
+  assert.equal(dirs.includes(userPkgSubdirSymlink), true);
+  assert.deepEqual(migrateCordisPatch(migrated), migrated);
+
+  const defaultConfig = organizationSkillConfig({ workspace, skillDirectory, customSkillDirs: [userCustom] });
+  assert.equal(defaultConfig.customSkillDirs.includes(shippedRoles), false);
+  assert.equal(defaultConfig.customSkillDirs.includes(userCustom), true);
+
+  const catalogConfig = organizationSkillConfig({ workspace, skillDirectory, customSkillDirs: [userCustom], includeRoleSkills: true });
+  assert.equal(catalogConfig.customSkillDirs.includes(shippedRoles), true);
+  assert.equal(catalogConfig.customSkillDirs.includes(userCustom), true);
+});

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { resolve, join, dirname } from 'node:path';
+import { resolve, join, dirname, posix } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,8 +16,32 @@ const foregroundMs = 60000, maxForegroundMs = 600000;
 // A preset is shared by every organization. Only common, explicitly configured
 // roots belong here. NativeHost registers the organization roots on each Agent.
 export function migrateCordisPatch(entries, installedStandard) {
+  const normalizeSkillDir = dir => {
+    if (typeof dir !== 'string' || !dir) return '';
+    const slashed = dir.replaceAll('\\', '/').replace(/^[A-Za-z]:\//, match => match.toLowerCase());
+    return posix.normalize(slashed).replace(/\/+$/, '');
+  };
+  const realNorm = path => {
+    const norm = normalizeSkillDir(path);
+    if (!norm) return '';
+    try { return normalizeSkillDir(realpathSync.native(path)); } catch { return norm; }
+  };
+  const packageRoot = normalizeSkillDir(resolve(dirname(fileURLToPath(import.meta.url)), '../..'));
+  const packageRootReal = realNorm(resolve(dirname(fileURLToPath(import.meta.url)), '../..'));
   const roles = fileURLToPath(new URL('../../skills/sj-roles', import.meta.url));
-  const common = [existsSync(roles) && roles, process.env.DSH_BUNDLED_SKILL_DIR].filter(Boolean);
+  const rolesNorm = normalizeSkillDir(roles);
+  const rolesReal = realNorm(roles);
+  const common = [process.env.DSH_BUNDLED_SKILL_DIR].filter(Boolean);
+  const isShippedRoleDir = dir => {
+    const norm = normalizeSkillDir(dir);
+    if (!norm) return false;
+    const resolved = realNorm(dir);
+    if (norm === rolesNorm || resolved === rolesReal) return true;
+    const underPkg = path => path.startsWith(packageRoot + '/') || path.startsWith(packageRootReal + '/');
+    const releaseSnap = path => /\/self-update\/releases\/rel-[A-Za-z0-9._-]+\/snapshot\/skills\/sj-roles$/i.test(path);
+    const matches = path => path.endsWith('/skills/sj-roles') && (underPkg(path) || releaseSnap(path));
+    return matches(norm) || matches(resolved);
+  };
   const presets = entries.flatMap(row => row.insert ?? [row]);
   const standard = presets.find(row => row.id === 'preset-standard' && row.config?.id === 'standard') ?? installedStandard;
   let addChild = false;
@@ -27,7 +51,7 @@ export function migrateCordisPatch(entries, installedStandard) {
       if (Array.isArray(row.config) && (row.group || name === 'cordis:group'))
         return { ...row, config: plugins(row.config, preset) };
       if (name === '@deepseek-ai/dsh-skill-filesystem') {
-        const customSkillDirs = [...new Set([...(row.config?.customSkillDirs ?? []), ...common])];
+        const customSkillDirs = [...new Set([...(row.config?.customSkillDirs ?? []).filter(dir => !isShippedRoleDir(dir)), ...common])];
         return { ...row, config: { ...row.config, includeDefaultRoots: false, customSkillDirs } };
       }
       if (name === '@deepseek-ai/dsh-agent-instructions') {
