@@ -1674,6 +1674,7 @@ export class JarvisRuntime {
       // Preserve an explicit stop/timeout label while recovering canonical text.
       const explicitTimeout = turn.status === 'interrupted' && turn.error === '回复超时，已停止';
       Object.assign(turn, { assistant: projection.text }, turn.status === 'interrupted' && !explicitTimeout ? resultOf(projection.reason) : {});
+      setTurnThinking(turn, projection.thinking);
       applyMatterToTurn(this.store, turn, { onlyIfUnlinked: true });
       this.store.updateTurn(turn);
     }
@@ -1830,7 +1831,7 @@ export class JarvisRuntime {
         timedOut = true;
         try { cancel(); } catch { /* Only actual idle can release the session. */ }
       };
-      let lastSaved = 0, latestStart, nativeTurn;
+      let lastSaved = 0, latestStart, nativeTurn, needThinkingSeparator = false;
       const progress = () => {
         if (nativeTurn === undefined || !watching || operationSignal.aborted || this.active !== active || lease && this.lease !== lease) return;
         clearTimeout(idleTimer);
@@ -1841,6 +1842,16 @@ export class JarvisRuntime {
         if (this.active !== active || lease && this.lease !== lease) return;
         if (!currentInputSource(agent, turn.requestId).user) return;
         if (frame.type === 'start' || frame.type === 'end' || frame.type === 'chunk' && isTokenDelta(frame.chunk)) progress();
+        if (frame.type === 'chunk' && frame.chunk.type === 'block-start' && frame.chunk.blockType === 'reasoning' && turn.thinking) {
+          needThinkingSeparator = true;
+        }
+        if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta' && typeof frame.chunk.text === 'string' && frame.chunk.text) {
+          const chunkText = (needThinkingSeparator && turn.thinking ? '\n\n' : '') + frame.chunk.text;
+          needThinkingSeparator = false;
+          turn.thinking = (turn.thinking || '') + chunkText;
+          if (config.stream) emit({ type: 'thinking-delta', text: chunkText });
+          if (Date.now() - lastSaved > 250) { this.store.updateTurn(turn); lastSaved = Date.now(); }
+        }
         if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
           turn.assistant += frame.chunk.text;
           if (config.stream) emit({ type: 'delta', text: frame.chunk.text });
@@ -1848,8 +1859,15 @@ export class JarvisRuntime {
         }
         if (frame.type === 'end') {
           // Failed provider attempts must not leak into the accepted answer.
-          turn.assistant = project(turn, agent.session.snapshotEvents())?.text || '';
-          if (config.stream) emit({ type: 'replace', text: turn.assistant });
+          const projected = project(turn, agent.session.snapshotEvents());
+          const previousThinking = turn.thinking || '';
+          turn.assistant = projected?.text || '';
+          const nextThinking = projected?.thinking || '';
+          setTurnThinking(turn, nextThinking);
+          needThinkingSeparator = Boolean(nextThinking);
+          if (config.stream) {
+            emit({ type: 'replace', text: turn.assistant, ...(nextThinking || previousThinking ? { thinking: nextThinking } : {}) });
+          }
         }
       }));
       unsub.push(this.ctx.on('session/event', (session, event) => {
@@ -1902,6 +1920,7 @@ export class JarvisRuntime {
       }
       const projection = project(turn, agent.session.snapshotEvents());
       turn.assistant = projection?.text || '';
+      setTurnThinking(turn, projection?.thinking || '');
       Object.assign(turn, resultOf(projection?.reason));
     } catch (error) {
       if (!stored) throw error;
@@ -1912,6 +1931,7 @@ export class JarvisRuntime {
         if (stored) {
           if (timedOut) Object.assign(turn, { status: 'interrupted', error: '回复超时，已停止' });
           else if (stopped) Object.assign(turn, { status: 'stopped', error: '已停止生成' });
+          setTurnThinking(turn, turn.thinking);
           showForegroundQuestions(turn);
           applyMatterToTurn(this.store, turn);
           this.store.updateTurn(turn);
@@ -2024,6 +2044,11 @@ export class JarvisRuntime {
   }
 }
 
+function setTurnThinking(turn, text) {
+  if (typeof text === 'string' && text.trim()) turn.thinking = text;
+  else delete turn.thinking;
+}
+
 function project(turn, events) {
   const matching = events.filter(event => event.seq >= turn.dshStartSeq);
   const accepted = matching.find(event => event.type === 'user/message' && event.surfaceOp?.op !== 'replace' && event.data.source?.rpcId === turn.requestId);
@@ -2031,8 +2056,10 @@ function project(turn, events) {
   const start = [...matching].reverse().find(event => event.type === 'turn/start' && event.seq < accepted.seq);
   if (!start) return null;
   const own = matching.filter(event => event.data.turn === start.data.turn);
-  return { text: own.filter(event => event.type === 'assistant/message').flatMap(event => event.data.message.content).filter(block => block.type === 'text').map(block => block.text).join('\n\n'),
-    reason: own.find(event => event.type === 'turn/end')?.data.reason };
+  const blocks = own.filter(event => event.type === 'assistant/message').flatMap(event => event.data.message.content);
+  const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('\n\n');
+  const thinking = blocks.filter(block => block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim()).map(block => block.text).join('\n\n');
+  return { text, thinking, reason: own.find(event => event.type === 'turn/end')?.data.reason };
 }
 
 function resultOf(reason) {

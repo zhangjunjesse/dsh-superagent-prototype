@@ -74,19 +74,26 @@ async function readCompletion(body) {
   }
   return parseChunk(Buffer.concat(chunks).toString('utf8'));
 }
-export async function generate({ config, apiKey, body, signal, onDelta, fetcher = fetch }) {
+export async function generate({ config, apiKey, body, signal, onDelta, onThinking, fetcher = fetch }) {
   const response = await openResponse(config, apiKey, body, signal, fetcher);
-  let text = '', finish = null, done = false;
+  let text = '', thinking = '', finish = null, done = false;
   const append = delta => {
     if (typeof delta !== 'string' || !delta) return;
     text += delta;
     if (text.length > 1000000) throw new UserError('回复超出长度限制', 502);
     onDelta(delta);
   };
+  const appendThinking = delta => {
+    if (typeof delta !== 'string' || !delta) return;
+    thinking += delta;
+    if (thinking.length > 1000000) throw new UserError('思考过程超出长度限制', 502);
+    onThinking?.(delta);
+  };
   if (!config.stream) {
     const value = await readCompletion(response.body);
     if (value.error) throw new UserError('模型服务拒绝了当前请求', 502);
     const choice = value.choices?.[0];
+    appendThinking(choice?.message?.reasoning_content || choice?.message?.reasoning);
     append(choice?.message?.content || choice?.message?.refusal);
     finish = choice?.finish_reason;
     done = true;
@@ -97,6 +104,7 @@ export async function generate({ config, apiKey, body, signal, onDelta, fetcher 
       const value = parseChunk(data);
       if (value.error) throw new UserError('模型回复中断，请检查服务状态后重试', 502);
       const choice = value.choices?.[0];
+      appendThinking(choice?.delta?.reasoning_content || choice?.delta?.reasoning);
       append(choice?.delta?.content || choice?.delta?.refusal);
       if (choice?.finish_reason) finish = choice.finish_reason;
     }

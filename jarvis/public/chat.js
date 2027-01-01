@@ -16,6 +16,9 @@
   const dismissedReplyContexts = new Set();
   const outbox = new Map(), outboxKey = 'jarvis.chat.outbox:' + location.pathname;
   const nodes = new Map();
+  const thinkingViews = new Map(), thinkingSyncedOpen = new WeakMap();
+  let leftConversation = Boolean(location.hash && location.hash !== '#');
+  let panelWasHidden = Boolean(window.frameElement?.hidden);
   const taskCards = new Map(), taskItems = new Map(), taskErrors = new Map(), taskDetails = new Map(), taskDetailRequests = new Map();
   const artifactDrawers = new Map();
   let artifactPreview = null;
@@ -42,6 +45,13 @@
   const nextFrame = window.requestAnimationFrame?.bind(window) ?? (callback => setTimeout(callback, 0));
   const cancelFrame = window.cancelAnimationFrame?.bind(window) ?? clearTimeout;
   const messageSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+    if (window.frameElement) {
+      if (window.frameElement.hidden) panelWasHidden = true;
+      else if (panelWasHidden) {
+        panelWasHidden = false;
+        collapseSettledThinking();
+      }
+    }
     // A scroll on reveal can arrive before the observer reports the new height.
     if (!thread.clientHeight) reading.restoring = true;
     else scheduleReading();
@@ -420,6 +430,7 @@
     taskEpoch++; clearTimeout(taskTimer); taskTimer = null; taskRequest = null; taskRequestedRefs = '';
     taskBinding = binding; taskItems.clear(); taskErrors.clear(); taskDetails.clear(); taskDetailRequests.clear();
     taskRecords.clear(); taskRecordRequests.clear(); taskRecordsRead.clear(); artifactDrawers.clear();
+    thinkingViews.clear();
   }
   function syncTaskContext(state) {
     if (typeof state.tasksAvailable === 'boolean') { tasksAvailable = state.tasksAvailable; jarvis.state.tasksAvailable = tasksAvailable; }
@@ -2043,6 +2054,123 @@
     if (state.panel) node.body.append(state.panel);
   }
 
+  const hasThinking = turn => typeof turn?.thinking === 'string' && turn.thinking.trim().length > 0;
+  function thinkingDisplayText(turn) {
+    if (!hasThinking(turn)) return '';
+    return turn.status === 'streaming' ? turn.thinking.replace(/^\n+/, '') : turn.thinking.trim();
+  }
+  function thinkingStateFor(turn) {
+    const streaming = turn.status === 'streaming';
+    let view = thinkingViews.get(turn.id);
+    if (!view) {
+      view = { open: streaming, userToggled: false, lastStatus: turn.status || 'complete' };
+      thinkingViews.set(turn.id, view);
+      return view;
+    }
+    if (view.lastStatus === 'streaming' && !streaming) {
+      view.open = false;
+      view.userToggled = false;
+      view.lastStatus = turn.status || 'complete';
+    } else if (view.lastStatus !== 'streaming' && streaming) {
+      view.open = true;
+      view.userToggled = false;
+      view.lastStatus = 'streaming';
+    } else {
+      view.lastStatus = turn.status || 'complete';
+    }
+    return view;
+  }
+  function createThinkingElement(turnId) {
+    const epoch = taskEpoch;
+    const details = document.createElement('details');
+    details.className = 'chat-thinking';
+    details.dataset.turnId = turnId;
+    const summary = document.createElement('summary');
+    summary.className = 'chat-thinking-summary';
+    const indicator = document.createElement('span');
+    indicator.className = 'chat-thinking-indicator';
+    indicator.setAttribute('aria-hidden', 'true');
+    const label = document.createElement('span');
+    label.className = 'chat-thinking-label';
+    summary.append(indicator, label);
+    const body = document.createElement('div');
+    body.className = 'chat-thinking-body';
+    const text = document.createElement('div');
+    text.className = 'chat-thinking-text';
+    body.append(text);
+    details.append(summary, body);
+    details.addEventListener('toggle', () => {
+      if (epoch !== taskEpoch || !details.isConnected) return;
+      if (details.open === thinkingSyncedOpen.get(details)) return;
+      thinkingSyncedOpen.set(details, details.open);
+      const turn = turns.find(item => item.id === turnId);
+      const view = thinkingViews.get(turnId) || { open: details.open, userToggled: true, lastStatus: turn?.status || 'complete' };
+      view.open = details.open;
+      view.userToggled = true;
+      thinkingViews.set(turnId, view);
+      if (details.open && turn?.status !== 'streaming') body.scrollTop = 0;
+    });
+    return details;
+  }
+  function syncThinkingNode(node, turn) {
+    const content = thinkingDisplayText(turn);
+    if (!content) {
+      if (node.thinking) {
+        node.thinking.remove();
+        node.thinking = null;
+      }
+      if (turn.status !== 'streaming' || thinkingViews.get(turn.id)?.lastStatus !== 'streaming') {
+        thinkingViews.delete(turn.id);
+      }
+      return false;
+    }
+    let details = node.thinking;
+    if (details && thinkingSyncedOpen.has(details) && details.open !== thinkingSyncedOpen.get(details)) {
+      const prior = thinkingViews.get(turn.id);
+      if (prior) {
+        prior.open = details.open;
+        prior.userToggled = true;
+      }
+      thinkingSyncedOpen.set(details, details.open);
+    }
+    const view = thinkingStateFor(turn);
+    const streaming = turn.status === 'streaming';
+    const activelyThinking = streaming && !stripMatterFence(turn.assistant || '').trim();
+    if (!details) {
+      details = createThinkingElement(turn.id);
+      node.thinking = details;
+      node.bubble.insertBefore(details, node.content);
+    } else if (details.parentElement !== node.bubble) {
+      node.bubble.insertBefore(details, node.content);
+    }
+    details.dataset.thinkingState = streaming ? (activelyThinking ? 'streaming' : 'answering') : 'done';
+    const label = details.querySelector('.chat-thinking-label');
+    const nextLabel = activelyThinking ? '正在思考…' : '思考过程';
+    if (label.textContent !== nextLabel) label.textContent = nextLabel;
+    const body = details.querySelector('.chat-thinking-body');
+    const textEl = details.querySelector('.chat-thinking-text');
+    const wasNearBottom = streaming && (body.scrollHeight - body.clientHeight - body.scrollTop <= 24);
+    const changed = textEl.textContent !== content;
+    if (changed) textEl.textContent = content;
+    thinkingSyncedOpen.set(details, view.open);
+    if (details.open !== view.open) details.open = view.open;
+    if (changed && streaming && view.open && wasNearBottom) body.scrollTop = body.scrollHeight;
+    return changed;
+  }
+  function collapseSettledThinking() {
+    for (const [id, view] of thinkingViews) {
+      const turn = turns.find(item => item.id === id);
+      if (turn?.status === 'streaming' || view.lastStatus === 'streaming') continue;
+      view.open = false;
+      view.userToggled = false;
+      const details = nodes.get(id)?.thinking;
+      if (details) {
+        thinkingSyncedOpen.set(details, false);
+        if (details.open) details.open = false;
+      }
+    }
+  }
+
   function message(role, text, previousContent, onActions) {
     const article = document.createElement('article');
     article.className = `message ${role}`;
@@ -2061,7 +2189,7 @@
     author.textContent = role === 'jarvis' ? assistantIdentity.name : '你';
     meta.append(author); body.append(bubble, meta); article.append(avatar, body);
     thread.append(article);
-    return { article, body, content, meta };
+    return { article, body, bubble, content, meta, thinking: null };
   }
   function statusLabel(turn) {
     if (turn.status === 'streaming') return '正在回复…';
@@ -2563,6 +2691,7 @@
         key: active.tagName === 'SUMMARY' ? 'summary' : active.tagName === 'A' ? 'link:' + active.getAttribute('href') + ':' + active.textContent : null,
       };
     })();
+    const thinkingFocus = document.activeElement?.closest?.('.chat-thinking-summary')?.closest?.('.chat-thinking')?.dataset.turnId || null;
     for (const cards of taskCards.values()) for (const { element } of cards) {
       if (element.dataset.epoch !== String(taskEpoch)) continue;
       const view = readCardView(element);
@@ -2605,9 +2734,10 @@
         if (previousReplies.has(turn.id)) user.article.classList.add('is-restored');
         if (turn.contextTags?.length) jarvis.contextTags?.renderMessageTags?.(user.body, turn);
         delivery = document.createElement('span'); delivery.className = 'send-status'; delivery.setAttribute('role', 'status');
+        const hasLiveOutput = Boolean(turn.assistant || hasThinking(turn));
         delivery.textContent = turn.pending ? turn.pending.cancelled ? '已取消，发送状态待确认' : ({ sending: '发送中…', uncertain: '发送状态待确认', failed: '发送失败', cancelled: '已取消，发送状态待确认' })[turn.pending.phase]
-          : turn.status === 'streaming' && !turn.assistant ? waitingForReply(turn) : '';
-        delivery.hidden = !turn.pending && (turn.status !== 'streaming' || Boolean(turn.assistant));
+          : turn.status === 'streaming' && !hasLiveOutput ? waitingForReply(turn) : '';
+        delivery.hidden = !turn.pending && (turn.status !== 'streaming' || hasLiveOutput);
         user.body.append(delivery);
         if (!turn.pending && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(turn.user)) {
           const receipt = turn.gatewayReceipts?.find(row => row.operation === 'new' && row.workRef && row.commandId &&
@@ -2637,6 +2767,8 @@
         complete ? actions => { chatActions = actions; } : undefined);
       node.article.dataset.chatKey = 'assistant:' + turn.id;
       if (previous) node.article.classList.add('is-restored');
+      if (previous?.thinking) node.thinking = previous.thinking;
+      syncThinkingNode(node, turn);
       previousReplies.delete(turn.id);
       if (replyViews.has(turn.id)) restoreReplyView(node.content, replyViews.get(turn.id));
       node.delivery = delivery;
@@ -2717,6 +2849,9 @@
     if (artifactPreview) renderArtifactPreview();
     if (pendingPrompt && !pendingPrompt.panel.isConnected) closePrompt();
     if (actionFocus?.isConnected) actionFocus.focus({ preventScroll: true });
+    if (thinkingFocus && !document.activeElement?.closest?.('.chat-thinking-summary')) {
+      nodes.get(thinkingFocus)?.thinking?.querySelector('.chat-thinking-summary')?.focus({ preventScroll: true });
+    }
     if (messageSizes) for (const article of thread.children) messageSizes.observe(article);
     if (reading.pendingScroll && thread.clientHeight && !pageHidden()) {
       applyReading({ settle: false });
@@ -3123,21 +3258,29 @@
   function updateStreamingReply(turn) {
     captureScrollBeforeUpdate();
     const node = nodes.get(turn.id);
+    if (!node) return;
+    const thinkingChanged = syncThinkingNode(node, turn);
+    if (thinkingChanged) markNewReply();
     renderChatReply(node.content, turn.assistant);
     if (node.delivery) {
-      node.delivery.hidden = Boolean(turn.assistant);
-      node.delivery.textContent = turn.assistant ? '' : waitingForReply(turn);
+      const hasLiveOutput = Boolean(turn.assistant || hasThinking(turn));
+      node.delivery.hidden = hasLiveOutput;
+      node.delivery.textContent = hasLiveOutput ? '' : waitingForReply(turn);
     }
     scheduleReading();
   }
   function streamingTextChange(next, previousJson) {
     if (next.length !== turns.length) return;
-    const i = next.findIndex((turn, index) => turn.status === 'streaming' && turn.assistant !== turns[index].assistant);
+    const i = next.findIndex((turn, index) => turn.status === 'streaming' &&
+      (turn.assistant !== turns[index].assistant || (turn.thinking || '') !== (turns[index].thinking || '')));
     if (i < 0 || !nodes.has(next[i].id) || outbox.has(next[i].id)) return;
     // Status transitions, receipts, actions and other structural changes still
     // require the full projection. Only replace text in a live streaming reply.
     const unchanged = next.slice();
-    unchanged[i] = { ...next[i], assistant: turns[i].assistant };
+    const restored = { ...next[i], assistant: turns[i].assistant };
+    if (Object.hasOwn(turns[i], 'thinking')) restored.thinking = turns[i].thinking;
+    else delete restored.thinking;
+    unchanged[i] = restored;
     if (JSON.stringify(unchanged) === previousJson) return next[i];
   }
   function syncState(state) {
@@ -3270,12 +3413,24 @@
         if (event.type === 'start') {
           acceptTurn(event.turn); controls(); render();
         }
+        if (event.type === 'thinking-delta') {
+          if (!stream.accepted) throw new Error('尚未确认消息已发送，请核对当前对话');
+          const turn = turns.find(item => item.id === activeId);
+          if (!turn || typeof event.text !== 'string' || !event.text) continue;
+          chatRevision++;
+          turn.thinking = (turn.thinking || '') + event.text;
+          updateStreamingReply(turn);
+        }
         if (event.type === 'delta' || event.type === 'replace') {
           if (!stream.accepted) throw new Error('尚未确认消息已发送，请核对当前对话');
           const turn = turns.find(item => item.id === activeId);
           if (!turn) continue;
           chatRevision++;
           turn.assistant = event.type === 'replace' ? event.text : turn.assistant + event.text;
+          if (event.type === 'replace' && Object.hasOwn(event, 'thinking')) {
+            if (typeof event.thinking === 'string' && event.thinking.trim()) turn.thinking = event.thinking;
+            else delete turn.thinking;
+          }
           updateStreamingReply(turn);
         }
         if (event.type === 'done') {
@@ -3431,7 +3586,7 @@
           if (payload.text.startsWith('[RSI-RESEARCH/') && stream.finalTurn?.gatewayReceipts?.some(row =>
             row.operation === 'new' && ['queued', 'replayed', 'resumed'].includes(row.status))) readSuggestions();
           scheduleStatePoll();
-          if (!busy && !byId('conversation-page').hidden && !document.activeElement?.closest('.chat-details-summary, .chat-prompt-confirm, .chat-table-wrap')) input.focus();
+          if (!busy && !byId('conversation-page').hidden && !document.activeElement?.closest('.chat-details-summary, .chat-thinking-summary, .chat-prompt-confirm, .chat-table-wrap')) input.focus();
         }
       } else if (activeStream === stream) activeStream = null;
     }
@@ -3585,6 +3740,12 @@
     syncNotifications(); reconnect(); refreshTasks(); readSuggestions();
   });
   window.addEventListener('hashchange', () => {
+    const isConversation = !location.hash || location.hash === '#';
+    if (!isConversation) leftConversation = true;
+    else if (leftConversation) {
+      leftConversation = false;
+      collapseSettledThinking();
+    }
     restoreReading();
     clearTimeout(taskTimer); taskTimer = null;
     if (tasksVisible()) refreshTasks();

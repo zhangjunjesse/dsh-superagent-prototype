@@ -105,11 +105,17 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     emit({ type: 'start', turn });
     let lastWrite = Date.now();
     try {
-      run.promise = generate({ config, apiKey, body, signal: controller.signal, fetcher, onDelta: delta => {
-        turn.assistant += delta;
-        emit({ type: 'delta', text: delta });
-        if (Date.now() - lastWrite >= 250) { store.updateTurn(turn); lastWrite = Date.now(); }
-      } });
+      run.promise = generate({ config, apiKey, body, signal: controller.signal, fetcher,
+        onThinking: delta => {
+          turn.thinking = (turn.thinking || '') + delta;
+          if (config.stream) emit({ type: 'thinking-delta', text: delta });
+          if (Date.now() - lastWrite >= 250) { store.updateTurn(turn); lastWrite = Date.now(); }
+        },
+        onDelta: delta => {
+          turn.assistant += delta;
+          emit({ type: 'delta', text: delta });
+          if (Date.now() - lastWrite >= 250) { store.updateTurn(turn); lastWrite = Date.now(); }
+        } });
       const result = await run.promise;
       Object.assign(turn, result);
     } catch (error) {
@@ -142,6 +148,7 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
       } else if (turn.assistant) {
         turn.assistant = stripMatterDirectiveBlock(turn.assistant, { streaming: turn.status !== 'complete' });
       }
+      if (typeof turn.thinking !== 'string' || !turn.thinking.trim()) delete turn.thinking;
       store.updateTurn(turn);
       active = null;
       emit({ type: 'done', turn });
