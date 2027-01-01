@@ -15,6 +15,7 @@ import { describeRemoteObservation } from '../workspace-hub/host-repo-broker.mjs
 import {
   PROJECTS_MATTERS_SETTING_ID as setting, LIMITS, MILESTONES, isWorkRef, getMatterById, mutateMatter,
   matterRequirements, executeProjectTool, projectWriteToolName, reworkRequest, requirementReceiptFor, clearStandaloneRelease,
+  requiresRemoteBranchWrite,
 } from '../projects-matters.mjs';
 
 const matterControlActions = new Set(['pause', 'resume', 'cancel', 'complete', 'reopen', 'review', 'answer']);
@@ -2683,8 +2684,13 @@ async function send(runtime, command, info, operation, text, plan, checkAccess) 
   }
   // A click is an explicit, durable user action, separate from the transcript.
   // Never borrow a chat turn or grant remote writes to a continuation.
-  let origin = { ...binding, source: 'user', userMessageId: user?.userMessageId ?? 'matter-control:' + input.requestId,
+  const directOrAuthorizedUser = !user || runtime.store.turn(user.userMessageId)?.deliveryAuthority?.remoteWriteAuthorized === true;
+  const remoteWriteAdvance = directOrAuthorizedUser && operation === 'new' && input.action === 'review' &&
+    input.decision === 'accept_advance' && requiresRemoteBranchWrite(target);
+  let origin = { ...binding, source: 'user', userMessageId: remoteWriteAdvance
+      ? 'matter-control:' + input.requestId : user?.userMessageId ?? 'matter-control:' + input.requestId,
     text: user?.text ?? text, at: user?.at ?? command.at, selectedWorkRef: workRef,
+    ...(remoteWriteAdvance && { remoteWriteAuthorized: true }),
     ...(question && { selectedQuestionId: question }), ...(Object.keys(context).length && { userContext: context }) };
   if (operation === 'answer' && user && !user.text.includes(text)) conflict('请直接回答这条问题。');
   const request = { quote: user?.text ?? text, summary: text.slice(0, 500) };

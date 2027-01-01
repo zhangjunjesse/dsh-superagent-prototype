@@ -27,7 +27,7 @@ const maxBody = 512 * 1024 * 1024;
 const maxPacket = 65520;
 
 class BrokerError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
 }
 
 async function readBody(request, limit) {
@@ -312,9 +312,6 @@ function parseGh(args, repo, lease, constraints = {}) {
   const cmd = argv[0] === 'api' ? argv.shift() : argv.splice(0, 2).join(' ');
   if (!Object.hasOwn(ghFlags, cmd)) throw denied();
   const kind = ghWrites[cmd] ?? 'gh_read';
-  if (kind !== 'gh_read' && constraints.allowedActions &&
-      !constraints.allowedActions.includes('gh_pr_' + cmd.slice(3))) throw denied();
-  if (constraints.draftOnly && (cmd === 'pr ready' || cmd === 'pr merge')) throw denied();
   // Short aliases follow their canonical long names in ghFlags. Normalize
   // once, before checking duplicates, computing a marker or sending to gh.
   const [booleans, values] = ghFlags[cmd].map(spec => {
@@ -849,7 +846,14 @@ export class HostRepoBroker {
       parentChainGrant: chain, orgRepoPolicy: policy,
       protectedBranches: lease.protectedBranches, activeOperationPermit: permit, current: live === true ? permit : live };
     const decision = evaluateRepoPermission(request);
-    if (!decision.allowed) throw new BrokerError(403, decision.reason);
+    if (!decision.allowed) {
+      try {
+        const result = this.#options.onDenied?.({ orgId, workRef, repoId, kind, targetRef,
+          code: decision.code, effectiveRole: decision.effectiveRole });
+        result?.catch?.(() => {});
+      } catch {}
+      throw new BrokerError(403, decision.reason, decision.code);
+    }
     if (kind === 'prod_deploy' && decision.constraints?.draftOnly) throw denied();
     const release = kind === 'git_tag' || kind === 'gh_pr_merge' || kind === 'prod_deploy' || kind === 'git_push' &&
       evaluateRepoPermission({ ...request, parentChainGrant: [...chain, 'branch-write'] }).code === 'PROTECTED_BRANCH';
@@ -1510,6 +1514,14 @@ export class HostRepoBroker {
   async #gh(ctx, command, constraints) {
     const { repo, lease } = ctx;
     const { kind, args } = command;
+    if (kind !== 'gh_read') {
+      const earlyAction = args[1], earlyKind = 'gh_pr_' + earlyAction;
+      if (constraints.allowedActions && !constraints.allowedActions.includes(earlyKind) ||
+          constraints.draftOnly && (earlyAction === 'ready' || earlyAction === 'merge')) {
+        this.#authorize(ctx, earlyKind, command.targetRef, undefined, undefined, {}, false);
+        throw denied();
+      }
+    }
     const root = 'repos/' + repo.slug;
     const profile = repo.credentialId && this.registry.getCredentialProfile(repo.credentialId);
     const read = path => this.#readGh(repo, profile, path, ctx);

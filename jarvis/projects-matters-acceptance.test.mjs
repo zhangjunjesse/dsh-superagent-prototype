@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
-import { extractAndApplyMatterUpdate, getMatterById, matterRequirements, mutateMatter, recoverMatterDispatch, requirementReceiptFor } from './projects-matters.mjs';
+import { extractAndApplyMatterUpdate, getMatterById, matterRequirements, mutateMatter, recoverMatterDispatch,
+  requirementReceiptFor, PROJECTS_MATTERS_SETTING_ID } from './projects-matters.mjs';
+import { resolveChatDeliveryAuthority } from './dsh/runtime.mjs';
 
 const workRef = 'JW-reminder', id = 'reminder', conversationId = 'current-session';
 const reportRef = 'a'.repeat(32);
@@ -62,6 +64,19 @@ async function ordinaryDelivery(t) {
   return { f, event: { ...event, manualReview: [{ matterId, requirementsRevision }], text,
     officialReport: { workRef, reportRef, summary: text } } };
 }
+
+test('branch-write milestone authority does not replace the evidence required to accept a matter', async t => {
+  const f = await fixture(t, '提交待审 PR');
+  const authority = resolveChatDeliveryAuthority({}, { store: f.store, binding: { conversationId },
+    requestedTagIds: ['matter:' + id], text: '请提交待审 PR' });
+  assert.equal(authority.remoteWriteAuthorized, true);
+  assert.equal(f.store.setting(PROJECTS_MATTERS_SETTING_ID).value.matters[0].status, 'active');
+  const incomplete = { workRef, conversationId, kind: 'result', reportRef, text: '已推送代码，请验收。' };
+  const result = f.report([incomplete]);
+  assert.equal(result.actionType, 'clarify');
+  assert.equal(result.verification, undefined);
+  assert.equal(result.productionCheck, undefined);
+});
 
 test('an automated revision stays pinned on successor work after restart and work history eviction', async t => {
   const { JarvisGateway } = await import('./dsh/gateway.mjs');

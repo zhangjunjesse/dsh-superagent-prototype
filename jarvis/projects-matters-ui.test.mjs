@@ -25,6 +25,7 @@ async function until(check, label) {
 test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar, masked sheet flows, lazy audit, XSS & CAS 409', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-pm-ui-'));
   const chatBodies = [];
+  const chatSubmissions = [];
   let responder = () => '好的，正常探讨。';
 
   const upstream = createServer(async (req, res) => {
@@ -57,6 +58,7 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
     const errors = [];
     w.addEventListener('error', ev => errors.push(String(ev.error || ev.message)));
     w.fetch = (url, options = {}) => {
+      if (String(url).includes('/api/chat') && options.body) chatSubmissions.push(JSON.parse(options.body));
       if (forceNextConflict && String(url).includes('/api/matters/') && options.method === 'POST') {
         forceNextConflict = false;
         return Promise.resolve(new Response(JSON.stringify({ error: '项目与事项已在其他窗口更新' }), {
@@ -78,7 +80,7 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
     const byId = id => w.document.getElementById(id);
     const getJarvis = () => w.eval('jarvis');
     await until(() => byId('tags-toggle-btn') && byId('thread').children.length > 0 && w.jarvisProjectsMatters?.getState?.().loaded && !byId('context-tags-dock')?.textContent.includes('正在读取') && getJarvis().state?.csrf, 'pm & context tags ready');
-    return { w, d: w.document, byId, errors, getJarvis };
+    return { w, d: w.document, byId, errors, getJarvis, chatSubmissions };
   }
 
   t.after(async () => {
@@ -228,6 +230,12 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   ui.d.querySelector('[data-quick-confirm-idx="0"]').click();
   await until(() => ui.byId('pm-sheet-overlay').hidden, 'admission returns to chat');
   await until(() => ui.d.querySelector('#thread').textContent.includes('开始推送候选 abcd1234'), 'quick confirm chat settled');
+  assert.equal(ui.chatSubmissions.at(-1).remoteWriteAuthorized, true);
+  assert.ok(ui.chatSubmissions.at(-1).contextTagIds.includes('matter:' + matterId));
+  const lowerMilestone = ui.getJarvis().submitFromMatter({ matterId: 'm-lower', text: '继续方案设计',
+    contextTagIds: ['matter:m-lower'] });
+  await lowerMilestone.done;
+  assert.equal(Object.hasOwn(ui.chatSubmissions.at(-1), 'remoteWriteAuthorized'), false);
   assert.equal(ui.d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${matterId}"] .anchor-status`).textContent, '待安排');
   ui.w.jarvisProjectsMatters.openMatter(matterId);
   assert.equal(ui.d.querySelector('.pm-status-chip').textContent, '待安排');
@@ -671,6 +679,24 @@ async function openLifecyclePage(t, matters, { initiallyTrashed, projects = [], 
   const footerButton = label => [...d.querySelectorAll('.pm-status-hero .pm-action-footer button')].find(btn => btn.textContent === label);
   return { w, d, pm, store, byId, row, menuItem, footerButton, writes, notices };
 }
+
+test('dispatch payload carries branch-write authority only for task matters at PR or later milestones', async t => {
+  const matters = [
+    ...['提交待审 PR', '合并 main', '更新生产'].map((targetMilestone, index) =>
+      ({ id: 'write-' + index, kind: 'task', title: '任务 ' + index, status: 'active', targetMilestone })),
+    { id: 'design', kind: 'task', title: '方案', status: 'active', targetMilestone: '方案设计' },
+    { id: 'demo', kind: 'task', title: '演示', status: 'active', targetMilestone: '交互 Demo' },
+    { id: 'inquiry', kind: 'inquiry', title: '查询', status: 'active', targetMilestone: '提交待审 PR' },
+  ];
+  const { w, pm, notices } = await openLifecyclePage(t, matters);
+  w.jarvis.canSubmitFromMatter = () => true;
+  for (const matter of matters) await pm.dispatchMatter(pm.getMatter(matter.id));
+  assert.equal(notices.length, matters.length);
+  for (const [index, matter] of matters.entries()) {
+    if (index < 3) assert.equal(notices[index].remoteWriteAuthorized, true, matter.id);
+    else assert.equal(Object.hasOwn(notices[index], 'remoteWriteAuthorized'), false, matter.id);
+  }
+});
 
 function pressKey(w, key, modifiers = {}) {
   const event = new w.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers });

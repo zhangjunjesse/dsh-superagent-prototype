@@ -13,6 +13,8 @@ import {
   PROJECTS_MATTERS_SETTING_ID,
   LIMITS,
   MILESTONES,
+  REMOTE_WRITE_MILESTONES,
+  requiresRemoteBranchWrite,
   detectExplicitInvolvementIntent,
   matterRequirements,
   reworkRequest,
@@ -41,6 +43,19 @@ const reworkVerbs = ['退', '打'].map(verb => verb + '回');
 const legacyRework = reworkVerbs[1];
 const inquiryMarkers = ['询问', '查询'].flatMap(verb => ['只读', '只做只读'].map(prefix => prefix + verb));
 const [legacyInquiry] = inquiryMarkers;
+
+test('only task matters at a PR or later milestone require remote branch-write authority', () => {
+  assert.deepEqual(REMOTE_WRITE_MILESTONES, ['提交待审 PR', '合并 main', '更新生产']);
+  assert.equal(Object.isFrozen(REMOTE_WRITE_MILESTONES), true);
+  for (const targetMilestone of REMOTE_WRITE_MILESTONES)
+    assert.equal(requiresRemoteBranchWrite({ kind: 'task', targetMilestone }), true, targetMilestone);
+  for (const targetMilestone of ['方案设计', '交互 Demo', '']) {
+    assert.equal(requiresRemoteBranchWrite({ kind: 'task', targetMilestone }), false, targetMilestone);
+    assert.equal(requiresRemoteBranchWrite({ kind: 'inquiry', targetMilestone }), false, targetMilestone);
+  }
+  assert.equal(requiresRemoteBranchWrite(null), false);
+  assert.equal(requiresRemoteBranchWrite({ targetMilestone: '合并 main' }), false);
+});
 
 test('project material visibility survives saving and restart and applies to both project and matter work', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'sj-materials-'));

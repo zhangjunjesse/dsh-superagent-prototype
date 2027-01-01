@@ -12,7 +12,7 @@ import { showForegroundQuestions } from './reply-context.mjs';
 import { credentialTool } from './credentials.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bindDailyGlob, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
-import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, recoverMatterDispatch, restoreMatterReceipts, preserveMatterDispatches, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool, detectExplicitInvolvementIntent } from '../projects-matters.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, recoverMatterDispatch, restoreMatterReceipts, preserveMatterDispatches, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool, detectExplicitInvolvementIntent, requiresRemoteBranchWrite } from '../projects-matters.mjs';
 import { assertCoordinateFields, checkProjectCoordinateBytes, collectWorkAssetScopes, normalizeAssetBranches,
   normalizeAssetSource, normalizeDefaultBranch, normalizeProjectAssets, PROJECTS_MATTERS_SETTING_ID } from '../projects-matters.mjs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -115,6 +115,25 @@ function deliveryAuthority(input) {
   return { ...(remoteWriteAuthorized !== undefined && { remoteWriteAuthorized }),
     ...(remoteGrants !== undefined && { remoteGrants: structuredClone(remoteGrants) }),
     ...(offlineSourceExports !== undefined && { offlineSourceExports: offlineExports(offlineSourceExports) }) };
+}
+
+export function resolveChatDeliveryAuthority(input, { store, binding, requestedTagIds, text }) {
+  const authority = deliveryAuthority(input);
+  if (authority.remoteWriteAuthorized !== undefined || authority.remoteGrants !== undefined ||
+      typeof text === 'string' && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(text.trim())) return authority;
+  const matterIds = Array.isArray(requestedTagIds)
+    ? requestedTagIds.filter(id => typeof id === 'string' && id.startsWith('matter:'))
+      .map(id => id.slice('matter:'.length))
+    : [];
+  if (!matterIds.length) return authority;
+  const matters = store.setting(PROJECTS_MATTERS_SETTING_ID)?.value?.matters;
+  if (!Array.isArray(matters)) return authority;
+  const byId = new Map(matters.map(matter => [matter.id, matter]));
+  if (matterIds.every(id => {
+    const matter = byId.get(id);
+    return requiresRemoteBranchWrite(matter) && (!matter.conversationId || matter.conversationId === binding.conversationId);
+  })) return { ...authority, remoteWriteAuthorized: true };
+  return authority;
 }
 
 // The organization notification database only mirrors events. For work imported
@@ -1720,7 +1739,9 @@ export class JarvisRuntime {
     this.gateway.finishRegistration();
     const binding = this.store.sessionBinding();
     const promptSnapshot = this.promptSettings.snapshot(old ? 'retry' : 'user');
-    const authority = old ? old.deliveryAuthority ?? {} : deliveryAuthority(input);
+    const authority = old ? old.deliveryAuthority ?? {} : resolveChatDeliveryAuthority(input, {
+      store: this.store, binding, requestedTagIds, text,
+    });
     const turn = { id: input.id, user: text.trim(), source: 'user', conversationId: binding.conversationId, generation: binding.generation, promptRevision: promptSnapshot.revision,
       ...(Object.keys(authority).length && { deliveryAuthority: authority }),
       assistant: '', status: 'streaming', error: '', createdAt: old?.createdAt || new Date().toISOString(), attempt: (old?.attempt || 0) + 1,

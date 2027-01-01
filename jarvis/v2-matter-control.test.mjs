@@ -114,6 +114,171 @@ test('direct HTTP control verifies login, origin, CSRF, browser owner, revision 
   assert.deepEqual(store.turns(), []);
 });
 
+async function runRemoteWriteAdvance(t, id, { asChat = false, deliveryAuthority } = {}) {
+  const { GatewayLedger, GatewayService } = await import('../lib/jarvis-gateway.js');
+  const { runtime, store, info, binding } = await setup(t, { status: 'attention', actionType: 'accept',
+    shortSub: '待你验收', targetMilestone: '方案设计', activeWorkRef: ref, workRefs: [ref] });
+  const root = mkdtempSync(join(tmpdir(), 'sj-matter-write-attestation-'));
+  const workspaceRuntime = new JarvisRuntime({ on: () => () => {}, get: () => undefined, sessionPersistence: { flush() {} } },
+    { workspace: root, dataFile: join(root, 'daily.sqlite'), workspaceHub: { dataRoot: join(root, 'hub'), tmutil: false } });
+  const config = { instanceId: 'root', stateDir: root };
+  const identity = { deploymentId: 'matter-control-test-' + id, principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(root, 'jarvis-gateway.sqlite'), identity);
+  const gateway = new GatewayService(ledger, { available: () => true, related: () => [] }, identity);
+  t.after(async () => {
+    ledger.close();
+    await workspaceRuntime.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const assets = { repositories: [{ alias: 'code', slug: 'org/code', accessMode: 'write' }], sources: [] };
+  const projectId = 'example';
+  const project = { id: projectId, name: 'Example', mode: 'sj', assets };
+  const matterSetting = workspaceRuntime.store.setting('projects-matters');
+  workspaceRuntime.store.save('projects-matters', matterSetting.revision, { ...matterSetting.value,
+    projects: [project], matters: [{ id: 'order', kind: 'task', projectId, targetMilestone: '提交待审 PR',
+      conversationId: binding.conversationId, workRefs: [] }] });
+  const hub = workspaceRuntime.workspaceHub;
+  hub.saveProjectAssets({ projectKey: projectId, ...assets });
+  const registeredRepo = workspaceRuntime.repoRegistry.listProjectRepositories(projectId)
+    .find(repo => repo.slug === 'org/code');
+  assert.ok(registeredRepo);
+  const at = new Date().toISOString();
+  const first = gateway.submit({ operation: 'new', request: { quote: '最初交办', summary: '最初交办' } }, {
+    source: 'user', userMessageId: 'initial-order', conversationId: binding.conversationId,
+    text: '最初交办', at, userContext: { tags: [{ kind: 'project', id: 'proj:' + projectId, name: 'Example' }] },
+  });
+  assert.equal(first.status, 'queued', JSON.stringify(first));
+  assert.ok(first.commandId && first.workRef, JSON.stringify(first));
+  ledger.reject(first.commandId, '已结束', { id: 'transport:' + first.commandId, semanticKey: 'transport:' + first.commandId,
+    workRef: first.workRef,
+    conversationId: binding.conversationId, kind: 'failure', text: '已结束', at });
+  info.workRef = first.workRef;
+  const current = store.setting('projects-matters');
+  const value = structuredClone(current.value);
+  Object.assign(value.matters[0], { projectId, activeWorkRef: first.workRef, workRefs: [first.workRef] });
+  value.projects = [project];
+  store.save('projects-matters', current.revision, value);
+  runtime.captureWorkspaceOrder = workspaceRuntime.captureWorkspaceOrder.bind(workspaceRuntime);
+  runtime.recordWorkspaceOrigin = workspaceRuntime.recordWorkspaceOrigin.bind(workspaceRuntime);
+  runtime.workspaceOrderKey = workspaceRuntime.workspaceOrderKey.bind(workspaceRuntime);
+  const service = runtime.gateway.service();
+  const submitted = [];
+  service.submit = async (raw, origin) => {
+    const captured = workspaceRuntime.captureWorkspaceOrder(config, { operation: 'submit', input: raw, origin });
+    const receipt = gateway.submit(raw, captured.origin);
+    assert.equal(receipt.status, 'queued', JSON.stringify(receipt));
+    submitted.push({ raw, receipt, originalOrigin: structuredClone(origin), origin: captured.origin });
+    await workspaceRuntime.recordWorkspaceOrigin(config, 'jarvis:' + receipt.commandId);
+    return receipt;
+  };
+  const userText = '请按验收结果继续推进 ' + id;
+  const turn = asChat ? { ...binding, id: 'user-turn-' + id, source: 'user', user: userText, status: 'streaming',
+    createdAt: at, contextTagIds: ['matter:order'], ...(deliveryAuthority && { deliveryAuthority }) } : undefined;
+  if (turn) {
+    store.addTurn(turn);
+    workspaceRuntime.captureWorkspaceOrder(config, { operation: 'submit',
+      input: { operation: 'new', request: { quote: turn.user, summary: '此前的验收推进' } },
+      origin: { ...binding, source: 'user', userMessageId: turn.id, text: turn.user, at } });
+  }
+  const checkAccess = () => turn && ({ source: 'user', userMessageId: turn.id,
+    conversationId: binding.conversationId, text: turn.user, at });
+  info.status = 'completed';
+  info.canSubmit = false;
+  const requestId = 'advance-' + id;
+  const result = await controlMatter(runtime, {
+    action: 'review', matterId: 'order', revision: store.setting('projects-matters').revision,
+    decision: 'accept_advance', nextMilestone: '提交待审 PR', requestId,
+  }, { checkAccess });
+  assert.equal(result.state, 'done');
+  assert.equal(submitted.length, 1);
+  const attestations = hub.db.prepare('SELECT id,proof FROM workspace_order_attestations ORDER BY rowid').all();
+  const grantRow = hub.db.prepare(`SELECT userOriginGrant,remoteGrant FROM work_repo_grants
+    WHERE workRef=? AND repoId=?`).get(submitted[0].receipt.workRef, registeredRepo.repoId);
+  return { submitted: submitted[0], attestations, grantRow, registeredRepo, hub, requestId };
+}
+
+test('direct UI and already-authorized chat accept_advance grant only new PR-stage work', async t => {
+  const direct = await runRemoteWriteAdvance(t, 'direct');
+  assert.equal(direct.submitted.originalOrigin.remoteWriteAuthorized, true);
+  assert.equal(direct.submitted.originalOrigin.userMessageId, 'matter-control:' + direct.requestId);
+  assert.equal(direct.submitted.origin.remoteWriteAuthorized, undefined);
+  assert.equal(direct.attestations.length, 1);
+  assert.equal(JSON.parse(direct.attestations[0].proof).remoteWriteAuthorized, true);
+  assert.equal(direct.grantRow.userOriginGrant, 'branch-write');
+  assert.equal(JSON.parse(direct.grantRow.remoteGrant).role, 'branch-write');
+
+  const chat = await runRemoteWriteAdvance(t, 'authorized-chat', { asChat: true,
+    deliveryAuthority: { remoteWriteAuthorized: true } });
+  assert.equal(chat.submitted.originalOrigin.remoteWriteAuthorized, true);
+  assert.equal(chat.submitted.originalOrigin.userMessageId, 'matter-control:' + chat.requestId);
+  assert.equal(chat.submitted.origin.remoteWriteAuthorized, undefined);
+  assert.equal(chat.attestations.length, 2);
+  assert.deepEqual(JSON.parse(chat.attestations[0].proof), {});
+  assert.equal(JSON.parse(chat.attestations[1].proof).remoteWriteAuthorized, true);
+  assert.equal(chat.grantRow.userOriginGrant, 'branch-write');
+  assert.equal(JSON.parse(chat.grantRow.remoteGrant).role, 'branch-write');
+}
+);
+
+test('an unauthorized chat accept_advance cannot self-escalate to branch write', async t => {
+  for (const [id, deliveryAuthority] of [['chat-no-authority', undefined],
+    ['chat-read-authority', { remoteWriteAuthorized: false }]]) {
+    const result = await runRemoteWriteAdvance(t, id, { asChat: true, deliveryAuthority });
+    assert.equal(Object.hasOwn(result.submitted.originalOrigin, 'remoteWriteAuthorized'), false, id);
+    assert.equal(result.submitted.originalOrigin.userMessageId, 'user-turn-' + id, id);
+    assert.equal(JSON.parse(result.attestations[0].proof).remoteWriteAuthorized, undefined, id);
+    assert.equal(result.grantRow.userOriginGrant, 'read-verify', id);
+    assert.equal(JSON.parse(result.grantRow.remoteGrant).role, 'read-verify', id);
+  }
+});
+
+test('resume, rework, pause, cancel, answer, accept_done, and non-PR advancement never grant remote branch write', async t => {
+  const scenarios = [
+    { id: 'resume', matter: { status: 'paused' }, info: { status: 'completed', canSubmit: false },
+      input: { action: 'resume' }, submits: 1 },
+    { id: 'rework', matter: { status: 'attention', actionType: 'accept', shortSub: '待你验收' },
+      info: { status: 'completed', canSubmit: false }, input: { action: 'review', decision: 'rework', reason: '还需补上验证' }, submits: 1 },
+    { id: 'answer', matter: { status: 'attention', actionType: 'clarify', activeQuestionId: 'question-1', needAction: '请确认范围' },
+      info: { status: 'running', canSubmit: true, question: { id: 'question-1', text: '请确认范围' } },
+      input: { action: 'answer', questionId: 'question-1', answer: '按现有范围继续' }, submits: 1 },
+    { id: 'accept-done', matter: { status: 'attention', actionType: 'accept', shortSub: '待你验收' },
+      info: { status: 'running', canSubmit: false, result: { state: 'ready' } },
+      input: { action: 'review', decision: 'accept_done' }, submits: 1 },
+    { id: 'demo-advance', matter: { status: 'attention', actionType: 'accept', shortSub: '待你验收', targetMilestone: '方案设计' },
+      info: { status: 'completed', canSubmit: false },
+      input: { action: 'review', decision: 'accept_advance', nextMilestone: '交互 Demo' }, submits: 1 },
+    { id: 'pr-advance-append', matter: { status: 'attention', actionType: 'accept', shortSub: '待你验收', targetMilestone: '方案设计' },
+      info: { status: 'running', canSubmit: true },
+      input: { action: 'review', decision: 'accept_advance', nextMilestone: '提交待审 PR' }, submits: 1 },
+    { id: 'pause', matter: { status: 'active' }, info: { status: 'completed', canSubmit: false },
+      input: { action: 'pause' }, submits: 0 },
+    { id: 'cancel', matter: { status: 'active' }, info: { status: 'completed', canSubmit: false },
+      input: { action: 'cancel' }, submits: 0 },
+    { id: 'cancel-active', matter: { status: 'active' }, info: { status: 'running', canSubmit: true },
+      input: { action: 'cancel' }, submits: 1 },
+  ];
+  for (const scenario of scenarios) {
+    const { runtime, store, info } = await setup(t, { ...scenario.matter,
+      targetMilestone: scenario.matter.targetMilestone ?? '提交待审 PR',
+      activeWorkRef: ref, workRefs: [ref] });
+    Object.assign(info, scenario.info, { workRef: ref, targetToken: 'bound' });
+    const service = runtime.gateway.service();
+    const calls = [];
+    service.submit = (raw, origin) => {
+      calls.push({ raw, origin });
+      const next = 'JW-next-' + scenario.id;
+      return { status: 'queued', commandId: 'command-' + scenario.id,
+        workRef: raw.operation === 'new' ? next : ref,
+        ...(raw.operation === 'new' && { predecessorWorkRef: origin.selectedWorkRef ?? ref }) };
+    };
+    service.submissionHints = refs => refs.map(workRef => ({ ...info, workRef }));
+    await controlMatter(runtime, { matterId: 'order', revision: store.setting('projects-matters').revision,
+      requestId: 'control-' + scenario.id, ...scenario.input });
+    assert.equal(calls.length, scenario.submits, scenario.id);
+    for (const call of calls) assert.equal(Object.hasOwn(call.origin, 'remoteWriteAuthorized'), false, scenario.id);
+  }
+});
+
 test('planning before dispatch records a decision without creating a release approval or starting work', async t => {
   for (const targetMilestone of ['更新生产', '合并 main']) {
     const title = '直接推进到' + targetMilestone;

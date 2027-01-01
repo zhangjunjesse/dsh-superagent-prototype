@@ -172,6 +172,80 @@ test('the private Gateway captures repository authority at order creation and bi
   } finally { ledger.close(); await runtime.close(); }
 });
 
+test('only a single-conversation PR-or-later task tag captures a branch-write work grant', async t => {
+  const { JarvisRuntime, resolveChatDeliveryAuthority } = await import('../dsh/runtime.mjs');
+  const { PROJECTS_MATTERS_SETTING_ID } = await import('../projects-matters.mjs');
+  const { GatewayLedger, GatewayService } = await import('../../lib/jarvis-gateway.js');
+  const root = directory(t), config = { stateDir: root, instanceId: 'root' };
+  const runtime = new JarvisRuntime({ on: () => () => {}, get: () => undefined, sessionPersistence: { flush() {} } },
+    { workspace: root, dataFile: join(root, 'milestone-host.sqlite'), workspaceHub: { dataRoot: join(root, 'milestone-hub'), tmutil: false } });
+  const identity = { deploymentId: 'milestone-root', principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(root, 'jarvis-gateway.sqlite'), identity);
+  const gateway = new GatewayService(ledger, { available: () => true, related: () => [] }, identity);
+  try {
+    const assets = { repositories: [{ alias: 'code', slug: 'org/code', accessMode: 'write' }], sources: [] };
+    const setting = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
+    runtime.store.save(PROJECTS_MATTERS_SETTING_ID, setting.revision,
+      { ...setting.value, projects: [{ id: 'example', name: 'Example', assets }] });
+    const hub = runtime.workspaceHub;
+    hub.saveProjectAssets({ projectKey: 'example', ...assets });
+    const binding = runtime.store.initializeSessionBinding();
+    const matterSetting = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
+    const milestones = ['提交待审 PR', '合并 main', '更新生产'];
+    runtime.store.save(PROJECTS_MATTERS_SETTING_ID, matterSetting.revision, { ...matterSetting.value,
+      matters: [
+        ...milestones.map((targetMilestone, index) => ({ id: 'milestone-' + index, kind: 'task',
+          title: '交付 ' + targetMilestone, targetMilestone, projectId: 'example', conversationId: binding.conversationId })),
+        { id: 'design', kind: 'task', targetMilestone: '方案设计', projectId: 'example', conversationId: binding.conversationId },
+        { id: 'demo', kind: 'task', targetMilestone: '交互 Demo', projectId: 'example', conversationId: binding.conversationId },
+        { id: 'inquiry', kind: 'inquiry', targetMilestone: '提交待审 PR', projectId: 'example', conversationId: binding.conversationId },
+        { id: 'cross-conversation', kind: 'task', targetMilestone: '更新生产', projectId: 'example', conversationId: 'other-conversation' },
+      ] });
+    const cases = [
+      ...milestones.map((targetMilestone, index) => ({ id: 'positive-' + index, tagIds: ['matter:milestone-' + index, 'proj:example'], expected: 'branch-write' })),
+      { id: 'design', tagIds: ['matter:design', 'proj:example'], expected: 'read-verify' },
+      { id: 'demo', tagIds: ['matter:demo', 'proj:example'], expected: 'read-verify' },
+      { id: 'inquiry', tagIds: ['matter:inquiry', 'proj:example'], expected: 'read-verify' },
+      { id: 'mixed', tagIds: ['matter:design', 'matter:milestone-0', 'proj:example'], expected: 'read-verify' },
+      { id: 'cross', tagIds: ['matter:cross-conversation', 'proj:example'], expected: 'read-verify' },
+      { id: 'project-only', tagIds: ['proj:example'], expected: 'read-verify' },
+      { id: 'missing', tagIds: ['matter:missing', 'proj:example'], expected: 'read-verify' },
+      { id: 'explicit-denial', tagIds: ['matter:milestone-0', 'proj:example'], input: { remoteWriteAuthorized: false }, expected: 'read-verify' },
+      { id: 'research', tagIds: ['matter:milestone-0', 'proj:example'],
+        text: '[RSI-RESEARCH/' + 'a'.repeat(64) + ']\n请检查结果', expected: 'read-verify' },
+      { id: 'explicit-read-grant', tagIds: ['matter:milestone-0', 'proj:example'],
+        input: { remoteGrants: [{ role: 'read-verify', slug: 'org/code' }] }, expected: 'read-verify' },
+    ];
+    for (const item of cases) {
+      const text = item.text ?? '请安排工作 ' + item.id;
+      const authority = resolveChatDeliveryAuthority(item.input ?? {}, { store: runtime.store, binding,
+        requestedTagIds: item.tagIds, text });
+      assert.equal(authority.remoteWriteAuthorized, item.expected === 'branch-write' ? true : item.input?.remoteWriteAuthorized,
+        item.id);
+      const origin = { source: 'user', userMessageId: 'milestone-order-' + item.id, conversationId: binding.conversationId,
+        text, at: new Date().toISOString(), userContext: { tags: [{ id: 'proj:example', kind: 'project', name: 'Example' }] },
+        ...authority };
+      const request = runtime.captureWorkspaceOrder(config, { operation: 'submit',
+        input: { operation: 'new', request: { quote: text, summary: text } }, origin });
+      const result = gateway.submit(request.input, request.origin);
+      assert.equal(result.status, 'queued');
+      await runtime.recordWorkspaceOrigin(config, 'jarvis:' + result.commandId);
+      const row = hub.db.prepare('SELECT userOriginGrant,remoteGrant FROM work_repo_grants WHERE workRef=? AND originId=?')
+        .get(result.workRef, result.commandId);
+      assert.equal(row.userOriginGrant, item.expected, item.id);
+      const grant = JSON.parse(row.remoteGrant);
+      assert.equal(grant.role, item.expected, item.id);
+      assert.equal(grant.allowPush, item.expected === 'branch-write', item.id);
+      if (item.expected === 'branch-write') {
+        for (const action of ['git_push', 'gh_pr_create', 'gh_pr_edit'])
+          assert.ok(grant.allowedActions.includes(action), `${item.id}: missing ${action}`);
+        assert.equal(grant.allowedActions.includes('gh_pr_merge'), false, item.id);
+        assert.equal(grant.allowedActions.includes('prod_deploy'), false, item.id);
+      } else assert.deepEqual(grant.allowedActions, [], item.id);
+    }
+  } finally { ledger.close(); await runtime.close(); }
+});
+
 async function registeredProject(t, aliases = ['system']) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'sj-registered-')));
   const store = new SharedTaskStore({ dataRoot: join(root, 'hub'), tmutil: false });

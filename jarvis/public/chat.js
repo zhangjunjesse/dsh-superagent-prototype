@@ -3443,7 +3443,7 @@
       ? activeStream.entry.payload : turns.find(turn => turn.id === activeId && turn.status === 'streaming');
     return Boolean(!current?.selectedWorkRef && current?.contextTagIds?.includes('matter:' + matterId));
   };
-  jarvis.submitFromMatter = async ({ matterId, text, workRef, questionId, contextTagIds } = {}) => {
+  jarvis.submitFromMatter = async ({ matterId, text, workRef, questionId, contextTagIds, remoteWriteAuthorized } = {}) => {
     if (!jarvis.canSubmitFromMatter()) {
       const error = '对话正忙或尚未就绪';
       return { submitted: false, admitted: Promise.resolve({ ok: false, error }), settled: Promise.resolve({ ok: false, status: 'failed', error, hasWork: false }) };
@@ -3472,6 +3472,7 @@
       ...(workRef ? { selectedWorkRef: workRef } : { cancelReplyContext: true }),
       ...(liveQuestionId ? { selectedQuestionId: liveQuestionId } : {}),
       ...(mergedIds.length ? { contextTagIds: mergedIds } : {}),
+      ...(typeof remoteWriteAuthorized === 'boolean' ? { remoteWriteAuthorized } : {}),
     }, {
       projectDispatch: !workRef && mergedIds.some(id => id.startsWith('proj:')) && mergedIds.some(id => id.startsWith('matter:')),
       onAdmitted: resolveAdmitted, onSettled: resolveSettled, ...(contextTags?.length ? { contextTags } : {}),
