@@ -23,6 +23,8 @@ import {
 const packageHealth = fileURLToPath(new URL('../../scripts/rsi-package-health.mjs', import.meta.url));
 const updaterScripts = ['scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs'];
 const migrationScript = 'scripts/migrate-v2-architecture.mjs';
+const recoveryScript = 'scripts/recover-planning-handoff.mjs';
+const packagedScripts = new Set([migrationScript, recoveryScript]);
 const migrationSources = 'src/**/*.ts';
 const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
 
@@ -121,7 +123,9 @@ export function assembleSnapshot(sourceDir, snapshotPath, current, nodePath, man
     const source = join(sourceDir, name), target = join(snapshotPath, name);
     const stat = lstatSync(source);
     if (stat.isSymbolicLink() || realpathSync(source) !== source) throw new Error(`发布文件不能通过链接读取。请检查 ${name}。`);
-    if (name === migrationScript && !stat.isFile()) throw new Error('迁移脚本必须是普通文件。');
+    if (packagedScripts.has(name) && !stat.isFile()) {
+      throw new Error(name === migrationScript ? '迁移脚本必须是普通文件。' : '恢复脚本必须是普通文件。');
+    }
     if (stat.isDirectory()) {
       if (['node_modules', '.git', '.artifacts'].includes(name.split('/').at(-1))) return;
       if (!pattern) mkdirSync(target, { recursive: true });
@@ -146,9 +150,11 @@ export function assembleSnapshot(sourceDir, snapshotPath, current, nodePath, man
       // descending, including those that don't themselves match the glob.
       copy('src', migrationSources);
       if (![...copied].some(file => file.startsWith('src/'))) throw new Error('发布包缺少迁移需要的 TypeScript 文件。');
-    } else if (name === migrationScript) {
+    } else if (packagedScripts.has(name)) {
       copy(name);
-      if (!copied.has(name)) throw new Error('发布包缺少迁移脚本，请检查 ' + name + '。');
+      if (!copied.has(name)) {
+        throw new Error((name === migrationScript ? '发布包缺少迁移脚本，请检查 ' : '发布包缺少恢复脚本，请检查 ') + name + '。');
+      }
     } else {
       if (!/^(?:lib|cordis\.patch\.yml|prompts|skills|README\.md|jarvis\/(?:dsh|model-test|process-runtime|operation-logs|workspace-hub|public|DSH-INTEGRATION\.md|[\w.-]+\.mjs)|scripts\/rsi-[\w.-]+\.mjs)$/.test(name)) {
         throw new Error(`发布清单中有未核对的路径，请检查 ${name}。`);

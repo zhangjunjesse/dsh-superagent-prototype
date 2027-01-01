@@ -69,7 +69,7 @@ test('the repository release manifest covers the migration command and its compl
   const services = await migrationServices();
   assert.equal(typeof services.Store, 'function');
   assert.equal(typeof services.Prompts, 'function');
-  for (const name of [script, 'src/app/prompts.ts']) {
+  for (const name of [script, 'scripts/recover-planning-handoff.mjs', 'src/app/prompts.ts']) {
     const file = join(snapshot, name);
     rmSync(file);
     assert.throws(() => verifySnapshotIntegrity(snapshot, manifest.integritySha256), /完整性/);
@@ -77,6 +77,37 @@ test('the repository release manifest covers the migration command and its compl
     assert.throws(() => verifySnapshotIntegrity(snapshot, manifest.integritySha256), /完整性/);
     writeFileSync(file, readFileSync(join(source, name)));
     assert.ok(verifySnapshotIntegrity(snapshot, manifest.integritySha256));
+  }
+});
+
+test('snapshot assembly accepts the repository release manifest with isolated dependencies', t => {
+  const home = temporary(t), source = join(home, 'source'), snapshot = join(home, 'snapshot');
+  const { name, files } = readJson(new URL('../package.json', import.meta.url));
+  writeJsonAtomic(join(source, 'package.json'), { name, files });
+  mkdirSync(join(source, 'node_modules'));
+  // Give each directory and glob one matching file. Use literal manifest paths as-is.
+  const samples = new Map([
+    ['lib', 'lib/index.js'], ['locale/*.json', 'locale/en.json'], ['prompts', 'prompts/main.md'],
+    ['skills', 'skills/example/SKILL.md'], ['src/**/*.ts', 'src/app/main.ts'],
+    ['jarvis/dsh', 'jarvis/dsh/index.mjs'], ['jarvis/model-test', 'jarvis/model-test/index.mjs'],
+    ['jarvis/process-runtime', 'jarvis/process-runtime/index.mjs'], ['jarvis/operation-logs', 'jarvis/operation-logs/index.mjs'],
+    ['jarvis/workspace-hub', 'jarvis/workspace-hub/index.mjs'], ['jarvis/public', 'jarvis/public/index.html'],
+  ]);
+  const expected = ['package.json'];
+  for (const entry of [...files, 'pnpm-lock.yaml']) {
+    if (entry.startsWith('!')) continue;
+    const path = samples.get(entry) ?? entry;
+    assert.match(path, /^(?:[\w-]+\/)*[\w-][\w.-]*$/);
+    mkdirSync(dirname(join(source, path)), { recursive: true });
+    writeFileSync(join(source, path), path);
+    expected.push(path);
+  }
+  const manifest = assembleSnapshot(source, snapshot, { snapshotPath: source }, process.execPath);
+  assert.equal(manifest.dependencyMode, 'shared');
+  assert.deepEqual(manifest.files, expected.sort());
+  for (const script of ['scripts/migrate-v2-architecture.mjs', 'scripts/recover-planning-handoff.mjs']) {
+    assert.ok(manifest.files.includes(script), script);
+    assert.equal(readFileSync(join(snapshot, script), 'utf8'), script);
   }
 });
 
@@ -97,14 +128,21 @@ test('source expansion limits files to the declared tree and refuses traversal, 
   const { files } = assemble([pattern, '!src/omit.ts']);
   assert.deepEqual(files.filter(path => path.startsWith('src/')), ['src/main.ts', 'src/nested/deep/module.ts']);
   for (const name of ['../other', 'src/../other/**/*.ts', 'src\\..\\other\\**\\*.ts',
-    'src/**/*', 'scripts/*.mjs', 'scripts/../scripts/migrate-v2-architecture.mjs']) {
+    'src/**/*', 'scripts/*.mjs', 'scripts/other.mjs', 'scripts/../scripts/migrate-v2-architecture.mjs',
+    'scripts/../scripts/recover-planning-handoff.mjs']) {
     assert.throws(() => assemble([name]), /未核对的路径/, name);
   }
   symlinkSync(join(source, 'other'), join(source, 'src/nested/link'), dependencyLinkType());
   assert.throws(() => assemble([pattern]), /链接/);
-  const script = 'scripts/migrate-v2-architecture.mjs';
-  symlinkSync(join(source, 'other'), join(source, script), dependencyLinkType());
-  assert.throws(() => assemble([script]), /链接/);
+  const recovery = 'scripts/recover-planning-handoff.mjs';
+  assert.throws(() => assemble([recovery, '!' + recovery]), /发布包缺少恢复脚本/);
+  mkdirSync(join(source, recovery));
+  assert.throws(() => assemble([recovery]), /恢复脚本必须是普通文件/);
+  rmSync(join(source, recovery), { recursive: true });
+  for (const script of ['scripts/migrate-v2-architecture.mjs', recovery]) {
+    symlinkSync(join(source, 'other'), join(source, script), dependencyLinkType());
+    assert.throws(() => assemble([script]), /链接/);
+  }
 });
 
 test('managed staging installs a real frozen local dependency once, keeps the rollback owner and collects only unused entries', t => {
