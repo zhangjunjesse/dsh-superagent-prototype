@@ -54,6 +54,12 @@ function fixture(targetMilestone: 'merged' | 'deployed_prod' | 'pr_ready' | 'dem
   const observeStage = vi.fn(async (query: StageQuery): Promise<StageResponse> =>
     ({ observation, queryDigest: fingerprint(query), sources: producers }))
   const owner = new BusinessVerification(store, Object.assign(async () => undefined, { observeStage }), () => producers)
+  // This fixture starts at QA with an approved design. Keep its verifier separate
+  // from the user's release approval so tests can revoke either independently.
+  if (targetMilestone === 'deployed_prod') owner.requireDesignApproval = current => {
+    expect(current.id).toBe(ticket.id)
+    expect(current.acceptanceSpec?.acceptanceSpecDigest).toBe(spec.acceptanceSpecDigest)
+  }
   const executor = { start: vi.fn(), stop: vi.fn(), deliver: vi.fn() }
   const engine = new Engine({ repo: store, executor, now: () => at, scope: { scope: () => ({ listened: true, observed: false }) },
     outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined }, assessor: { request: vi.fn() },

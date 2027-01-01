@@ -1,3 +1,4 @@
+import { delegatedWorkOf, documentWork, documentPath } from '../../core/delegated-work.ts'
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
@@ -220,6 +221,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const skipped = { reported: false, notification: 'internal_only' }
         if (host.engine.statusSuperseded(current)) return skipped
         const { artifacts } = args
+        const work = delegatedWorkOf(current)
+        if (documentWork(work) && !current.acceptanceSpec && artifacts?.length)
+          throw new Error('本次只能以文字提交方案或评审意见，不能提交文件。')
+        if (documentWork(work) && (args.pr_number != null || args.repository ||
+          artifacts?.some(file => !documentPath(file.path))))
+          throw new Error('本次只接受任务目录中的方案文档和评审意见。')
         const workerHelp = args.help || args.help_resolved?.length || args.help_wait !== undefined
           ? { request: args.help, resolved: args.help_resolved, wait: args.help_wait } : undefined
         if (workerHelp && (!supportsHelp || args.state !== 'progress' || args.human_action !== undefined || args.reply_to_trigger_id
@@ -230,8 +237,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (args.missing_department && (!host.reportMissingDepartment || args.human_action || args.reply_to_trigger_id || args.pr_number))
           throw new Error('A missing department uses its bound automatic wait, without an unrelated human question, answer or PR claim')
         if (args.repository && args.pr_number == null) throw new Error('请同时填写仓库和拉取请求编号。')
-        const ready = args.state === 'ready' && !args.missing_department
-        const proposed: WorkerReport = { state: args.state, summary: args.summary, ...(workerHelp ? { workerHelp } : {}),
+        // A plain-text reviewer can report a different version. Preserve its actual
+        // decision and let the owner re-plan without ever accepting that review.
+        const stale = args.state === 'ready' && work?.kind === 'design_review' && !current.acceptanceSpec &&
+          args.decisions?.some(d => d.title === 'design_review' && d.evidence !== work.planEvidenceId)
+        const ready = args.state === 'ready' && !args.missing_department && !stale
+        const proposed: WorkerReport = { state: stale ? 'blocked' : args.state, summary: args.summary, ...(workerHelp ? { workerHelp } : {}),
           ...(args.human_action !== undefined ? { question: args.human_action } : {}),
           ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
           ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
@@ -319,7 +330,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const decisionText = formatDecisionAudit(args.decisions)
           const artifactText = artifacts?.length ? host.reportArtifacts!(ticketId, artifacts, researchVerification,
             { prefix: [args.summary, decisionText].filter(Boolean).join('\n\n'), status: args.state }, staged?.files) : ''
-          const fullSummary = [args.summary, decisionText, artifactText].filter(Boolean).join('\n\n')
+          const fullSummary = [stale && '评审意见对应的是另一份方案，请核对后重新安排。', args.summary, decisionText, artifactText].filter(Boolean).join('\n\n')
           if (args.missing_department) {
             const wait = host.reportMissingDepartment!(ticketId, args.missing_department, fullSummary)
             return { reported: true, notification: 'orchestrator', department_wait: wait }

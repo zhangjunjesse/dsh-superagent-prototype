@@ -2,15 +2,18 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { reportRelay, resultRelay } from '../src/app/notices.ts'
-import { routerCanReply } from '../src/app/tools/main.ts'
+import { mainTools, routerCanReply, type MainToolsHost } from '../src/app/tools/main.ts'
+import { ScopedRouter } from '../src/app/scoped-router.ts'
 import { TICKET_STATES, withReplySources } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
-import { UserError } from '../src/core/index.ts'
+import { key, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { createProcessRuntime } from '../src/process-runtime/runtime.ts'
+import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { delegatedSummary, localLinks, reviewView } from '../src/process-runtime/delegation-history.ts'
 import { triggerMessage } from '../src/executor/dsh.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
@@ -1141,6 +1144,37 @@ it('shows the local read boundary and accepts only strict report decisions with 
   await expect(report(missing)).rejects.toThrow()
   expect(h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report).toBeUndefined()
   expect(await report(decision)).not.toHaveProperty('terminal_completion')
+})
+
+it('binds direct orchestrator_route acceptance to the Engine decision and delegates design to the coordinator', async () => {
+  const { store, engine } = h.runtime
+  const trigger = feishu('510', '@bot 数据库迁移')
+  h.runtime.receive(trigger)
+  await h.runtime.idle()
+  const workRef = key('source-work', trigger.source, trigger.id)
+  const router = new ScopedRouter(store, 'root')
+  router.isCoordinator = target => target === 'coordinator'
+  const executor = new DelegationExecutor({ instanceId: 'root', workerTools: ['read'], delegationTargets: [
+    { instanceId: 'coordinator', organizationName: '研发管理部', description: '组织研发', tools: ['read'] },
+  ] }, store, engine, vi.fn(), () => false, () => true)
+  const attempt = router.begin({ workRef, requestId: 'routing', task: { text: trigger.text }, text: trigger.text })
+  if (attempt.state !== 'run') throw new Error('Expected a fresh request')
+  const { request } = attempt
+  const host: MainToolsHost = { ...(h.runtime as unknown as { toolHost: MainToolsHost }).toolHost,
+    scopedRouter: router, routerRequest: () => ({ ...request, stage: request.riskProfile.firstStage }),
+    selectTarget(id, target, run) { executor.select(id, target); return run() } }
+  const route = mainTools(host, { id: SessionId(request.sessionId) }).find(tool => tool.name === 'orchestrator_route')!
+  await expect(route.execute(route.schema.parse({ decisions: [{ kind: 'accept', trigger_id: trigger.id,
+    title: '数据库迁移', acknowledgement: '收到，先准备方案。', worktree_name: 'migration', target_instance_id: 'coordinator' }] }),
+  new AbortController().signal)).resolves.toMatchObject({ results: [{ decision: 'accept' }] })
+  const ticket = store.tickets.list()[0]!, first = ticket.assignments[0]!
+  expect(router.decisionLedger.forWork(workRef)).toMatchObject([{ id: ticket.decisionId,
+    ticketId: ticket.id, assignmentId: first.id, targets: ['coordinator'] }])
+  const scope = store.get('router:scope:' + key('root', workRef))
+  expect(scope).toMatchObject({ designOwnerInstanceId: 'coordinator', coordinatorRequiresDesignReview: true })
+  expect(scope).not.toHaveProperty('plan')
+  expect(router.delegatedWork(ticket, first, 'coordinator')).toEqual({
+    kind: 'coordinate', designOwnerInstanceId: 'coordinator', requiresDesignReview: true })
 })
 
 it('refuses malformed parallel route items independently without falling back to a local assignment', async () => {

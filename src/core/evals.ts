@@ -1,7 +1,7 @@
 /** Evals: the Thread-level assessments of queued Triggers, and the Decisions they end with. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { liveTicket, threadKey } from './model.ts'
+import { isPolicyReassess, liveTicket, threadKey } from './model.ts'
 import type { ConsumptionOutcome, Decision, DecisionKind, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
 import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
 import { reasonText, said, type Reason } from './reasons.ts'
@@ -76,6 +76,17 @@ export class Evals extends EnginePart {
     const expired = (thread.expired ?? 0) + 1
     if (expired > REQUEUES) { this.finish(thread, thread.evaluating!, { kind: 'unavailable', reason: [{ code: 'timeout' }] }); return }
     const { id, triggerIds } = thread.evaluating!
+    // startAdmitted temporarily points the disposition at the active evaluation.
+    // An expired retry has no decision of its own. Restore the policy-change
+    // pair while queued so admission never sees a reference to a dead attempt.
+    for (const triggerId of triggerIds) {
+      const disposition = this.repo.triggers.disposition(triggerId)
+      if (disposition?.evalId !== id || !disposition.decisionId || disposition.consumption) continue
+      const prior = this.repo.decisions.get(disposition.decisionId)
+      if (prior && prior.id === disposition.decisionId && prior.threadKey === thread.key &&
+        prior.triggerIds.includes(triggerId) && isPolicyReassess(prior))
+        this.repo.triggers.saveDisposition(triggerId, { ...disposition, evalId: prior.evalId })
+    }
     delete thread.evaluating
     thread.expired = expired
     thread.pending = [...triggerIds, ...thread.pending.filter(item => !triggerIds.includes(item))]

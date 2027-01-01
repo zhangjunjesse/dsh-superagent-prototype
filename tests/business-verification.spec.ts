@@ -2,9 +2,9 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Store as CoreStore } from '../src/app/store.ts'
-import type { Ticket, Trigger } from '../src/core/index.ts'
+import { key, type Ticket, type Trigger } from '../src/core/index.ts'
 import { AcceptanceSpecSchema } from '../src/core/acceptance-spec.ts'
 import { deriveAcceptance } from '../src/core/dispatch.ts'
 import { bindCompletionPolicy, completionContext, stageContext } from '../src/core/completion-policy.ts'
@@ -15,8 +15,9 @@ import { GatewayLedger } from '../src/jarvis-gateway/ledger.ts'
 import { jarvisKind, triggerFor } from '../src/jarvis-gateway/source.ts'
 import { assessBusiness, BusinessVerification, type BusinessQuery, type StageQuery, type StageResponse } from '../src/process-runtime/business-verification.ts'
 import { pinPull } from '../src/process-runtime/pull-policy.ts'
-import { createProcessRuntime } from '../src/process-runtime/runtime.ts'
-import { acceptOriginalReview, controlledNative, routeOriginal } from './fixtures/native-ports.ts'
+import { createProcessRuntime, type ProcessRuntime } from '../src/process-runtime/runtime.ts'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
+import { acceptOriginalReview, controlledNative, originalText, routeOriginal } from './fixtures/native-ports.ts'
 import { browserJob, browserObservations, browserStep } from './fixtures/business-observations.ts'
 
 const plan: BusinessPlan = { requirementsRevision: 'a'.repeat(64), version: 'released', checks: [
@@ -88,7 +89,7 @@ it.each([
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-function deploymentWithRename() {
+function deploymentWithRename(approvedDesign = true) {
   const dir = mkdtempSync(join(tmpdir(), 'review-rename-')), store = new CoreStore(join(dir, 'state.sqlite'))
   onTestFinished(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
   const spec = AcceptanceSpecSchema.parse({ targetMilestone: 'deployed_prod', forbiddenChanges: [],
@@ -134,8 +135,549 @@ function deploymentWithRename() {
   const refresh = () => owner.refresh(ticket.id, 'run', 'review')
   const read = () => store.tickets.get(ticket.id)!
   const verify = (current = read()) => owner.verify(current, current.assignments.at(-1)!)
-  return { binding, candidate, ticket, flat, rename, test, css, build, observeStage, remote, release, refresh, read, save, verify }
+  // These isolated asset tests have no router. Supply only the independent design check.
+  if (approvedDesign) owner.requireDesignApproval = current => { expect(current.id).toBe(ticket.id) }
+  return { store, binding, candidate, ticket, flat, rename, test, css, build, sources, observeStage, remote, release, refresh, read, save, verify, owner, target }
 }
+
+it.each(['merge', 'deploy'] as const)('denies %s of a production ticket before remote checks without a design verifier', async action => {
+  const { owner, target, ticket, remote, observeStage, candidate, flat } = deploymentWithRename(false)
+  candidate.changedFilePaths = flat
+  candidate.pull.renamedFiles = 0
+  if (action === 'merge') {
+    candidate.explicitReleaseApproval = candidate.merge!.approval
+    delete candidate.merge
+    delete candidate.mergedCommit
+    candidate.currentRemoteState.currentBaseSha = candidate.pull.baseSha
+  }
+  await expect(owner.beforeRelease(ticket.id, 'run', 'review', action, target, remote)).rejects.toThrow(/独立评审/)
+  expect(remote).not.toHaveBeenCalled()
+  expect(observeStage).not.toHaveBeenCalled()
+})
+
+async function mergedDesign(targetId: string) {
+  const { ScopedRouter, requiresPersistedDesignReview } = await import('../src/app/scoped-router.ts')
+  const { store, ticket, save, owner, target, remote, observeStage, sources, binding, candidate, flat } = deploymentWithRename(false)
+  const assignment = ticket.assignments[0]!
+  assignment.executionTarget = targetId
+  ticket.acceptanceSpec = assignment.acceptanceSpec = AcceptanceSpecSchema.parse({
+    targetMilestone: 'merged', forbiddenChanges: [], criteria: [{ id: 'cart', description: '购物车样式正确' }], mandatoryIds: ['cart'],
+  })
+  save()
+  const router = new ScopedRouter(store, 'root')
+  router.isCoordinator = id => id === 'coordinator'
+  const workRef = 'work', text = '先独立评审方案，再合并 main'
+  store.triggers.save({ id: 'original', source: 'jarvis', actor: ticket.mandate.actor, human: true, threads: [],
+    at: ticket.createdAt, text, meta: { workRef, userContext: { targetMilestone: 'merged' } } })
+  const turn = router.begin({ workRef, requestId: 'review-design', task: { text }, text })
+  if (turn.state !== 'run') throw new Error('Expected a fresh request')
+  expect(turn.request.riskProfile.requiresDesignReview).toBe(true)
+  router.commit(turn.request, () => ({ id: ticket.decisionId, ticketId: ticket.id, assignmentId: assignment.id,
+    kind: 'dispatch', outcome: 'accepted', summary: text, stage: turn.request.riskProfile.firstStage }))
+  // Keep the candidate otherwise ready to merge so a missed check would reach the branch reader.
+  binding.acceptanceSpecDigest = ticket.acceptanceSpec.acceptanceSpecDigest
+  candidate.changedFilePaths = flat
+  candidate.pull = { ...candidate.pull, ...binding, renamedFiles: 0 }
+  candidate.explicitReleaseApproval = candidate.merge!.approval
+  delete candidate.merge
+  delete candidate.mergedCommit
+  candidate.currentRemoteState = { ...binding, currentBaseSha: binding.baseSha }
+  const observer = Object.assign(async () => undefined, { observeStage })
+  const known = new BusinessVerification(store, observer, () => sources, { instanceId: 'root' })
+  const scoped = new BusinessVerification(store, observer, () => sources, { instanceId: 'root' })
+  scoped.requireDesignApproval = router.requireDesignApproval.bind(router)
+  const original = store.triggers.get('original')!
+  if (original.source !== 'jarvis') throw new Error('Unexpected source')
+  return { store, ticket, assignment, target, owner, known, scoped, original, router, remote, observeStage, requiresPersistedDesignReview,
+    index: 'router:plan-owner:' + key('root', ticket.id), entry: 'router:decision:' + key(key('root', workRef), ticket.decisionId) }
+}
+
+describe('persisted plain plans', () => {
+  // Use the real Core and Router transitions so later damage is the only difference from a valid chain.
+  async function plainPlan(history: typeof histories[number] | 'retried') {
+    const { Engine } = await import('../src/core/index.ts')
+    const { ScopedRouter } = await import('../src/app/scoped-router.ts')
+    const { OriginalProcess } = await import('../src/process-runtime/original-runtime.ts')
+    const { store, ticket, save, owner, target, remote, observeStage, sources, binding, candidate, flat } = deploymentWithRename(false)
+    const router = new ScopedRouter(store, 'root')
+    const engine = new Engine({ repo: store, policy: () => ({ version: 'v', paused: false, evalTimeoutMs: 60_000,
+      admitsInferred: () => false, gate: () => ({ admissible: false, reason: 'not_human' }), revalidate: () => true }),
+      scope: { scope: () => ({ listened: true, observed: false }) }, assessor: { request: vi.fn(), release: vi.fn() },
+      resultReview: { request: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+      outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined } })
+    const workRef = 'work', text = '先出方案，再改按钮', assignment = ticket.assignments[0]!
+    assignment.executionTarget = 'local'
+    ticket.acceptanceSpec = assignment.acceptanceSpec = AcceptanceSpecSchema.parse({
+      targetMilestone: 'merged', forbiddenChanges: [], criteria: [{ id: 'cart', description: '购物车样式正确' }], mandatoryIds: ['cart'],
+    })
+    save()
+    store.triggers.save({ id: ticket.origin.triggerId, source: 'jarvis', actor: ticket.mandate.actor, human: true,
+      threads: [], at: ticket.createdAt, text, meta: { workRef, userContext: { targetMilestone: 'merged' } } })
+    const turn = router.begin({ workRef, requestId: 'plan', task: { text }, text })
+    if (turn.state !== 'run') throw new Error('Expected a plan request')
+    expect(turn.request.riskProfile).toMatchObject({ planFirst: true, requiresDesignReview: false })
+    router.commit(turn.request, () => ({ id: ticket.decisionId, ticketId: ticket.id, assignmentId: assignment.id,
+      kind: 'dispatch', outcome: 'accepted', summary: text, stage: turn.request.riskProfile.firstStage }))
+    const scope = 'router:scope:' + key('root', workRef)
+    const saved = store.get<{ planFirst?: boolean; plan?: { reviewed?: boolean; authors: string[] } }>(scope)!
+    if (history === 'scope lost') store.delete(scope)
+    else if (history === 'reviewed flag' || history === 'no flag' || history === 'request only') {
+      if (history === 'reviewed flag') saved.plan!.reviewed = true
+      else delete saved.planFirst
+      if (history === 'request only') {
+        delete saved.plan
+        store.delete('router:plan-owner:' + key('root', ticket.id))
+        store.delete('router:decision:' + key(key('root', workRef), ticket.decisionId))
+      }
+      store.set(scope, saved)
+    } else if (history !== 'waiting') {
+      const review = assignment.resultReviews![0]!
+      review.contextRef = engine.departmentMatchContext(ticket, assignment)
+      store.tickets.save(ticket)
+      const continueReview = (id: string, summary: string, instructions: string) => {
+        const prior = store.tickets.get(ticket.id)!.assignments.at(-1)!, result = prior.resultReviews!.at(-1)!
+        const next = router.begin({ workRef, requestId: result.id, ticketId: ticket.id, assignmentId: prior.id, text, task: { text } })
+        if (next.state !== 'run') throw new Error('Expected a result review')
+        router.commit(next.request, () => {
+          engine.resolveResultReview(ticket.id, prior.id, result.id, { kind: 'continue', summary, instructions, targetInstanceId: 'dev' })
+          return { id, kind: 'review', outcome: 'continue', summary, evidenceRef: result.evidenceRef }
+        })
+        engine.stageResultReview(ticket.id, store.tickets.get(ticket.id)!.assignments.at(-1)!.id, 'result-' + id, '已完成')
+      }
+      continueReview('check', '方案通过', '改按钮')
+      if (history === 'retried') retryExecution(engine, store.tickets.get(ticket.id)!)
+      if (history === 'continued twice' || history === 'retried' || history === 'later route deleted') continueReview('follow-up', '还要补充测试', '补充测试')
+      const current = store.tickets.get(ticket.id)!, creator = current.assignments[0]!
+      const entry = 'router:decision:' + key(key('root', workRef), 'check')
+      if (history === 'decision deleted') delete creator.resultReviews![0]!.decision
+      if (history === 'decision rejected') store.set(entry, { ...store.get<object>(entry), outcome: 'rejected' })
+      if (history === 'wrong next assignment') store.set(entry, { ...store.get<object>(entry), nextAssignmentId: 'other' })
+      if (history === 'changed report') creator.report!.summary = '另一份方案'
+      if (history === 'changed evidence') creator.resultReviews![0]!.evidenceRef = 'other'
+      if (history === 'wrong author') {
+        const state = store.get<typeof saved>(scope)!
+        state.plan!.authors = ['other']
+        store.set(scope, state)
+      }
+      store.tickets.save(current)
+    }
+    if (history === 'later route deleted') store.delete('router:decision:' + key(key('root', workRef), 'follow-up'))
+    // Keep the PR ready so the only difference between the cases is the planning history.
+    binding.acceptanceSpecDigest = ticket.acceptanceSpec.acceptanceSpecDigest
+    candidate.changedFilePaths = flat
+    candidate.pull = { ...candidate.pull, ...binding, renamedFiles: 0 }
+    candidate.explicitReleaseApproval = candidate.merge!.approval
+    delete candidate.merge
+    delete candidate.mergedCommit
+    candidate.currentRemoteState = { ...binding, currentBaseSha: binding.baseSha }
+    const observer = Object.assign(async () => undefined, { observeStage })
+    const known = new BusinessVerification(store, observer, () => sources, { instanceId: 'root' })
+    const scoped = new BusinessVerification(store, observer, () => sources, { instanceId: 'root' })
+    scoped.requireDesignApproval = router.requireDesignApproval.bind(router)
+    const worker = Object.assign(Object.create(OriginalProcess.prototype), { runtime: { engine: { router: { requests: router } } } })
+    const current = store.tickets.get(ticket.id)!, last = current.assignments.at(-1)!
+    return { current, last, store, router, worker, owner, known, scoped, target, remote, observeStage, binding, scope }
+  }
+
+  function retryExecution(engine: import('../src/core/index.ts').Engine, ticket: Ticket) {
+    const prior = ticket.assignments.at(-1)!
+    engine.stageResultReview(ticket.id, prior.id, 'failure', '执行失败', undefined, { state: 'failed', summary: '执行失败' })
+    const replacement = engine.retryTicket(ticket.id).assignments.at(-1)!
+    engine.stageResultReview(ticket.id, replacement.id, 'retry', '重试完成')
+  }
+
+  async function verifyAccess(h: Awaited<ReturnType<typeof plainPlan>>, allowed: boolean) {
+    const { current, last, router, worker, owner, known, scoped, target, remote, observeStage, binding } = h
+    expect(router.awaitingDesign(current)).toBe(!allowed)
+    if (allowed) expect(() => router.requireDesignApproval(current)).not.toThrow()
+    else expect(() => router.requireDesignApproval(current)).toThrow()
+    expect(worker.permitsWorkerStage(current, 'bash')).toBe(allowed)
+    for (const check of [owner, known, scoped]) {
+      const merge = check.beforeRelease(current.id, last.id, last.resultReviews!.at(-1)!.id, 'merge', target, remote)
+      if (allowed) await expect(merge).resolves.toMatchObject(binding)
+      else await expect(merge).rejects.toThrow()
+    }
+    expect(remote).toHaveBeenCalledTimes(allowed ? 3 : 0)
+    if (!allowed) expect(observeStage).not.toHaveBeenCalled()
+  }
+
+  const histories = ['waiting', 'reviewed flag', 'no flag', 'request only', 'scope lost', 'continued', 'continued twice', 'decision deleted',
+    'decision rejected', 'wrong author', 'changed report', 'changed evidence', 'wrong next assignment', 'later route deleted'] as const
+  it.each(histories)('requires the committed plain plan for worker execution and every merge check (%s)', async history => {
+    await verifyAccess(await plainPlan(history), history === 'continued' || history === 'continued twice')
+  })
+
+  it('denies release when a ticket request loses all three identity fields', async () => {
+    const h = await plainPlan('request only')
+    const row = h.router.lookup('plan')!
+    Reflect.deleteProperty(row, 'requestId')
+    Reflect.deleteProperty(row, 'instanceId')
+    Reflect.deleteProperty(row.decision!, 'instanceId')
+    h.store.set('router:request:' + key('root', 'plan'), row)
+    await verifyAccess(h, false)
+  })
+
+  it('preserves the plan requirement from a lone design review dispatch', async () => {
+    const h = await plainPlan('request only')
+    const dispatch = h.router.lookup('plan')!.decision!
+    h.store.delete('router:request:' + key('root', 'plan'))
+    h.store.set('router:decision:' + key(key('root', 'work'), dispatch.id), { ...dispatch, stage: 'design_review' })
+    await verifyAccess(h, false)
+  })
+
+  for (const history of ['continued twice', 'retried'] as const) {
+    it.each(['valid', 'backdated', 'overlap', 'invalid end', 'missing', 'changed', 'missing time', 'ready', 'blank'] as const)(
+      'checks intermediate evidence and chronology when ' + history + ' (%s)', async change => {
+        const h = await plainPlan(history)
+        const previous = h.current.assignments.at(-2)!, review = previous.resultReviews!.at(-1)!
+        expect(h.router.awaitingDesign(h.current)).toBe(false)
+        expect(review.decision).toMatchObject({ kind: 'continue', assignmentId: h.last.id })
+        if (history === 'retried') expect(h.current.assignments[1]!.endedReason).toBe('retried')
+        if (change === 'backdated') previous.report!.at = review.at = review.decision!.at = '2000-01-01T00:00:00Z'
+        if (change === 'overlap') h.current.assignments[1]!.endedAt = '2099-01-01T00:00:00Z'
+        if (change === 'invalid end') previous.endedAt = 'invalid'
+        if (change === 'missing') delete previous.report
+        if (change === 'changed') previous.report!.summary = '其他报告'
+        if (change === 'missing time') Reflect.deleteProperty(previous.report!, 'at')
+        if (change === 'ready') previous.report!.state = 'ready'
+        if (change === 'blank') review.decision!.summary = ' '
+        h.store.tickets.save(h.current)
+        const delegate = () => h.router.delegatedWork(h.current, h.last, 'dev')
+        if (change === 'valid') expect(delegate()?.kind).toBe('execution')
+        else expect(delegate).toThrow()
+        await verifyAccess(h, change === 'valid')
+      })
+  }
+
+  it.each(['missing instance', 'wrong instance', 'wrong request', 'wrong decision instance', 'all identities changed', 'risk first stage',
+    'owner conflicts with dispatch', 'owner conflicts with assignment'] as const)(
+    'rejects a damaged request-only plan (%s)', async damage => {
+      const h = await plainPlan('request only')
+      const row = h.router.lookup('plan')!
+      expect(row.risk.firstStage).toBe('planning')
+      expect(row.decision).toMatchObject({ ticketId: h.current.id, stage: 'planning', targets: ['root'] })
+      if (damage === 'missing instance') Reflect.deleteProperty(row, 'instanceId')
+      if (damage === 'wrong instance') row.instanceId = 'other'
+      if (damage === 'wrong request') row.requestId = 'other'
+      if (damage === 'wrong decision instance') row.decision!.instanceId = 'other'
+      if (damage === 'all identities changed') {
+        row.requestId = 'other-plan'
+        row.instanceId = row.decision!.instanceId = 'another'
+      }
+      if (damage === 'wrong request' || damage === 'wrong decision instance') {
+        // Even without a risk hint, an inconsistent request identity must stop execution.
+        delete row.decision!.stage
+        Reflect.deleteProperty(row.risk, 'firstStage')
+        Reflect.deleteProperty(row.risk, 'planFirst')
+      }
+      if (damage === 'risk first stage' || damage.startsWith('owner')) delete row.decision!.stage
+      if (damage === 'risk first stage') Reflect.deleteProperty(row.risk, 'planFirst')
+      if (damage.startsWith('owner')) {
+        h.store.set(h.scope, { ...h.store.get<object>(h.scope), designOwnerInstanceId: 'other' })
+        if (damage === 'owner conflicts with assignment') row.decision!.targets = ['other']
+        else {
+          h.current.assignments[0]!.executionTarget = 'other'
+          h.store.tickets.save(h.current)
+        }
+      }
+      h.store.set('router:request:' + key('root', 'plan'), row)
+      await verifyAccess(h, false)
+    })
+
+  it.each([undefined, 'execution'] as const)('rejects a plan author posing as a coordinator with request stage %s', async stage => {
+    const h = await plainPlan('request only'), row = h.router.lookup('plan')!
+    expect(h.router.isCoordinator('dev')).toBe(false)
+    h.current.assignments[0]!.executionTarget = 'dev'
+    h.store.tickets.save(h.current)
+    row.decision!.targets = ['dev']
+    row.decision!.stage = stage
+    h.store.set('router:request:' + key('root', 'plan'), row)
+    // An execution dispatch must contradict a coordinator handoff even with its review flag present.
+    h.store.set(h.scope, { ...h.store.get<object>(h.scope), designOwnerInstanceId: 'dev',
+      coordinatorRequiresDesignReview: stage === 'execution' ? false : undefined })
+    await verifyAccess(h, false)
+    expect(() => h.router.delegatedWork(h.current, h.last, 'dev')).toThrow(/原始派工和方案记录/)
+  })
+
+  for (const reason of ['retried', 'hostRestarted'] as const) {
+    it.each(['report', 'review'])('checks the %s time on an execution attempt ended by ' + reason, async field => {
+      const h = await plainPlan('retried'), attempt = h.current.assignments[1]!
+      expect(attempt.endedReason).toBe('retried')
+      attempt.endedReason = reason
+      expect(h.router.awaitingDesign(h.current)).toBe(false)
+      const evidence = field === 'report' ? attempt.report! : attempt.resultReviews!.at(-1)!
+      evidence.at = new Date(Date.parse(attempt.endedAt!) + 1).toISOString()
+      h.store.tickets.save(h.current)
+      await verifyAccess(h, false)
+    })
+  }
+
+  it.each(['early assignment', 'invalid assignment', 'late decision', 'early decision', 'invalid review', 'late report'] as const)(
+    'rejects broken chronology on the second continuation (%s)', async damage => {
+      const h = await plainPlan('continued twice')
+      expect(h.router.awaitingDesign(h.current)).toBe(false)
+      const previous = h.current.assignments[1]!, review = previous.resultReviews!.at(-1)!
+      expect(review.decision).toMatchObject({ kind: 'continue', assignmentId: h.last.id })
+      const shift = (at: string, delta: number) => new Date(Date.parse(at) + delta).toISOString()
+      if (damage === 'early assignment') h.last.createdAt = shift(previous.createdAt, -1)
+      if (damage === 'invalid assignment') h.last.createdAt = '2026-02-30T00:00:00.000Z'
+      if (damage === 'late decision') review.decision!.at = shift(h.last.createdAt, 1)
+      if (damage === 'early decision') review.decision!.at = shift(review.at, -1)
+      if (damage === 'invalid review') review.at = 'invalid'
+      if (damage === 'late report') previous.report!.at = shift(review.at, 1)
+      h.store.tickets.save(h.current)
+      expect(() => h.router.delegatedWork(h.current, h.last, 'dev')).toThrow()
+      await verifyAccess(h, false)
+    })
+})
+
+it.each([undefined, 'other'])('retains coordinator review through the decision order index with work hint %s', async workRef => {
+  const { store, ticket, assignment, target, owner, known, scoped, original, router, remote, observeStage, index, entry } =
+    await mergedDesign('coordinator')
+  store.delete(entry)
+  store.delete(index)
+  store.delete('router:request:' + key('root', 'review-design'))
+  store.triggers.save({ ...original, meta: { ...original.meta, workRef } })
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  for (const check of [owner, known, scoped])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow()
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+})
+
+it.each(['missing work', 'wrong work', 'wrong instance', 'legacy'])('blocks merge and redispatch on a damaged indexed coordinator scope (%s)', async damage => {
+  const { store, ticket, assignment, target, owner, known, scoped, original, router, remote, observeStage, index, entry } =
+    await mergedDesign('coordinator')
+  store.delete(entry)
+  store.delete(index)
+  store.delete('router:request:' + key('root', 'review-design'))
+  store.triggers.save({ ...original, meta: { ...original.meta, workRef: undefined } })
+  const work = key('root', 'work'), name = 'router:scope:' + work
+  const scope = store.get<{ instanceId?: string; workRef?: string }>(name)!
+  expect(store.get('router:decision-id:' + key(work, '1'))).toBe(key(work, ticket.decisionId))
+  if (damage === 'missing work' || damage === 'legacy') delete scope.workRef
+  if (damage === 'legacy') delete scope.instanceId
+  if (damage === 'wrong work') scope.workRef = 'other'
+  if (damage === 'wrong instance') scope.instanceId = 'another'
+  store.set(name, scope)
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  for (const check of [owner, known, scoped])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(/原始派工和方案记录/)
+  expect(remote).not.toHaveBeenCalled()
+  expect(observeStage).not.toHaveBeenCalled()
+  const text = '核对清单', next = router.begin({ workRef: 'other', requestId: 'other', task: { text }, text })
+  if (next.state !== 'run') throw new Error('Expected a fresh request')
+  expect(() => router.commit(next.request, () => ({ id: ticket.decisionId, ticketId: ticket.id, assignmentId: assignment.id,
+    kind: 'dispatch', outcome: 'accepted', summary: text, stage: 'execution' }))).toThrow(/原始派工和方案记录/)
+  expect(router.decisionLedger.forWork('other')).toEqual([])
+  expect(router.isActive(next.request)).toBe(true)
+})
+
+it.each(['local', 'coordinator'])('refuses a merged release without a verifier for a persisted %s design', async targetId => {
+  const { store, ticket, assignment, target, owner, known, scoped, original, remote, observeStage, requiresPersistedDesignReview } =
+    await mergedDesign(targetId)
+  await expect(owner.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(/独立评审/)
+  for (const workRef of [undefined, 'unrelated']) {
+    store.triggers.save({ ...original, meta: { ...original.meta, workRef } })
+    expect(requiresPersistedDesignReview(store, ticket, 'root')).toBe(true)
+    expect(requiresPersistedDesignReview(store, ticket)).toBe(true)
+    for (const check of [owner, known, scoped])
+      await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(/独立评审/)
+  }
+  expect(remote).not.toHaveBeenCalled()
+  expect(observeStage).not.toHaveBeenCalled()
+})
+
+it.each(['local', 'coordinator'])('retains the original merged request review requirement when the %s flag disappears', async targetId => {
+  const { store, ticket, assignment, target, owner, known, scoped, router, remote, observeStage, requiresPersistedDesignReview } =
+    await mergedDesign(targetId)
+  const name = 'router:scope:' + key('root', 'work')
+  const flag = targetId === 'local' ? 'independent' : 'coordinatorRequiresDesignReview'
+  const saved = store.get<Record<string, unknown>>(name)!
+  expect(saved[flag]).toBe(true)
+  expect(router.lookup('review-design')?.risk.requiresDesignReview).toBe(true)
+  store.set(name, { ...saved, [flag]: undefined })
+  const missing = targetId === 'local' ? /独立评审/ : /原始派工和方案记录/
+  for (const check of [scoped, known, owner])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(missing)
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  for (const instance of ['root', undefined]) {
+    const required = () => requiresPersistedDesignReview(store, ticket, instance)
+    if (targetId === 'local') expect(required()).toBe(true)
+    else expect(required).toThrow(missing)
+  }
+})
+
+it.each([
+  ['local', 'current'], ['local', 'legacy'], ['coordinator', 'current'], ['coordinator', 'legacy'],
+])('preserves independent review from the surviving %s plan or index (%s scope)', async (targetId, generation) => {
+  const { store, ticket, assignment, target, owner, known, scoped, original, router, remote, observeStage, index, entry } =
+    await mergedDesign(targetId)
+  const scope = 'router:scope:' + key('root', 'work')
+  const saved = store.get<Record<string, unknown>>(scope)!
+  if (generation === 'legacy') store.set(scope, { ...saved, instanceId: undefined, workRef: undefined })
+  else expect(saved).toMatchObject({ instanceId: 'root', workRef: 'work' })
+  store.delete(entry)
+  store.delete('router:request:' + key('root', 'review-design'))
+  if (targetId === 'local') {
+    expect(saved).toMatchObject({ plan: { ticketId: ticket.id }, independent: true })
+    store.delete(index)
+    store.triggers.save({ ...original, meta: { ...original.meta, workRef: undefined } })
+  } else {
+    expect(saved.coordinatorRequiresDesignReview).toBe(true)
+    expect(store.get(index)).toBe('work')
+  }
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  for (const check of [owner, known, scoped])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow()
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['local', 'wrong instance'], ['local', 'unfinished plan'], ['coordinator', 'wrong instance'],
+  ['coordinator', 'missing index'], ['coordinator', 'legacy missing index'], ['coordinator', 'only index'],
+])('blocks a merge on partial %s review history (%s)', async (targetId, history) => {
+  const { store, ticket, assignment, target, owner, known, scoped, original, router, remote, observeStage, index, entry } =
+    await mergedDesign(targetId)
+  const scope = 'router:scope:' + key('root', 'work')
+  const saved = store.get<Record<string, unknown>>(scope)!
+  store.delete('router:request:' + key('root', 'review-design'))
+  if (history === 'unfinished plan') {
+    expect(saved).toMatchObject({ planFirst: true, independent: true, plan: { ticketId: ticket.id } })
+    delete saved.independent
+  } else {
+    store.delete(entry)
+    if (targetId === 'local' || history.endsWith('missing index')) store.delete(index)
+    if (targetId === 'local') store.triggers.save({ ...original, meta: { ...original.meta, workRef: undefined } })
+    if (history === 'wrong instance') saved.instanceId = 'other'
+    if (history === 'legacy missing index') {
+      delete saved.instanceId
+      delete saved.workRef
+    }
+  }
+  if (history === 'only index') store.delete(scope)
+  else store.set(scope, saved)
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  for (const check of [owner, known, scoped])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow()
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+})
+
+it('checks the surviving coordinator index before a detached merge when the dispatch is missing', async () => {
+  const { store, ticket, assignment, target, owner, known, scoped, router, remote, observeStage, index, entry } =
+    await mergedDesign('coordinator')
+  store.delete(entry)
+  expect(store.get(index)).toBe('work')
+  for (const check of [owner, known, scoped])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(/原始派工和方案记录/)
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+})
+
+it('recovers review risk only from the matching instance, work and ticket or the original unticketed request', async () => {
+  const { store, ticket, router, requiresPersistedDesignReview } = await mergedDesign('coordinator')
+  const scope = 'router:scope:' + key('root', 'work')
+  // Keep the coordinator binding intact so only the matching request adds the review obligation.
+  store.set(scope, { ...store.get<object>(scope), coordinatorRequiresDesignReview: false })
+  const request = 'router:request:' + key('root', 'review-design')
+  const saved = router.lookup('review-design')!
+  const check = (expected: boolean) => {
+    expect(router.awaitingDesign(ticket)).toBe(expected)
+    expect(requiresPersistedDesignReview(store, ticket, 'root')).toBe(expected)
+    expect(requiresPersistedDesignReview(store, ticket)).toBe(expected)
+  }
+  const unrelated = { ...saved, ticketId: 'other', decision: { ...saved.decision!, id: 'other', ticketId: 'other' } }
+  const unticketed = { ...saved, ticketId: undefined, decision: undefined }
+  for (const row of [unrelated, { ...unticketed, workRef: 'another' }]) {
+    store.set(request, row)
+    check(false)
+  }
+  // An unrelated instance can use the same request ID at its own address.
+  const otherRequest = 'router:request:' + key('another', saved.requestId)
+  store.set(otherRequest, { ...unticketed, instanceId: 'another' })
+  check(false)
+  store.delete(otherRequest)
+  // The same identity at root's address contradicts the persisted owner.
+  for (const row of [unticketed, saved]) {
+    store.set(request, { ...row, instanceId: 'another' })
+    expect(router.awaitingDesign(ticket)).toBe(true)
+    expect(() => requiresPersistedDesignReview(store, ticket, 'root')).toThrow(/原始派工和方案记录/)
+    expect(() => requiresPersistedDesignReview(store, ticket)).toThrow(/原始派工和方案记录/)
+  }
+  // A linked request under a second work reference is a conflict, even without its risk flag.
+  store.set(request, { ...saved, workRef: 'another', risk: { ...saved.risk, requiresDesignReview: false } })
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  expect(() => requiresPersistedDesignReview(store, ticket, 'root')).toThrow(/原始派工和方案记录/)
+  expect(() => requiresPersistedDesignReview(store, ticket)).toThrow(/原始派工和方案记录/)
+  for (const row of [{ ...unrelated, ticketId: ticket.id }, { ...unrelated, decision: { ...unrelated.decision, id: ticket.decisionId } },
+    unticketed, saved]) {
+    store.set(request, row)
+    check(true)
+  }
+})
+
+it.each(['both', 'index only', 'ledger only', 'request only'])('refuses a second workRef for the same dispatch with %s retained', async retained => {
+  const { store, ticket, assignment, router, index, entry } = await mergedDesign('coordinator')
+  if (retained === 'index only' || retained === 'request only') store.delete(entry)
+  if (retained === 'ledger only' || retained === 'request only') store.delete(index)
+  const text = '核对订单', next = router.begin({ workRef: 'other', requestId: 'other', task: { text }, text })
+  if (next.state !== 'run') throw new Error('Expected a fresh request')
+  expect(() => router.commit(next.request, () => ({ id: ticket.decisionId, ticketId: ticket.id, assignmentId: assignment.id,
+    kind: 'dispatch', outcome: 'accepted', summary: text, stage: 'execution' }))).toThrow(/原始派工和方案记录/)
+  expect(store.get(index)).toBe(retained === 'ledger only' || retained === 'request only' ? undefined : 'work')
+  expect(router.decisionLedger.forWork('other')).toEqual([])
+  expect(router.isActive(next.request)).toBe(true)
+})
+
+it('keeps the original coordinator review requirement from a request alone after losing the dispatch, index and hint', async () => {
+  const { store, ticket, assignment, owner, known, scoped, router, target, remote, observeStage, original, index, entry } =
+    await mergedDesign('coordinator')
+  store.delete(entry)
+  store.delete(index)
+  expect(router.lookup('review-design')?.decision).toMatchObject({ ticketId: ticket.id, id: ticket.decisionId })
+  for (const workRef of ['work', undefined]) {
+    store.triggers.save({ ...original, meta: { ...original.meta, workRef } })
+    expect(router.awaitingDesign(ticket)).toBe(true)
+    for (const check of [owner, known, scoped])
+      await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow()
+    expect(observeStage).not.toHaveBeenCalled()
+    expect(remote).not.toHaveBeenCalled()
+  }
+})
+
+it.each(['duplicate with index', 'duplicate with hint', 'wrong index', 'wrong assignment', 'wrong decision'])(
+  'rejects a historical dispatch conflict before checking the remote branch (%s)', async conflict => {
+    const { store, router, ticket, assignment, owner, known, scoped, original, target, remote, observeStage, index, entry } =
+      await mergedDesign(conflict === 'wrong assignment' || conflict === 'wrong decision' ? 'local' : 'coordinator')
+    if (conflict.startsWith('duplicate')) {
+      router.decisionLedger.append('other', { id: ticket.decisionId, ticketId: ticket.id, assignmentId: assignment.id,
+        kind: 'dispatch', outcome: 'accepted', summary: '核对订单', targets: ['coordinator'], stage: 'execution' })
+      store.set('router:scope:' + key('root', 'other'), { epoch: 1, turns: 1, bytes: 1, designOwnerInstanceId: 'coordinator' })
+      if (conflict === 'duplicate with index') store.set(index, 'other')
+      else {
+        store.delete(index)
+        store.triggers.save({ ...original, meta: { ...original.meta, workRef: 'other' } })
+      }
+    } else if (conflict === 'wrong index') {
+      store.set(index, 'other')
+      store.set('router:scope:' + key('root', 'other'), { epoch: 1, turns: 1, bytes: 1, plan: { ticketId: ticket.id, authors: ['root'] } })
+    } else {
+      const dispatch = router.decisionLedger.dispatch('work', ticket.decisionId)!
+      store.set(entry, { ...dispatch, [conflict === 'wrong assignment' ? 'assignmentId' : 'id']: 'stale' })
+    }
+    for (const check of [known, scoped])
+      await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(/原始派工和方案记录/)
+    await expect(owner.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote))
+      .rejects.toThrow(/原始派工和方案记录|独立评审/)
+    expect(observeStage).not.toHaveBeenCalled()
+    expect(remote).not.toHaveBeenCalled()
+    expect(router.awaitingDesign(ticket)).toBe(true)
+  })
 
 it.each(['flat-truncated', 'mixed-object', 'mixed-modified', 'mixed-companion', 'conflicting filename', 'conflicting oldPath'])(
   'R7-02 / R7-05 · rejects %s before deployment and on a live or saved review', async scenario => {
@@ -617,6 +1159,37 @@ it.each(['ordinary', 'no observer', 'invalid plan', 'mixed batch', 'live files']
       released: { binding, action: 'deploy', evidenceRef: 'deploy/7' },
     }] } }
   })
+  const proposal = '核对版本，按原验收标准检查首页和刷新结果，失败时恢复上一版本。'
+  let planEvidenceId = '', approved = false
+  const peer = controlledNative(async turn => {
+    if (!turn.text.startsWith('{')) return
+    const card = JSON.parse(turn.text)
+    if (turn.policy.role === 'orchestrator') {
+      await routeOriginal(turn, '独立核对生产更新方案')
+      return
+    }
+    if (!card.ticket_id && !card.trigger_id) return
+    const ticket = reviewer['original'].runtime.store.tickets.get(turn.policy.ticketId!)!
+    const assignment = await originalText(turn, 'delegation/' + ticket.origin.triggerId + '/assignment')
+    expect(assignment).toContain(proposal)
+    expect(assignment).toContain(planEvidenceId)
+    expect(turn.policy.documentOnly).toBe(true)
+    await turn.tool('orchestrator_report', { state: 'ready', summary: '已核对版本、验收和恢复步骤。', decisions: [
+      { title: 'design_review', chosen: 'approved', evidence: planEvidenceId, situation: '核对更新方案', rationale: '包括原验收要求和失败恢复。' },
+    ] })
+  })
+  const peerWorkspace = join(dir, 'review-workspace')
+  mkdirSync(peerWorkspace)
+  const reviewer: ProcessRuntime = createProcessRuntime({ instanceId: 'design', organizationName: '设计评审', brainName: 'design',
+    stateDir: join(dir, 'design'), workspace: peerWorkspace, model: { provider: 'controlled', model: 'fixture' },
+    workerTools: ['read'], maxWorkers: 1, allowedParents: ['root'] }, {
+    taskMaterials: declaredTaskMaterials, async cancel() {},
+    async authorizePull(request) { return node.authorizePull({ receiver: 'design', request }) },
+    async run(request) {
+      await reviewer.tool({ ...request, name: 'delegation_prepare', args: { summary: '核对指定方案。' } })
+      return { status: 'complete', text: '已接收。' }
+    },
+  }, { native: peer.native })
   const native = controlledNative(async turn => {
     if (!turn.text.startsWith('{')) return
     const card = JSON.parse(turn.text)
@@ -624,12 +1197,38 @@ it.each(['ordinary', 'no observer', 'invalid plan', 'mixed batch', 'live files']
       const { engine, store } = node['original'].runtime
       const ref = { source: 'github-pr', id: 'org/shop#7' }
       const ticket = store.tickets.get(turn.policy.ticketId!)!
+      if (ticket.assignments.length === 1) {
+        await turn.tool('orchestrator_report', { state: 'ready', summary: proposal })
+        return
+      }
+      expect(approved).toBe(true)
+      expect(ticket.assignments).toHaveLength(3)
       engine.bindThread(ticket.id, scenario === 'live files'
         ? verifiedPullRef(ref, ticket, 'org/shop', target.repoId, undefined, false) : ref, false)
       engine.threadClosed(ref, 'merged', new Date().toISOString())
       await turn.tool('orchestrator_report', { state: 'ready', summary: '已完成测试和复核。' })
     } else if (card.kind === 'candidate') await routeOriginal(turn, 'Review the release')
     else if (card.kind === 'result_review') {
+      if (card.nextStage === 'design_review' || card.nextStage === 'execution') {
+        const review = card.nextStage === 'design_review'
+        if (review) {
+          expect(card.summary).toContain(proposal)
+          expect(card.planEvidenceId).toBe(card.evidence_ref)
+          planEvidenceId = card.planEvidenceId
+          await expect(acceptOriginalReview(turn, quote)).rejects.toThrow(/独立评审/)
+        } else {
+          expect(card.planEvidenceId).toBe(planEvidenceId)
+          expect(card.reviewerInstanceId).toBe('design')
+          expect(card.reviewDecisionId).toMatch(/^dec-/)
+          approved = true
+        }
+        await turn.tool('orchestrator_result_review', { ticket_id: card.ticket_id, assignment_id: card.assignment_id,
+          review_id: card.review_id, decision: { kind: 'continue', summary: review ? '请独立核对方案。' : '方案已通过独立评审。',
+            instructions: review ? '请核对这份方案。' + proposal : '按已通过的方案核对本次生产更新。',
+            ...(review && { target_instance_id: 'design' }) } })
+        return
+      }
+      expect(approved).toBe(true)
       if (blocked) await expect(acceptOriginalReview(turn, quote)).rejects.toThrow(/缺少同版本/)
       else if (mixed) {
         await expect(acceptOriginalReview(turn, quote)).rejects.toThrow(/生产实测/)
@@ -658,13 +1257,21 @@ it.each(['ordinary', 'no observer', 'invalid plan', 'mixed batch', 'live files']
       reviewed = true
     }
   })
-  const node = createProcessRuntime({ instanceId: 'root', organizationName: 'root', brainName: 'root', stateDir: join(dir, 'state'),
-    workspace, model: { provider: 'controlled', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1 }, {
+  const targets = [{ instanceId: 'design', organizationName: '设计评审', description: '独立评审方案', tools: ['read' as const] }]
+  const node: ProcessRuntime = createProcessRuntime({ instanceId: 'root', organizationName: 'root', brainName: 'root', stateDir: join(dir, 'state'),
+    workspace, model: { provider: 'controlled', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1, delegationTargets: targets }, {
+    taskMaterials: declaredTaskMaterials,
+    async delegationCatalog() { return { targets, readyInstanceIds: ['design'] } },
+    async delegate(request) {
+      const envelope = { sourceInstanceId: 'root', request }
+      return ['query', 'stop'].includes(request.operation) ? reviewer.lifecycleDelegation(envelope) : reviewer.delegation(envelope)
+    },
     async authorizePull() { throw new Error('No transfer') }, async cancel() {}, async run() { throw new Error('No chat') },
     ticketPolicy: () => ({ joinBarrier: [target] }),
     businessEvidence: Object.assign(scenario === 'no observer' ? async () => undefined : observer, { observeStage }),
   }, { native: native.native })
   try {
+    await reviewer.ready
     const delegated = node['original'].delegated
     const local = delegated.businessProducers.bind(delegated)
     vi.spyOn(delegated, 'businessProducers').mockImplementation(ticket => [...local(ticket), ...sources])
@@ -673,6 +1280,7 @@ it.each(['ordinary', 'no observer', 'invalid plan', 'mixed batch', 'live files']
       origin: { conversationId: 'one', userMessageId: 'turn', source: 'user', text, at: new Date().toISOString(), userContext } })
     await vi.waitFor(async () => {
       const { items } = await node.gatewayRequest({ operation: 'events', conversationId: 'one' }) as { items: GatewayEvent[] }
+      expect(peer.errors).toEqual([])
       expect(native.errors).toEqual([])
       expect(reviewed).toBe(true)
       expect(observeStage).toHaveBeenCalled()
@@ -690,7 +1298,7 @@ it.each(['ordinary', 'no observer', 'invalid plan', 'mixed batch', 'live files']
         if (mixed) expect(results[0]?.verifications).toMatchObject([{ matterId: planned.matterId, outcome: 'passed' }])
         else expect(results[0]?.verifications).toBeUndefined()
       }
-    }, { timeout: 6000 })
+    }, { timeout: 15000 })
     if (scenario === 'no observer') {
       const store = node['original'].runtime.store, ticket = store.tickets.list()[0]!
       const origin = store.triggers.get(ticket.origin.triggerId)!
@@ -732,8 +1340,8 @@ it.each(['ordinary', 'no observer', 'invalid plan', 'mixed batch', 'live files']
         expect(ledger.eventPage('one').items).toEqual(published)
       } finally { ledger.close() }
     }
-  } finally { await node.close(); rmSync(dir, { recursive: true, force: true }) }
-}, 12000)
+  } finally { await node.close(); await reviewer.close(); rmSync(dir, { recursive: true, force: true }) }
+}, 25000)
 
 it('requires a plan and fresh job evidence on a new rework ticket without predecessor inputs', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rework-')), store = new CoreStore(join(root, 'state.sqlite'))
@@ -996,4 +1604,102 @@ it('allows a service operation when the original SOP calls for it, and rejects a
     const changed = { ...q, requirements }
     expect(assessBusiness(changed, receipt(changed)).outcome).toBe('incomplete')
   }
+})
+
+it('checks an unticketed request against a legacy local plan before a detached merge', async () => {
+  const { store, ticket, assignment, router, owner, original, target, remote, observeStage, index, entry, requiresPersistedDesignReview } =
+    await mergedDesign('local')
+  const scope = 'router:scope:' + key('root', 'work')
+  const request = router.lookup('review-design')!
+  store.delete(index)
+  store.delete(entry)
+  store.set('router:request:' + key('root', 'review-design'), { ...request, ticketId: undefined, decision: undefined })
+  store.set(scope, { ...store.get<object>(scope), independent: undefined, planFirst: undefined, designOwnerInstanceId: undefined })
+  expect(store.get(scope)).toMatchObject({ plan: { ticketId: ticket.id } })
+  for (const workRef of ['work', undefined]) {
+    store.triggers.save({ ...original, meta: { ...original.meta, workRef } })
+    expect(router.awaitingDesign(ticket)).toBe(true)
+    expect(requiresPersistedDesignReview(store, ticket, 'root')).toBe(true)
+    await expect(owner.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(/独立评审/)
+    expect(requiresPersistedDesignReview(store, ticket)).toBe(true)
+  }
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+})
+
+it.each(['local plan', 'external owner', 'dispatch only'] as const)(
+  'preserves the original planning dispatch across all merge checks (%s)', async history => {
+    const { store, ticket, assignment, router, owner, known, scoped, target, remote, observeStage, index } = await mergedDesign('dev')
+    const scope = 'router:scope:' + key('root', 'work')
+    const saved = store.get<Record<string, unknown>>(scope)!
+    expect(saved).toMatchObject({ designOwnerInstanceId: 'root', plan: { ticketId: ticket.id, authors: ['dev'] } })
+    expect(router.decisionLedger.dispatch('work', ticket.decisionId)).toMatchObject({ stage: 'planning', targets: ['dev'] })
+    expect(router.delegatedWork(ticket, assignment, 'dev')?.kind).toBe('planning')
+
+    // Only the dispatch is guaranteed to survive. Naming the author as owner cannot transfer responsibility.
+    store.delete(index)
+    store.delete('router:request:' + key('root', 'review-design'))
+    delete saved.independent
+    delete saved.planFirst
+    if (history !== 'local plan') delete saved.plan
+    if (history !== 'dispatch only') saved.designOwnerInstanceId = 'dev'
+    store.set(scope, saved)
+    expect(router.awaitingDesign(ticket)).toBe(true)
+    expect(() => router.requireDesignApproval(ticket)).toThrow()
+    expect(() => router.delegatedWork(ticket, assignment, 'dev')).toThrow()
+    for (const check of [owner, known, scoped])
+      await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow()
+    expect(observeStage).not.toHaveBeenCalled()
+    expect(remote).not.toHaveBeenCalled()
+  })
+
+it('rechecks the coordinator role before delegating to the recorded design owner', async () => {
+  const { router, ticket, assignment } = await mergedDesign('coordinator')
+  const delegate = () => router.delegatedWork(ticket, assignment, 'coordinator')
+  expect(delegate()).toMatchObject({ kind: 'coordinate', designOwnerInstanceId: 'coordinator' })
+  router.isCoordinator = () => false
+  expect(delegate).toThrow(/原始派工和方案记录/)
+  expect(() => router.requireDesignApproval(ticket)).toThrow(/原始派工和方案记录/)
+})
+
+it.each(['plan', 'planFirst', 'independent'])('rejects a coordinator dispatch with conflicting local %s', async field => {
+  const { store, ticket, assignment, router, owner, known, scoped, target, remote, observeStage } = await mergedDesign('coordinator')
+  const name = 'router:scope:' + key('root', 'work')
+  const local = field === 'plan' ? { ticketId: ticket.id, assignmentId: assignment.id, authors: ['coordinator'] } : true
+  store.set(name, { ...store.get<object>(name), [field]: local })
+  expect(() => router.delegatedWork(ticket, assignment, 'coordinator')).toThrow(/原始派工和方案记录/)
+  for (const check of [owner, known, scoped])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow(/原始派工和方案记录/)
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['planning', 'root'], ['planning', 'dev'], ['planning', 'other'], ['design_review', 'root'], ['design_review', 'dev'],
+] as const)('retains request-only %s before execution or merge with owner %s', async (stage, designOwnerInstanceId) => {
+  const { OriginalProcess } = await import('../src/process-runtime/original-runtime.ts')
+  const { store, router, ticket, assignment, owner, known, scoped, target, remote, observeStage, index, entry } = await mergedDesign('dev')
+  const name = 'router:scope:' + key('root', 'work')
+  const state = store.get<Record<string, unknown>>(name)!
+  const request = router.lookup('review-design')!
+  expect(request.decision).toMatchObject({ ticketId: ticket.id, stage: 'planning' })
+  // Retain the decided request, with neither its risk flags nor any other record of the local plan.
+  store.delete(index)
+  store.delete(entry)
+  delete state.plan
+  delete state.planFirst
+  delete state.independent
+  store.set(name, { ...state, designOwnerInstanceId })
+  store.set('router:request:' + key('root', request.requestId), { ...request,
+    risk: { ...request.risk, planFirst: undefined, requiresDesignReview: undefined }, decision: { ...request.decision, stage } })
+
+  const worker = Object.assign(Object.create(OriginalProcess.prototype), { runtime: { engine: { router: { requests: router } } } })
+  expect(router.awaitingDesign(ticket)).toBe(true)
+  expect(() => router.requireDesignApproval(ticket)).toThrow()
+  expect(() => router.delegatedWork(ticket, assignment, 'dev')).toThrow()
+  expect(worker.permitsWorkerStage(ticket, 'bash')).toBe(false)
+  for (const check of [owner, known, scoped])
+    await expect(check.beforeRelease(ticket.id, assignment.id, 'review', 'merge', target, remote)).rejects.toThrow()
+  expect(observeStage).not.toHaveBeenCalled()
+  expect(remote).not.toHaveBeenCalled()
 })

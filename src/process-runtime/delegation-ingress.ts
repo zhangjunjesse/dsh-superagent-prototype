@@ -1,6 +1,11 @@
+import { documentWork, delegatedWorkOf } from '../core/delegated-work.ts'
 /** Durable machine ingress. It never creates a human UserTurn or writes a Ticket directly. */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { assertNoAdmittedDelegation, commandIndex, delegationAuthority, delegationTriggerId, incoming, matchesDelegationCommand,
+  taskMaterial, triggerTaskContext, verifiedDelegationSubmission } from './delegation-submission.ts'
+export { delegationAuthority, verifiedDelegationSubmission } from './delegation-submission.ts'
 import { artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { isForwardedHelp, workerHelpSnapshot } from '../core/worker-help.ts'
 import { dispatchAcceptance } from '../core/dispatch.ts'
@@ -14,7 +19,7 @@ import { family, record } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { DelegationRequestSchema, type DelegationEnvelope, type DelegationRequest, type DelegationSnapshot, type DelegationLink } from './delegation-contract.ts'
 import { WorkerToolSchema } from './worker-capabilities.ts'
-import { DelegationTaskConstraintSchema, mergeDelegationSourceInputs } from '../sources/delegation-context.ts'
+import { DelegationTaskConstraintSchema } from '../sources/delegation-context.ts'
 import { MAX_PREPARATION_ATTEMPTS, PREPARATION_WINDOW_MS, PROCESS_CLOSE_TIMEOUT_MS, PREPARATION_RUN_TIMEOUT_MS,
   continuedPreparation, preparationInvocation, preparationLaunch, preparationMessage, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationInvocation } from './delegation-preparation.ts'
 import { decodeHistory, historyView, inboundHistory, receiveHistory, type HistoryReader } from './delegation-history.ts'
@@ -35,12 +40,11 @@ interface PreparationAttempt {
   number: number; deadlineAt: number; bindingHash: string; retryAt?: number; suspendedNonce?: number; pausedAt?: number
   saved?: { summaryHash: string; call?: PreparationCall }
 }
-interface Incoming {
+export interface Incoming {
   admissionFence?: DelegationSnapshot['admissionFence']
   source: string; request: DelegationRequest; phase: 'queued' | 'preparing' | 'routed' | 'failed' | 'stopped';
   summary?: string; prepared?: boolean; preparation?: PreparationAttempt; error?: string; commands: Record<string, Command>;
 }
-const incoming = family<Incoming, [string]>('process-delegation:in:')
 // Only the last launch is eligible, so simultaneous submissions and interrupted
 // turns cannot attach themselves to the same prior Session, even across a restart.
 const preparationHead = family<{ id: string; bindingHash: string }, [string]>('process-delegation:preparation-head:')
@@ -58,24 +62,19 @@ function preparationAuthority(row: Incoming) {
   const ancestors = lineage?.map((link, index) => index === lineage.length - 1 ? { ...link, childAssignmentId: undefined } : link)
   return fingerprint([row.source, parentTicketId, parentDecisionId, targetInstanceId, tools, path, ancestors ?? [],
     scope, strength, original(source), sourceInputs?.map(input => ({ ...input, source: original(input.source) })) ?? [], materialRequirements ?? [],
-    ...(materialMode ? [materialMode] : []), ...(row.request.acceptanceSpec ? [row.request.acceptanceSpec] : [])])
+    ...(materialMode ? [materialMode] : []), ...(row.request.acceptanceSpec ? [row.request.acceptanceSpec] : []),
+    ...(row.request.delegatedWork ? [row.request.delegatedWork] : [])])
 }
-const commandIndex = family<string, [string]>('process-delegation:trigger:')
 /** Current host-verified tool intersection for one configured direct parent. */
 export interface DelegationLimit { sourceInstanceId: string; tools: string[] }
 const CapabilityLimitsSchema = z.array(z.object({ sourceInstanceId: z.string().min(1).max(200), tools: z.array(WorkerToolSchema) }).strict())
 const capabilityLimits = record<z.infer<typeof CapabilityLimitsSchema>>('process-delegation:capability-limits')
 const grantedTools = family<z.infer<typeof WorkerToolSchema>[], [string]>('process-delegation:granted-tools:')
-// Only the submit carries host-owned bytes. The original source text still binds their digest on every control.
-function taskMaterial(request: DelegationRequest) {
-  if (!request.taskContext) return
-  const { researchSource: _snapshot, ...material } = request.taskContext
-  return material
-}
 export const sameDelegationParent = (a: DelegationRequest, b: DelegationRequest) => a.delegationId === b.delegationId && a.parentTicketId === b.parentTicketId
   && a.parentAssignmentId === b.parentAssignmentId && a.parentDecisionId === b.parentDecisionId && a.targetInstanceId === b.targetInstanceId
   && fingerprint(a.tools) === fingerprint(b.tools) && fingerprint(a.path) === fingerprint(b.path)
   && fingerprint(a.lineage ?? []) === fingerprint(b.lineage ?? [])
+  && fingerprint(a.delegatedWork ?? null) === fingerprint(b.delegatedWork ?? null)
   && fingerprint(a.acceptanceSpec ?? null) === fingerprint(b.acceptanceSpec ?? null)
   && fingerprint(taskMaterial(a) ?? null) === fingerprint(taskMaterial(b) ?? null)
 type Config = { instanceId: string; allowedParents?: string[]; workerTools: string[]; stateDir?: string; deterministicPreparation?: boolean
@@ -110,7 +109,8 @@ export class InboundDelegations {
     private callbacks: PreparationHost & { admitted?(id: string): boolean; acceptNew?(): boolean; recovering?(ticket: Ticket): boolean }) {
     this.deterministicAdmission = new DeterministicAdmission(config, store, engine, trigger => {
       const binding = this.authorize(trigger)
-      if (!binding || this.closing || callbacks.admitted?.(binding.delegationId) === false) return
+      if (!binding) return 'unauthorized'
+      if (this.closing || callbacks.admitted?.(binding.delegationId) === false) return
       const row = store.get(incoming(binding.delegationId))
       if (!row || row.phase !== 'routed' || !row.prepared || !row.preparation?.deterministic
         || row.preparation.requirementRef !== trigger.meta.requirementRef || this.blockedMaterials(row.request)) return
@@ -192,26 +192,38 @@ export class InboundDelegations {
     this.store.set(capabilityLimits, CapabilityLimitsSchema.parse(limits))
   }
   private authority(row: Incoming): DelegationAuthority {
-    const r = row.request
-    return { delegationId: r.delegationId, parentInstanceId: row.source, parentTicketId: r.parentTicketId,
-      parentAssignmentId: r.parentAssignmentId, parentDecisionId: r.parentDecisionId, tools: r.tools }
+    return delegationAuthority(row.source, row.request)
   }
   listens(meta: Record<string, unknown>): boolean {
     const row = typeof meta.delegationId === 'string' && this.store.get(incoming(meta.delegationId))
     return !!row && this.permitted(row.source, row.request, row)
   }
   authorize(trigger: Trigger): DelegationAuthority | undefined {
-    const id = this.store.get(commandIndex(trigger.id)), row = id && this.store.get(incoming(id))
-    if (!id || !row || !this.permitted(row.source, row.request, row)) return
-    const saved = row.commands[trigger.dispatch?.commandId ?? '']?.trigger
-    if (saved && fingerprint(saved) === fingerprint(trigger)
-      && (trigger.dispatch?.operation !== 'new' || row.phase === 'routed' && this.originalSubmit(id, row)
-        && fingerprint(trigger.dispatch.acceptanceSpec ?? null) === fingerprint(row.request.acceptanceSpec ?? null))) return this.authority(row)
+    const id = this.store.get(commandIndex(trigger.id))
+    if (!id || trigger.meta.delegationId !== id) return
+    const row = this.store.get(incoming(id))
+    if (row?.request?.delegationId !== id || row.admissionFence !== undefined || !this.permitted(row.source, row.request, row)) return
+    const command = row.commands?.[trigger.dispatch?.commandId ?? ''], saved = command?.trigger
+    if (!saved || !trigger.dispatch || fingerprint(saved) !== fingerprint(trigger) ||
+      !matchesDelegationCommand(row, command, trigger)) return
+    try {
+      if (trigger.dispatch.operation === 'new') {
+        if (row.phase !== 'routed' || this.originalSubmit(id, row) !== command || trigger.text !== row.request.text) return
+        const expected = dispatchAcceptance(undefined, row.request.acceptanceSpec).acceptanceSpec
+        if (!isDeepStrictEqual(trigger.dispatch.acceptanceSpec, expected)) return
+      } else {
+        const ticket = this.ticket(row)
+        if (!ticket || trigger.dispatch.targetTicketId !== ticket.id ||
+          trigger.dispatch.controlPrecondition?.mandateDecisionId !== ticket.decisionId) return
+      }
+    } catch { return }
+    return this.authority(row)
   }
   revalidate(mandate: Mandate): boolean {
     if (mandate.basis.via !== 'delegation') return false
     const row = this.store.get(incoming(mandate.basis.delegation.delegationId))
-    return !!row && this.matchesAuthority(row, mandate.basis.delegation)
+    return !!row && (!row.request.delegatedWork || !!this.boundSubmit(row.request.delegationId, row))
+      && this.matchesAuthority(row, mandate.basis.delegation)
   }
   private matchesAuthority(row: Incoming, authority: DelegationAuthority): boolean {
     return this.permitted(row.source, row.request, row) && fingerprint(this.authority(row)) === fingerprint(authority)
@@ -231,7 +243,9 @@ export class InboundDelegations {
   private link(row: Incoming, ticket: Ticket, assignment: Assignment): DelegationLink {
     const r = row.request, context = r.taskContext
     if (!context) throw new Error('Historical delegation has no verified original parent task context for another hop')
-    return { ...this.authority(row), tools: [...r.tools], childInstanceId: this.config.instanceId, childTicketId: ticket.id,
+    return { delegationId: r.delegationId, parentInstanceId: row.source, parentTicketId: r.parentTicketId,
+      parentAssignmentId: r.parentAssignmentId, parentDecisionId: r.parentDecisionId,
+      tools: [...r.tools], childInstanceId: this.config.instanceId, childTicketId: ticket.id,
       childAssignmentId: assignment.id, childDecisionId: ticket.decisionId,
       scope: context.scope, strength: context.strength, assignment: context.assignment }
   }
@@ -245,6 +259,7 @@ export class InboundDelegations {
   }
   /** Extend only this incoming ticket's durable binding; never reconstruct ancestry from model text. */
   forward(ticket: Ticket, assignment: Assignment) {
+    if (documentWork(delegatedWorkOf(ticket))) throw new Error('文档工作不能转交其他部门执行。')
     if (ticket.mandate.basis.via !== 'delegation') return
     const row = this.store.get(incoming(ticket.mandate.basis.delegation.delegationId))
     if (!row || !this.revalidate(ticket.mandate) || this.ticket(row)?.id !== ticket.id)
@@ -381,10 +396,7 @@ export class InboundDelegations {
       && this.handoff(ticket, true, input.answer).some(same))
   }
   private submission(row: Incoming) {
-    const command = row.commands[row.request.commandId], trigger = command?.trigger
-    const receipt = trigger && this.engine.commandReceipt(trigger.id)?.consumption
-    const ticket = receipt?.outcome === 'applied' && receipt.ticketId ? this.store.tickets.get(receipt.ticketId) : undefined
-    return { receipt, ticket }
+    return verifiedDelegationSubmission(this.store, this.engine, row, this.config.instanceId)
   }
   private ticket(row: Incoming): Ticket | undefined { return this.submission(row).ticket }
   private snapshot(row: Incoming): DelegationSnapshot {
@@ -577,6 +589,7 @@ export class InboundDelegations {
     const command: Command = { request, hash, at: new Date().toISOString() }
     if (request.operation === 'submit') {
       this.store.atomic(() => {
+        assertNoAdmittedDelegation(this.store, this.engine, request.delegationId, undefined, undefined, delegationTriggerId(source, request))
         this.store.set(grantedTools(request.delegationId), this.allowedTools(row!))
         row!.commands[request.commandId] = command; this.store.set(incoming(request.delegationId), row!)
       })
@@ -664,16 +677,14 @@ export class InboundDelegations {
     return this.snapshot(this.store.get(incoming(request.delegationId))!)
   }
   private submit(row: Incoming, command: Command, ticket?: Ticket): void {
-    const r = command.request, id = key('delegation', row.source, r.delegationId, r.commandId)
-    const sourceInputs = mergeDelegationSourceInputs(row.request.taskContext?.sourceInputs ?? [], r.inputContext ? [r.inputContext] : [])
+    const r = command.request, id = delegationTriggerId(row.source, r)
+    const taskContext = triggerTaskContext(row.request, r.inputContext)
     const trigger: Trigger = { id, source: 'delegation', threads: [{ source: 'delegation', id }],
       actor: { source: 'delegation', id: row.source }, human: false, addressed: 'direct', at: command.at, text: r.text!,
       meta: { delegationId: r.delegationId, summary: row.summary ?? r.text,
         ...(r.operation === 'submit' && row.preparation?.requirementRef && { requirementRef: row.preparation.requirementRef }),
         ...(row.request.lineage?.length ? { delegationConstraints: row.request.lineage.map(link => DelegationTaskConstraintSchema.parse(link)) } : {}),
-        ...(row.request.taskContext ? { taskContext: { ...taskMaterial(row.request),
-          ...(row.request.taskContext.materialMode === 'pull' && { handoff: undefined, materialFacts: undefined }),
-          ...(sourceInputs.length ? { sourceInputs } : {}) } } : {}) },
+        ...(taskContext ? { taskContext } : {}) },
       dispatch: { commandId: r.commandId, payloadHash: command.hash, operation: r.operation === 'submit' ? 'new' : r.operation as 'append' | 'answer' | 'stop',
         ...(r.operation === 'submit' && dispatchAcceptance(undefined, r.acceptanceSpec)),
         expectedInitialRecipients: [], ...(ticket ? { targetTicketId: ticket.id, controlPrecondition: { mandateDecisionId: ticket.decisionId } } : {}),
@@ -987,13 +998,26 @@ export class InboundDelegations {
     }
     return pending
   }
-  list(): DelegationSnapshot[] { return this.store.keys(incoming).map(name => this.snapshot(this.store.get(name)!)) }
+  /** Isolate damaged history only in organization views. Commands and direct queries
+   * must use snapshot() and cannot act on an unverified ticket or trigger. */
+  private inspectIncoming(name: string, row: Incoming | undefined): { snapshot: DelegationSnapshot; triggerId?: string } {
+    try {
+      if (!row) throw new Error('找不到这次委派的记录。')
+      return { snapshot: this.snapshot(row), triggerId: row.commands[row.request.commandId]?.trigger?.id }
+    } catch {
+      const request = row?.request
+      return { snapshot: { delegationId: request?.delegationId ?? name.slice(incoming.prefix.length),
+        parentTicketId: request?.parentTicketId ?? '', parentAssignmentId: request?.parentAssignmentId ?? '', childInstanceId: this.config.instanceId,
+        status: 'failed', receipts: {}, summary: '无法核对这次委派的记录，请检查原始请求和接单结果。' } }
+    }
+  }
+  list(): DelegationSnapshot[] { return this.store.keys(incoming).map(name => this.inspectIncoming(name, this.store.get(name)).snapshot) }
   /** Exact persisted preparation/admission state; queries do not start or replay work. */
   activity() {
     return this.store.keys(incoming).map(name => {
-      const row = this.store.get(name)!
-      return { id: row.request.delegationId, phase: row.phase, status: this.snapshot(row).status, title: row.request.text ?? '', ticketId: this.ticket(row)?.id,
-        triggerId: row.commands[row.request.commandId]?.trigger?.id }
+      const row = this.store.get(name), { snapshot, triggerId } = this.inspectIncoming(name, row)
+      return { id: snapshot.delegationId, phase: row?.phase ?? 'failed', status: snapshot.status, title: row?.request?.text ?? '',
+        ticketId: snapshot.ticketId, triggerId }
     })
   }
   /** Stop only the confirmed incoming identities, through the same authenticated parent stop path. */

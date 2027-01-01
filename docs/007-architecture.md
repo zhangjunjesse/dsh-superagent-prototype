@@ -342,6 +342,7 @@ The host checks `HostAttestedConstraints` at dispatch, before tool execution, wh
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
 | `src/core/engine.ts` | The Engine, the core's entry point, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
 | `src/core/part.ts` | `EnginePart`, the base of the Engine's parts, and `EngineOptions` |
+| `src/core/delegated-work.ts` | Binds each delegated stage to its owner and assignment, checks design approvals, and verifies document handoffs |
 | `src/core/dispatch.ts` | Persistent command identity, exclusive Thread ownership, target and authorization checks, current-question validation, and atomic consumption receipts across intake, routing and replay |
 | `src/core/intake.ts` | `Intake`: Triggers from Sources, to their Tickets and, unless a person's message reached one, to Eval |
 | `src/core/evals.ts` | `Evals`: the Evals of Threads and their Decisions |
@@ -492,9 +493,11 @@ The host checks `HostAttestedConstraints` at dispatch, before tool execution, wh
 | `src/process-runtime/github-draft-history.ts` | Records an in-flight delivery on the original group order and reconciles the management connection's observations with its conversation |
 | `src/process-runtime/github-draft-file.ts` | Reads a changed file at the issued draft's fixed commit and verifies its Git blob through the original management connection |
 | `src/process-runtime/parent-repository.ts`, `parent-repository-objects.ts` | Reads the selected version of the parent repository for an authorized ticket through bounded Git object access |
+| `src/process-runtime/recover-planning-handoff.ts` | Rechecks the original planning delegation, files and wait before the owning Engine schedules another review |
 | `src/process-runtime/department-waits.ts` | Original ticket waits, durable readiness notifications and authority checks before a department can take over |
 | `src/process-runtime/artifact-contract.ts` | Validates file identity, producer, Assignment, digest and chunk bounds. Caps `codeCoordinates` at eight repositories and checks the 4,096-byte budget on the complete UTF-8 JSON envelope |
 | `src/process-runtime/deterministic-admission.ts` | `DeterministicAdmission` verifies the original requirement reference and derives risk from the authenticated internal request |
+| `src/process-runtime/delegation-submission.ts` | Verifies the original delegation, trigger, admission receipt and ticket for queries, stops and release checks |
 | `src/process-runtime/delegation-ingress.ts` | Authenticates child commands, selects direct admission or isolated preparation, preserves indexed history and records command receipts |
 | `src/process-runtime/delegation-preparation.ts` | Preparation request identities, deadline receipts, retry limits and original task material |
 | `src/process-runtime/delegation-executor.ts` | Binds a parent Assignment to a child, checks dispatch constraints, forwards acceptance criteria and coordinates help, finalized files, proxy controls and result reconciliation |
@@ -597,6 +600,11 @@ The host checks `HostAttestedConstraints` at dispatch, before tool execution, wh
 | `tests/process-original-runtime.spec.ts` | Complete original Runtime through native ports, local work, original prompts and management, recovery and adopted historical identity |
 | `tests/process-original-config.spec.ts` | Exact legacy defaults/custom text, original versions, conflict archives, idempotence and transactional migration failure |
 | `tests/copy-seed.spec.ts` | Atomic organization copy seeding, prompt/settings validation, rollback and durable applied/failed seed receipts |
+| `tests/delegated-design-router.spec.ts` | Checks ownership, assignment lineage, independent decisions and approval integrity |
+| `tests/delegated-stage-pipeline.spec.ts` | Exercises three departments in sequence and parallel verification across three delivery milestones |
+| `tests/delegated-work.spec.ts` | Rejects forged document handoffs and empty pull request handoffs |
+| `tests/native-activity.spec.ts` | Checks that live progress belongs to the active router and that listeners stop with the request |
+| `tests/recover-planning-handoff.spec.ts` | Checks restart recovery, repeated requests and rejection when the original evidence changes |
 | `tests/delegation-suspension.spec.ts` | Suspension, receipt recovery, cancellation identity and bounded preparation retries |
 | `tests/parallel-delegation-state.spec.ts` | Sibling questions, answer routing across restarts and refused child admissions |
 | `tests/parallel-lineage.spec.ts` | Current and historical authority paths for parallel branches |

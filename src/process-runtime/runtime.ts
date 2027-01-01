@@ -64,7 +64,7 @@ export { DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema } from './g
 export { ArtifactWireTransferSchema, PullGrantRequestSchema, ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
 export { DelegationRequestSchema, verifiedCurrentLineages, verifiedProducerLineages } from './delegation-contract.ts'
 export { inspectParentSelection } from './parent-repository.ts'
-export { sameDelegationParent } from './delegation-ingress.ts'
+export { sameDelegationParent, verifiedDelegationSubmission } from './delegation-ingress.ts'
 export { canVerifyResearchSource, verifyResearchCandidate } from './research-verification.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
 export { EngineConfigSchema, normalizeEngineConfig, defaultEngineConfig } from './engine-config.ts'
@@ -1254,6 +1254,7 @@ export class ProcessRuntime {
     const downstream = snapshot.ticketId ? this.delegated.results(snapshot.ticketId) : []
     const tree = currentDelegationTree(snapshot, downstream)
     const ticket = snapshot.ticketId ? this.store.tickets.get(snapshot.ticketId) : undefined
+    const designApproval = this.original.designApprovalForTicket(ticket)
     const workerDecisions = this.original.workerDecisionsForTicket(ticket)
     const leaves = snapshot.ticketId ? verifiedCurrentLineages({ ...snapshot, ...tree }).map(path => path.at(-1)!) : []
     const decisionLineages = []
@@ -1293,7 +1294,7 @@ export class ProcessRuntime {
     return { ...snapshot, artifacts: this.artifactProjection(ticket).artifacts, ...(receipt && { githubDraftReceipt: receipt }),
       ...(file && { githubDraftFileVerification: file }),
       ...(snapshot.ticketId ? { departmentWaits: this.original.departmentWaitsForTicket(snapshot.ticketId) } : {}),
-      ...tree, ...(workerDecisions.length ? { workerDecisions } : {}), ...(decisionLineages.length ? { decisionLineages } : {}),
+      ...tree, ...(designApproval && { designApproval }), ...(workerDecisions.length ? { workerDecisions } : {}), ...(decisionLineages.length ? { decisionLineages } : {}),
       ...(producerLineages.length ? { producerLineages } : {}),
       ...(paths.length ? { artifactLineages: paths } : {}) }
   }
@@ -1652,3 +1653,8 @@ export function checkStoredStartupPrompts(stateDir: string, selectedSkills: read
     db.close()
   }
 }
+
+export * from '../core/delegated-work.ts'
+export { ScopedRouter } from '../app/scoped-router.ts'
+export { delegationAuthority } from './delegation-ingress.ts'
+export { recoverPlanningHandoff } from './recover-planning-handoff.ts'

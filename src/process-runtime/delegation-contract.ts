@@ -1,3 +1,4 @@
+import { DelegatedWorkSchema, matchesDelegatedWork, documentWork, documentCoordinates, type DesignApproval } from '../core/delegated-work.ts'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { WorkerDecisionSchema, type WorkerDecision } from '../app/worker-decisions.ts'
@@ -74,6 +75,7 @@ export type ResearchSource = z.infer<typeof ResearchSourceSchema>
 
 /** The host binds sourceInstanceId; model tool arguments cannot set any identity or grant. */
 export const DelegationRequestSchema = z.object({
+  delegatedWork: DelegatedWorkSchema.optional(),
   targetInstanceId: id, delegationId: id, parentTicketId: id, parentAssignmentId: id, parentDecisionId: id,
   operation: z.enum(['submit', 'query', 'append', 'answer', 'stop', 'help', 'note']), commandId: id,
   help: WorkerHelpAnswerSchema.extend({ assignmentId: id, artifacts: z.array(ArtifactReferenceSchema).optional() }).optional(),
@@ -92,6 +94,15 @@ export const DelegationRequestSchema = z.object({
   /** Original admitted human material for this control; supplied by the owning runtime, not model arguments. */
   inputContext: DelegationSourceInputSchema.optional(),
 }).strict().superRefine((request, context) => {
+  if (request.delegatedWork && !documentWork(request.delegatedWork) && request.acceptanceSpec?.targetMilestone === 'deployed_prod'
+    && !request.delegatedWork.requiresDesignReview)
+    context.addIssue({ code: 'custom', message: '生产上线必须先通过独立评审。' })
+  if (request.delegatedWork && !matchesDelegatedWork(request.delegatedWork, request.path.at(-1)!, request.targetInstanceId,
+    request.parentTicketId, request.acceptanceSpec?.acceptanceSpecDigest))
+    context.addIssue({ code: 'custom', message: '委派阶段与原任务、负责部门或验收要求不符。' })
+  if (documentWork(request.delegatedWork) && (request.taskContext?.researchSource ||
+    request.taskContext?.materialRequirements?.some(item => !documentCoordinates(item.codeCoordinates))))
+    context.addIssue({ code: 'custom', message: '方案工作不能包含代码改动或拉取请求。' })
   if (request.operation === 'note' && (!request.text?.trim() || request.questionId !== undefined || request.inputContext !== undefined))
     context.addIssue({ code: 'custom', message: 'A delegated note requires only factual text without a question or user control' })
   if (request.operation === 'help' ? !request.help || request.taskContext?.materialMode !== 'pull'
@@ -116,6 +127,10 @@ export const DelegationRequestSchema = z.object({
     context.addIssue({ code: 'custom', message: 'Delegation path does not match its immutable task lineage' })
   const origins = [...links.map(link => ({ instanceId: link.parentInstanceId, ticketId: link.parentTicketId, decisionId: link.parentDecisionId })),
     { instanceId: request.path.at(-1), ticketId: request.parentTicketId, decisionId: request.parentDecisionId }]
+  const work = request.delegatedWork
+  if (work?.kind === 'execution' && work.requiresDesignReview &&
+    !origins.some(row => row.instanceId === work.designOwnerInstanceId && row.ticketId === work.designApproval.ownerTicketId))
+    context.addIssue({ code: 'custom', message: '未找到负责方案的原部门和工单。' })
   for (const input of [...request.taskContext?.sourceInputs ?? [], ...request.inputContext ? [request.inputContext] : []])
     if (!origins.some(origin => origin.instanceId === input.instanceId && origin.ticketId === input.ticketId && origin.decisionId === input.decisionId))
       context.addIssue({ code: 'custom', message: 'User input does not belong to the fixed accepted task lineage' })
@@ -175,6 +190,7 @@ export const DepartmentWaitSchema = z.object({
 }).strict()
 export type DepartmentWait = z.infer<typeof DepartmentWaitSchema>
 export interface DelegationSnapshot {
+  designApproval?: DesignApproval;
   /** Receiving owner supports factual inputs without a delegated control Trigger. */
   noteProtocol?: 1;
   delegationId: string; parentTicketId: string; parentAssignmentId: string; childInstanceId: string;

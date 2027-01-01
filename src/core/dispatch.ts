@@ -1,10 +1,11 @@
+import { DelegatedWorkSchema, matchesDelegatedWork } from './delegated-work.ts'
 /** Persistent command ceilings shared by ingress, subscriptions, and every consumption path. */
 import { UserError } from './errors.ts'
 import { DELEGATION_TOOLS, liveTicket, threadKey } from './model.ts'
 import type { CommandReceipt, ConsumptionOutcome, ConsumptionReceipt, DelegationAuthority, Mandate, Thread, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { GateResult, Policy } from './ports.ts'
 import type { EngineOptions } from './part.ts'
-import { AcceptanceSpecSchema, VerificationReferenceSchema, type AcceptanceSpec, type AcceptanceSpecInput } from './acceptance-spec.ts'
+import { AcceptanceSpecDigestSchema, AcceptanceSpecSchema, VerificationReferenceSchema, type AcceptanceSpec, type AcceptanceSpecInput } from './acceptance-spec.ts'
 import { CompletionPolicySchema, type CompletionPolicy } from './completion-policy.ts'
 import { buildProjectProfile, type ProjectProfileInput } from '../app/project-profile.ts'
 import type { VerificationTarget } from './stage.ts'
@@ -133,6 +134,8 @@ const validAuthority = (value: DelegationAuthority): boolean =>
   [value.delegationId, value.parentInstanceId, value.parentTicketId, value.parentAssignmentId, value.parentDecisionId].every(present)
   && Array.isArray(value.tools) && value.tools.every(tool => DELEGATION_TOOLS.includes(tool))
   && new Set(value.tools).size === value.tools.length
+  && (value.delegatedWork === undefined || actor.safeParse(value.targetInstanceId).success
+    && AcceptanceSpecDigestSchema.safeParse(value.requestHash).success && DelegatedWorkSchema.safeParse(value.delegatedWork).success)
 
 /** Enforces the same immutable command identity, target, and terminal result across domain entry points. */
 export class Dispatches {
@@ -268,6 +271,9 @@ export class Dispatches {
     }
     const authority = this.options.delegation?.authorize(trigger)
     if (!authority || !validAuthority(authority) || trigger.actor.id !== authority.parentInstanceId
+      || authority.delegatedWork && trigger.dispatch.operation === 'new' && (authority.requestHash !== trigger.dispatch.payloadHash ||
+        !matchesDelegatedWork(authority.delegatedWork, authority.parentInstanceId, authority.targetInstanceId!,
+          authority.parentTicketId, trigger.dispatch.acceptanceSpec?.acceptanceSpecDigest))
       || trigger.actor.source !== trigger.source || trigger.addressed !== 'direct') return { admissible: false, reason: 'delegationUnverified' }
     return { admissible: true, strength: 'explicit', basis: { via: 'delegation', source: trigger.source, scope: trigger.meta,
       addressed: 'direct', delegation: structuredClone(authority) } }

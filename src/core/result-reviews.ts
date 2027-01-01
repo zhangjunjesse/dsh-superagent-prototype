@@ -1,3 +1,4 @@
+import { delegatedDocumentHandoff } from './delegated-work.ts'
 /** Main-Session result acceptance and remaining work, under the ticket's existing mandate. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
@@ -48,7 +49,7 @@ export function reviewContext(options: EngineOptions, ticket: Ticket, assignment
     const { readAt: _read, deliveredAt: _at, deliveredTo: _to, ...material } = input
     return { ...material, trigger: options.repo.triggers.get(input.triggerId) }
   })
-  const material = { inputs, mandate: ticket.mandate,
+  const material = { inputs, mandate: ticket.mandate, documentBinding: assignment.documentBinding, planningAttestation: ticket.planningAttestation,
     execution: ticket.execution, follows: reviewFollows(ticket), policy: options.policy().version,
     acceptanceSpec: ticket.acceptanceSpec, completionPolicy: ticket.completionPolicy, joinBarrier: ticket.joinBarrier,
     pullRevision: ticket.pullRevision, pullGrants: ticket.pullGrants,
@@ -58,10 +59,15 @@ export function reviewContext(options: EngineOptions, ticket: Ticket, assignment
   return key('review-context', ticket.decisionId, assignment.id, json)
 }
 
+/** A committed continuation retains the same producer report that Core reviewed. */
+export function matchesReviewedContent(report: Assignment['report'], review: ResultReview): report is NonNullable<Assignment['report']> {
+  return !!report && (report.state === 'waiting' || report.state === 'blocked' || report.state === 'failed')
+    && report.summary === review.summary
+}
+
 export function matchesReviewReport(assignment: Assignment, review: ResultReview): boolean {
   const report = assignment.report
-  return assignment.state === 'running' && !!report && (report.state === 'waiting' || report.state === 'blocked' || report.state === 'failed')
-    && report.summary === review.summary && report.at <= review.at
+  return assignment.state === 'running' && matchesReviewedContent(report, review) && report.at <= review.at
 }
 
 /** Reuse the authorized continuation and completed-producer rework checks. The reviewer cannot select a recipient. */
@@ -157,6 +163,7 @@ export class ResultReviews extends EnginePart {
     if (decision.kind === 'accept') {
       if ((ticket.acceptanceSpec || ticket.joinBarrier) && hasPendingWork(ticket))
         throw new Error('还有未处理的消息或工作，请核对后再验收。')
+      if (assignment.documentBinding && !delegatedDocumentHandoff(ticket, assignment)) throw new Error('请核对这次提交的文档和评审记录。')
       requireStageAcceptance(ticket)
       if (ticket.completionPolicy !== undefined && !completionPolicy.checkRequirements(ticket))
         throw new Error('还有交付要求没有满足，请核对所有拉取请求和验证结果。')

@@ -1,3 +1,4 @@
+import { delegatedDocumentHandoff, delegatedWorkOf, documentWork, type DelegatedWork } from './delegated-work.ts'
 /** Ticket stage classification and retry eligibility (docs/003). */
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -395,10 +396,25 @@ export function evaluateStage(ticket: Ticket, operation?: ReleaseApproval['actio
   catch { return failed('验证记录不完整或拉取请求未通过检查，请核对后重试。') }
 }
 
+export function evaluateDocumentHandoff(ticket: Ticket, assignment: NonNullable<ReturnType<typeof latestAssignment>>, handoff: DelegatedWork,
+  operation?: ReleaseApproval['action']): StageResult {
+  if (operation) return failed('文档工作不能授权合并或上线。')
+  if (!isDeepStrictEqual(delegatedDocumentHandoff(ticket, assignment), handoff)
+    || assignment.resultReviews?.at(-1)?.stageContext !== stageContext(ticket))
+    return failed('请核对原委派、本次文档和评审记录。')
+  return { status: 'approved', message: '已核对本次文档工作。' }
+}
+
 function assessStage(ticket: Ticket, operation?: ReleaseApproval['action'], selected?: ReleaseTarget): StageResult | undefined {
   const spec = ticket.acceptanceSpec, assignment = latestAssignment(ticket)
   const target = originalCodeTarget(ticket)
   if (target && target !== spec?.targetMilestone) return failed('原事项需要核对拉取请求及对应版本，请先按原目标重新验证。')
+  if (assignment?.documentBinding || documentWork(delegatedWorkOf(ticket))) {
+    const handoff = delegatedDocumentHandoff(ticket, assignment)
+    return assignment && handoff ? evaluateDocumentHandoff(ticket, assignment, handoff, operation) : failed('请核对本次文档和评审记录。')
+  }
+  if (ticket.completionPolicy?.mode === 'stage_handoff' && !ticket.completionPolicy.requiredPulls.length)
+    return failed('缺少本次交付的拉取请求。')
   if (!spec && !assignment?.acceptanceSpec && ticket.joinBarrier === undefined && !ticket.matterAcceptanceDigest) return
   const review = assignment?.resultReviews?.at(-1), record = review?.verification
   if (!spec || !assignment || assignment.acceptanceSpec?.acceptanceSpecDigest !== spec.acceptanceSpecDigest

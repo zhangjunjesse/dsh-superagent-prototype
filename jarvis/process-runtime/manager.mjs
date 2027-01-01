@@ -508,7 +508,7 @@ function stoppedDelegationStamp(item) {
     item.generation, item.stopEpoch, item.explicitlyStopped]);
 }
 
-function readStoppedDelegation(config, source, request, grant, explicitlyStopped) {
+export function readStoppedDelegation(config, source, request, grant, explicitlyStopped) {
   const { stateDir, workspace, instanceId } = config;
   const file = join(stateDir, 'orchestrator.sqlite'), marker = join(stateDir, 'process-instance.json');
   const adoption = readOriginalAdoption(stateDir, instanceId);
@@ -544,16 +544,25 @@ function readStoppedDelegation(config, source, request, grant, explicitlyStopped
     if (row.source !== source || !sameDelegationParent(row.request, request))
       throw new Error(related ? 'Delegation identity or permission conflict' : 'Historical delegation does not match the original parent binding');
     if (related && !request.tools.length) throw new Error('Delegation relationship, path or tools are not allowed');
-    const byId = table => {
+    const byId = (table, column = 'id') => {
       let lookup;
       return id => {
-        lookup ??= db.prepare('SELECT value FROM ' + table + ' WHERE id=?');
+        lookup ??= db.prepare('SELECT value FROM ' + table + ' WHERE ' + column + '=?');
         const record = lookup.get(id);
         return record && JSON.parse(record.value);
       };
     };
-    store.tickets = { get: byId('ticket') };
+    store.tickets = {
+      get: byId('ticket'),
+      list: () => db.prepare('SELECT value FROM ticket').all().map(record => JSON.parse(record.value)),
+    };
+    store.decisions = {
+      get: byId('decision'),
+      byThread: thread => db.prepare('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(thread)
+        .map(record => JSON.parse(record.value)),
+    };
     store.triggers = { get: byId('trigger'), disposition: byId('disposition') };
+    store.threads = { get: byId('thread', 'key') };
     // Let Store.settings() apply the same defaults and validation as the original Engine.
     store.settingsVersions = { current: () => store.get('settings-version:' + store.get('settings-revision')) };
     if (!explicitlyStopped && !['routed', 'failed', 'stopped'].includes(row.phase)) return;
@@ -577,8 +586,7 @@ function stoppedSnapshot(config, store, row, base, grant, explicitlyStopped) {
     return { version: key('mandate-v3', JSON.stringify({ rules: settings.policy.rules, mode: settings.eval.mode, sources: settings.policy.sources })) };
   }, resultReview: { context: () => downstream.reviewContext(row, grant, config) } });
   const consumption = command => command?.trigger && engine.commandReceipt(command.trigger.id)?.consumption;
-  const receipt = consumption(commands[original.commandId]);
-  const ticket = receipt?.outcome === 'applied' && receipt.ticketId ? store.tickets.get(receipt.ticketId) : undefined;
+  const { receipt, ticket } = runtimeApi.verifiedDelegationSubmission(store, engine, row, config.instanceId);
   // A routed submit may still be waiting for its Router decision. A failed
   // Worker report on an open ticket can also require recovery. Check both
   // under the same transaction, before projecting or caching a result.
@@ -774,7 +782,7 @@ function stoppedResults(store, ticket, assignment, instanceId) {
   const producerEntries = [];
   for (const row of ordered) {
     const round = rounds.get(row.request.parentAssignmentId);
-    if (row.error || row.stopped || row.snapshot?.status !== 'completed' ||
+    if (runtimeApi.documentWork(row.request.delegatedWork) || row.error || row.stopped || row.snapshot?.status !== 'completed' ||
         row.request.parentDecisionId !== ticket.decisionId || round === undefined ||
         row.request.parentAssignmentId !== assignment?.id && !row.handoff?.stopped?.executionStopped) continue;
     const rowPaths = [...verifiedCurrentLineages(row.snapshot), ...verifiedProducerLineages(row.snapshot)];
@@ -875,6 +883,9 @@ function stoppedResults(store, ticket, assignment, instanceId) {
     artifacts: () => bindings.flatMap(row => artifacts.get(row.snapshot) ?? []),
     artifactLineages: () => [...paths.values()],
     decisionLineages: () => [...decisions.values()],
+    designApprovalForTicket(current) {
+      return current && new runtimeApi.ScopedRouter(store, instanceId).designApproval(current);
+    },
     workerDecisionsForTicket() {
       const all = [...local, ...ordered.flatMap(row => row.snapshot?.workerDecisions ?? [])];
       return [...new Map(all.map(item => [item.id, item])).values()].sort((a, b) => a.at.localeCompare(b.at));
@@ -905,8 +916,7 @@ function stoppedResults(store, ticket, assignment, instanceId) {
       const basis = ticket.mandate.basis;
       let ceiling = config.workerTools;
       if (basis.via === 'delegation') {
-        const authority = { delegationId: original.delegationId, parentInstanceId: source, parentTicketId: original.parentTicketId,
-          parentAssignmentId: original.parentAssignmentId, parentDecisionId: original.parentDecisionId, tools: original.tools };
+        const authority = runtimeApi.delegationAuthority(source, original);
         const granted = stoppedTools.optional().parse(store.get('process-delegation:granted-tools:' + original.delegationId));
         ceiling = config.allowedParents.includes(source) && fingerprint(authority) === fingerprint(basis.delegation)
           ? original.tools.filter(name => grant?.tools.includes(name) && (!granted || granted.includes(name))) : [];
@@ -916,7 +926,7 @@ function stoppedResults(store, ticket, assignment, instanceId) {
       const skills = canonicalSkills(config.workerSkills).filter(name => !saved || canonicalSkills(saved.skills).includes(name));
       const evidence = child => child && fingerprint([child.delegationId, child.childInstanceId, child.ticketId, child.assignmentId,
         child.status, child.summary, verifiedDelegationArtifacts(child), ...[child.githubDraftReceipt, child.githubDraftFileVerification,
-          child.admissionFence, child.launchFailure, child.researchVerification, child.help].filter(Boolean)]);
+          child.admissionFence, child.launchFailure, child.researchVerification, child.help, child.designApproval].filter(Boolean)]);
       const row = single, first = parallel ? current[0] : row;
       const authority = parallel ? { targets: assignment.executionTargets, tools, ...(current.length && {
         result: results.length !== current.length ? undefined : current.length === 1 && !first.parallelTarget
@@ -3350,6 +3360,7 @@ export class ProcessManager {
       this.#checkOwner(item, child, generation);
       const ticket = this.#ownerTicket(binding.instanceId, binding.ticketId);
       const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1);
+      if (runtimeApi.documentWork(runtimeApi.delegatedWorkOf(ticket))) throw denied();
       if (!liveTicket(ticket) || assignment?.id !== binding.assignmentId || !workRef || hub?.materialWorkRef(binding) !== workRef)
         throw denied();
       const targets = ticket.joinBarrier?.filter(t => t.repoId === repoId &&
@@ -3466,6 +3477,14 @@ export class ProcessManager {
           const topology = () => nativeHash(item.config.allowedParents);
           const capabilities = () => nativeHash(item.config.workerTools);
           const topologyRevision = topology(), capabilityRevision = capabilities();
+          const ticket = this.#ownerTicket(instanceId, input.ticketId);
+          const document = runtimeApi.documentWork(runtimeApi.delegatedWorkOf(ticket));
+          if (document) {
+            const assignment = latestAssignment(ticket);
+            if (assignment?.id !== input.assignmentId || !runtimeApi.delegatedDocumentHandoff(ticket, assignment, 'binding'))
+              throw new Error('找不到本次文档工作的原始委派。');
+            input = { ...input, tools: input.tools.filter(name => name === 'read'), prepareCommand: undefined };
+          }
           binding = await resolveTicketWorkspace({ runtime, input, instances: this.instances, config: item.config, signal,
             getBroker: () => this.#openRepoService(instanceId),
             authority: { ...revisions, checkPermit: () => {
@@ -3476,6 +3495,13 @@ export class ProcessManager {
           if (!this.verifyHostAttestedConstraints({ stage: 'dispatch', ...scope, assignmentId: input.assignmentId }))
             throw new Error('无法核实必须使用的原件，请先核对任务要求。');
           if (!binding.managed) return binding;
+          if (document) {
+            if (!runtimeApi.documentCoordinates(binding.codeCoordinates)
+              || binding.repositories.some(repo => repo.writable || repo.repoAccessRole !== 'read-verify'))
+              throw new Error('方案工作只能读取原始版本的仓库。');
+            binding = { ...binding, repositories: binding.repositories.map(repo =>
+              ({ ...repo, skipInstall: true, prepareCommand: undefined })) };
+          }
           openAllocator(runtime, WorkspaceAllocator);
         }
         if (!this.workspaceAllocator) throw new Error('项目工作目录尚未就绪，请稍后再试。');

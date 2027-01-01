@@ -164,6 +164,15 @@ it.each([[2, 'source'], [8, 'source'], [2, 'delegate']] as const)('starts %i ind
   expect(helpCount).toBe(1)
   expect(answer).toBe(models.get('test')!.deliveries.find(item => item.policy.role === 'worker')!.policy.assignmentId)
   expect(transport.filter(r => r.operation === 'help').map(r => r.targetInstanceId)).toEqual(['test'])
+  if (action === 'delegate') {
+    const requester = transport.find(r => r.operation === 'submit' && r.targetInstanceId === 'test')!
+    const supplies = transport.filter(r => r.operation === 'submit' && r.targetInstanceId === 'producer'
+      && r.parentAssignmentId === requester.parentAssignmentId)
+    expect(requester.delegatedWork).toMatchObject({ kind: 'execution', designOwnerInstanceId: 'management' })
+    expect(supplies).toHaveLength(1)
+    expect(supplies[0]!.delegatedWork).toEqual(requester.delegatedWork)
+    expect(supplies[0]!.delegationId).not.toBe(requester.delegationId)
+  }
   expect(transport.filter(r => r.operation === 'submit').every(r => r.taskContext?.materialMode === 'pull')).toBe(true)
   expect(provider).not.toHaveBeenCalled()
   hold.resolve()

@@ -132,7 +132,13 @@ for (const mode of ['cleanup-failure', 'offline', 'interrupted-ready'] as const)
   it(`reopens a wait and automatically resumes only after matching real responsibility, recovering ${mode} without user input`,
     () => recoverDepartment(mode), mode === 'interrupted-ready' ? 30000 : 16000)
 }
-async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrupted-ready') {
+it('commits the resumed planning stage before launching the department and accepts its text plan',
+  () => recoverDepartment('cleanup-failure', 'accept'), 16000)
+it('keeps planning with the owner when a different department executes the approved plan',
+  () => recoverDepartment('cleanup-failure', 'continue'), 16000)
+
+async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrupted-ready', planFirst?: 'accept' | 'continue') {
+  const executeAfterPlan = planFirst === 'continue'
   const config = configuration('root'), nodes = new Map<string, ProcessRuntime>(), catalogs: NonNullable<ProcessRuntimeConfig['delegationTargets']> = []
   const nativeErrors: unknown[][] = [], submitted: string[] = [], workerCalls: string[] = [], readyCards: NativeTurn[] = []
   let failCleanup = false, failedResume = false, completedResumes = 0, observedOffline = false
@@ -151,7 +157,11 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
       delegationCatalog: async () => ({ targets: input.instanceId === 'root' ? catalogs : [], readyInstanceIds: input.instanceId === 'root'
         ? (await Promise.all(catalogs.map(async target => await nodes.get(target.instanceId)?.delegationReadiness().then(value => value.ready) ? target.instanceId : undefined))).filter((id): id is string => !!id) : [] }),
       delegate: async request => {
-        if (request.operation === 'submit') submitted.push(request.delegationId)
+        if (request.operation === 'submit') {
+          const planning = planFirst && request.targetInstanceId === 'certifier'
+          expect(request.delegatedWork?.kind).toBe(planning ? 'planning' : 'execution')
+          submitted.push(request.delegationId)
+        }
         const child = nodes.get(request.targetInstanceId)!
         return ['query', 'stop'].includes(request.operation) ? child.lifecycleDelegation({ sourceInstanceId: input.instanceId, request })
           : child.delegation({ sourceInstanceId: input.instanceId, request })
@@ -207,11 +217,30 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
           completedResumes++
           return
         }
-        if (card.kind === 'result_review' && card.summary.includes('Validation passed')) await acceptOriginalReview(turn)
+        if (card.kind === 'result_review') {
+          const plan = card.summary.includes('方案已准备好')
+          if (executeAfterPlan && plan && input.instanceId === 'root') {
+            await turn.tool('orchestrator_result_review', {
+              ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
+              decision: { kind: 'continue', target_instance_id: 'implementation', summary: '方案已确认。', instructions: '按方案修改按钮。' },
+            })
+          } else if (planFirst && plan || (!planFirst || executeAfterPlan) && card.summary.includes('Validation passed'))
+            await acceptOriginalReview(turn)
+        }
         return
       }
       workerCalls.push(input.instanceId)
-      expect(input.instanceId).toBe('certifier')
+      expect(input.instanceId).toBe(executeAfterPlan && workerCalls.length === 2 ? 'implementation' : 'certifier')
+      if (planFirst && input.instanceId === 'certifier') {
+        expect(turn.policy.documentOnly).toBe(true)
+        for (const tool of ['write', 'edit', 'bash']) expect(turn.policy.allowedTools).not.toContain(tool)
+        await turn.tool('orchestrator_report', { state: 'ready', summary: '方案已准备好。先记录当前版本，再检查修改，发现异常时恢复原版本。' })
+        return
+      }
+      if (executeAfterPlan) {
+        expect(turn.policy.documentOnly).toBeUndefined()
+        expect(turn.policy.allowedTools).toContain('write')
+      }
       writeFileSync(join(turn.policy.cwd, 'certificate.txt'), 'tested_version=marker-v1\npassed=true\n')
       await turn.tool('orchestrator_report', { state: 'ready', summary: 'Validation passed for marker-v1.', artifacts: [{ path: 'certificate.txt', title: 'Versioned certificate' }] })
     }, { cancel: sessionId => {
@@ -242,7 +271,8 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
     return owner
   }
   root = open(structuredClone(config))
-  await root.chat({ id: 'original', text: 'Repair and independently certify the exact delivered marker version.' })
+  await root.chat({ id: 'original', text: (planFirst ? '先出方案，再改按钮。' : '') +
+    'Repair and independently certify the exact delivered marker version.' })
   await vi.waitFor(async () => expect((await root.feedback()).items.filter(event => event.kind === 'message')).toHaveLength(1), { timeout: 4000 })
   const original = (await root.state()).tickets[0]!, oldConversation = (await root.conversation()).turns
   async function reopenRoot() {
@@ -259,7 +289,8 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
     return child
   }
   configureChild('read-only', ['read'], requirement.responsibility, true)
-  configureChild('unrelated', ['read', 'write'], 'Archives unrelated personnel records', true)
+  if (executeAfterPlan) configureChild('implementation', ['read', 'write'], 'Implement the reviewed plan', true)
+  else configureChild('unrelated', ['read', 'write'], 'Archives unrelated personnel records', true)
   const certifier = configureChild('certifier', ['read', 'write'], requirement.responsibility, false)
   await vi.waitFor(() => expect(readyCards.length).toBeGreaterThan(0), { timeout: 3000 })
   expect(submitted).toEqual([]); expect(workerCalls).toEqual([])
@@ -288,11 +319,12 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
   }, { timeout: 6000 })
   const completed = (await root.state()).tickets[0]!
   expect(completed.id).toBe(original.id); expect(completed.decisionId).toBe(original.decisionId); expect(completed.mandate).toEqual(original.mandate)
-  expect(completed.assignments).toHaveLength(2)
+  expect(completed.assignments).toHaveLength(executeAfterPlan ? 3 : 2)
   expect(completed.assignments[1]?.executionTarget).toBe('certifier')
   expect(completed.assignments[1]?.continuation?.instructions).toContain(requirement.instructions)
   expect(completed.assignments[0]?.resultReviews?.[0]?.decision?.kind).toBe('continue')
-  expect(submitted).toHaveLength(1); expect(workerCalls).toEqual(['certifier'])
+  expect(submitted).toHaveLength(executeAfterPlan ? 2 : 1)
+  expect(workerCalls).toEqual(executeAfterPlan ? ['certifier', 'implementation'] : ['certifier'])
   expect(failedResume).toBe(true); expect(completedResumes).toBe(1)
   expect((await root.feedback()).items.filter(event => event.kind === 'message')).toHaveLength(1)
   expect((await root.conversation()).turns).toEqual(oldConversation)

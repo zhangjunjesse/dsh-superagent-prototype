@@ -1,3 +1,5 @@
+import { assignmentTargets, delegatedDocumentHandoff, delegatedWorkOf, DelegatedWorkSchema, documentCoordinates,
+  documentWork, matchesDelegatedWork, permitsDocumentTool, type DelegatedWork } from '../core/delegated-work.ts'
 /** Proxy executor: persistent bindings and polling, without occupying a local Worker slot. */
 import { randomUUID } from 'node:crypto'
 import { Engine, REWORK_REASONS, key, latestAssignment, liveTicket, reviewGrantSet, reviewRecovering, withReviewTransport, type Assignment, type ResultReview, type ResultReviewDecision, type ResultRework, type Ticket, type TicketInput, type Trigger, type WorkerReport } from '../core/index.ts'
@@ -5,11 +7,12 @@ import { dispatchAcceptance, VerificationTargetsSchema } from '../core/dispatch.
 import { revalidateCandidate, VerificationReferenceSchema } from '../core/acceptance-spec.ts'
 import { bindCompletionPolicy, completionContext, reportOnly, trackedPulls } from '../core/completion-policy.ts'
 import { pullRole } from '../core/pull-registry.ts'
-import { checkPullPreflight, type CandidateObservation, type VerificationTarget } from '../core/stage.ts'
+import { checkPullPreflight, evaluateStage, type CandidateObservation, type VerificationTarget } from '../core/stage.ts'
 import { readStageObservation, verifyProducerConstraints, type StageQuery, type VerificationHost } from './business-verification.ts'
 import { preflightObserver } from './pr-preflight.ts'
 import { listFinalizedArtifacts, verifyHostAttestedConstraints } from './task-files.ts'
 import type { Sessions } from '../app/sessions.ts'
+import { requiresPersistedDesignReview } from '../app/scoped-router.ts'
 import type { ResolveHelp } from '../app/help.ts'
 import { ParentHelp, inactiveForHelp, pendingHelp, settleStoppedHelp, verifyHelpSnapshot, type Supply } from './parent-help.ts'
 import type { Store } from '../app/store.ts'
@@ -132,6 +135,7 @@ type HelpResolution = ReturnType<ParentHelp['resolve']>
 type PendingSupply = Promise<HelpResolution> & { [field in keyof HelpResolution]?: never }
 type Config = VerificationHost & Pick<ConstructorParameters<typeof ParentHelp>[0], 'supplyAction' | 'missingMaterial'> & {
   instanceId: string; workerTools: string[]; delegationTargets?: Capability[]; materialContractRequired?: boolean
+  delegatedWork?: (ticket: Ticket, assignment: Assignment, target: string) => DelegatedWork | undefined
   inspectSubmission?: (ticket: Ticket, target: string) => Promise<InspectedTools | undefined>
   resolveJoinBarrier?: (ticket: Ticket) => readonly VerificationTarget[] | undefined
 }
@@ -282,7 +286,21 @@ export class DelegationExecutor {
   enableHelp(sessions: Pick<Sessions, 'relayHelp' | 'promptedId'>): void {
     this.engine.router.help = this.coordination = new ParentHelp({
       supplyAction: this.config.supplyAction, missingMaterial: this.config.missingMaterial,
-      store: this.store, engine: this.engine, sessions, current: row => this.current(row), frozen: this.frozen,
+      instanceId: this.config.instanceId, delegatedWork: this.config.delegatedWork,
+      store: this.store, engine: this.engine, sessions, targetConflict: ticket => this.hasTargetConflict(ticket),
+      current: row => {
+        const ticket = this.current(row)
+        if (!ticket) return
+        // A supplier is outside the assignment. ParentHelp follows its subscriptions
+        // to find a requester that is still a participant.
+        try {
+          const targets = this.targets(ticket)
+          if (row.supply || targets.includes(row.request.targetInstanceId)) return ticket
+        } catch {
+          // Conflicting targets invalidate this help request without stopping other tickets' polls.
+          return
+        }
+      }, frozen: this.frozen,
       rows: ticketId => ticketId ? bindingsFor(this.store, ticketId) : this.list(),
       forwarded: (ticket, request) => this.incoming?.handoff(ticket, true, request) ?? [],
       published: ticket => this.handoffFor?.(ticket) ?? [],
@@ -405,12 +423,11 @@ export class DelegationExecutor {
     assignment.executionTarget = selection.target
   }
   private targets(ticket: Ticket, assignment = latestAssignment(ticket)): string[] {
-    if (assignment?.executionTargets && assignment.executionTargets.length > 1) return [...assignment.executionTargets]
-    const single = assignment?.executionTarget ?? this.selected(ticket.origin.triggerId)
-    return single && single !== 'local' ? [single] : []
+    const targets = assignmentTargets(assignment, () => this.selected(ticket.origin.triggerId))
+    return targets[0] === 'local' ? [] : targets
   }
-  private target(ticket: Ticket, assignment = latestAssignment(ticket)): string | undefined {
-    return assignment?.executionTarget ?? this.selected(ticket.origin.triggerId)
+  private hasTargetConflict(ticket: Ticket): boolean {
+    try { this.targets(ticket); return false } catch { return true }
   }
   remote(ticket: Ticket, assignment = latestAssignment(ticket)): boolean {
     return this.targets(ticket, assignment).length > 0
@@ -519,7 +536,26 @@ export class DelegationExecutor {
       || ticket.acceptanceSpec && ticket.acceptanceSpec.targetMilestone !== 'demo_only'
       || ticket.completionPolicy?.requiredPulls.length || ticket.pullGrants?.length)
   }
-  private needsPreflight(ticket: Ticket, targets: readonly string[]): boolean {
+  /** Use the same canonical form as the persisted DelegationRequest. A missing
+   * stage in an old submit is significant whenever the current route has one. */
+  private dispatchWork(ticket: Ticket, assignment: Assignment, target: string, pending?: DelegationRequest) {
+    // A pending request or a live grant cannot keep a removed department on the
+    // assignment. Recheck before and after inspection, even without a stage router.
+    if (!this.targets(ticket, assignment).includes(target)) throw new Error('执行部门已经改变，请重新核对派工。')
+    const stage = this.config.delegatedWork?.(ticket, assignment, target)
+    const work = stage === undefined ? undefined : DelegatedWorkSchema.parse(stage)
+    if (!work && (ticket.acceptanceSpec?.targetMilestone === 'deployed_prod' || delegatedWorkOf(ticket) ||
+      requiresPersistedDesignReview(this.store, ticket, this.config.instanceId)))
+      throw new Error('无法确认这次派工的工作阶段。')
+    if (work && !matchesDelegatedWork(work, this.config.instanceId, target, ticket.id, ticket.acceptanceSpec?.acceptanceSpecDigest))
+      throw new Error('无法确认这次派工的工作阶段。')
+    if (pending && (target !== pending.targetInstanceId || fingerprint(work ?? null) !== fingerprint(pending.delegatedWork ?? null)))
+      throw new Error('委派阶段已经变化。')
+    return work
+  }
+  private needsPreflight(ticket: Ticket, targets: readonly string[], pending?: DelegationRequest): boolean {
+    const assignment = latestAssignment(ticket)
+    if (assignment && targets.length === 1 && documentWork(this.dispatchWork(ticket, assignment, targets[0]!, pending))) return false
     // Demo QA verifies the original criteria and an independent author in the stage review.
     if (ticket.acceptanceSpec?.targetMilestone === 'demo_only') return false
     return targets.some(id => this.verificationRole(ticket, id)
@@ -570,9 +606,11 @@ export class DelegationExecutor {
   }
   /** Re-read the exact owner inside the binding/submit transaction. One bad PR stops the entire group. */
   private checkPreflight(ticket: Ticket, assignment: Assignment, targets: string[], observation: PreflightRead | undefined,
-    coordinates?: Coordinates): Assignment['verificationCandidates'] | false {
+    coordinates?: Coordinates, pending?: DelegationRequest): Assignment['verificationCandidates'] | false {
     try {
-      if (!this.needsPreflight(ticket, targets)) return observation || assignment.verificationCandidates ? false : undefined
+      if (targets.length === 1 && documentWork(this.dispatchWork(ticket, assignment, targets[0]!, pending))
+        && !documentCoordinates(coordinates)) return false
+      if (!this.needsPreflight(ticket, targets, pending)) return observation || assignment.verificationCandidates ? false : undefined
       if (!observation || observation.context !== completionContext(ticket) || assignment.execution?.userCancelled
         || observation.producerDigest !== fingerprint(this.businessProducers(ticket))) return false
       const expected = ticket.joinBarrier?.length ? ticket.joinBarrier : this.publishedTargets(ticket, observation, coordinates)
@@ -668,8 +706,8 @@ export class DelegationExecutor {
     let observation: PreflightRead | undefined
     const coordinates = produced?.codeCoordinates ?? (inherited?.materialRequirements ?? produced?.requirements)
       ?.flatMap(item => item.codeCoordinates ?? [])
+    if (!this.authorizeDispatch(ticket, assignment)) return
     if (this.needsPreflight(ticket, targetIds)) {
-      if (!this.authorizeDispatch(ticket, assignment)) return
       observation = await this.readPreflight(ticket, assignment, coordinates, signal)
       if (signal?.aborted) throw new Later('Delegation admission is suspended')
     }
@@ -698,6 +736,10 @@ export class DelegationExecutor {
     const summary = '无法核实需要沿用的原件或验收要求，已暂停交办。'
     if (assignment.report?.summary === summary && ticket.attention && !ticket.attention.answeredBy) return
     try {
+      if (delegatedDocumentHandoff(ticket, assignment, 'binding') || assignment.documentBinding)
+        throw new Error('文档工作只能交回原负责部门。')
+      if (pending) this.dispatchWork(ticket, assignment, pending.targetInstanceId, pending)
+      else for (const target of this.targets(ticket, assignment)) this.dispatchWork(ticket, assignment, target)
       const spec = this.dispatchSpec(ticket, assignment)
       if (pending && dispatchAcceptance(undefined, pending.acceptanceSpec).acceptanceSpec?.acceptanceSpecDigest
         !== spec.acceptanceSpec?.acceptanceSpecDigest) throw new Error('验收要求已经改变，请重新核对。')
@@ -862,7 +904,8 @@ export class DelegationExecutor {
       const delegationId = isParallel
         ? key('delegation', this.config.instanceId, ticket.id, assignment.id, capability.instanceId)
         : key('delegation', this.config.instanceId, ticket.id, assignment.id)
-      const request: DelegationRequest = DelegationRequestSchema.parse({ ...acceptance, targetInstanceId: capability.instanceId, delegationId, parentTicketId: ticket.id,
+      const delegatedWork = this.dispatchWork(ticket, assignment, capability.instanceId)
+      const request: DelegationRequest = DelegationRequestSchema.parse({ ...acceptance, ...(delegatedWork && { delegatedWork }), targetInstanceId: capability.instanceId, delegationId, parentTicketId: ticket.id,
         parentAssignmentId: assignment.id, parentDecisionId: ticket.decisionId, operation: 'submit', commandId: key(delegationId, 'submit'),
         text: ticket.title, tools, path: inherited?.path ?? [this.config.instanceId], lineage: inherited?.lineage ?? [], taskContext })
       const index = buildHistoryIndex(request, encoded?.decoded, inherited?.history, catalogs)
@@ -880,10 +923,26 @@ export class DelegationExecutor {
       || parent.instanceId !== this.config.instanceId || parent.assignmentId !== row.request.parentAssignmentId
       || parent.decisionId !== row.request.parentDecisionId || ticket.decisionId !== parent.decisionId || !isPullTicket(this.store, ticket)
       || this.frozen() || this.store.settings().paused || !row.submitAttempted || row.stopped || row.finished || row.handoff || row.replacement
-      || row.supply && (!this.coordination?.needed(row) || !this.engine.router.authorizeHelp(ticket, row.request.parentAssignmentId))
+      || row.supply && !this.engine.router.authorizeHelp(ticket, row.request.parentAssignmentId)
       || row.request.taskContext?.materialMode !== 'pull')
       throw new Error('The original delegation no longer permits this operation')
-    const tools = this.targetTools(ticket, target).filter(name => row.request.tools.some(item => item === name))
+    // Recompute authority on every operation. A supplier acts for its requesting
+    // participant. Only an already running legacy edge can lack the original stage.
+    const origin = row.supply ? this.coordination?.requester(row) : row
+    if (!origin) throw new Error('The original delegation no longer permits this operation')
+    let work: DelegatedWork | undefined
+    try {
+      const { request } = origin
+      work = this.dispatchWork(ticket, latestAssignment(ticket)!, request.targetInstanceId, request.delegatedWork ? request : undefined)
+    } catch {
+      throw new Error('The original delegation no longer permits this operation')
+    }
+    const ceiling = this.targetTools(ticket, target).filter(name => row.request.tools.some(item => item === name))
+    const document = documentWork(work)
+    // Apply the stage restriction to concrete operations *after* expansion.
+    // In particular, native write must not imply a grant to create a PR.
+    const tools = MaterialToolSchema.options.filter(tool => hasOperationGrant(tool, ceiling)
+      && (!document || permitsDocumentTool(tool, row.request.acceptanceSpec)))
     if (!tools.length) throw new Error('The original delegation no longer permits this operation')
     const basis = ticket.mandate.basis
     const authority: { authorized: true; parent?: OperationScope['parent'] } = { authorized: true }
@@ -904,7 +963,7 @@ export class DelegationExecutor {
   /** Legacy callers still ask about one action and receive no other permissions. */
   authorizeOperation(input: OperationAuthority, observe?: (needed: () => boolean) => void) {
     const { authority, tools, needed } = this.operationGrant(input)
-    if (!hasOperationGrant(input.tool, tools)) throw new Error('The original delegation no longer permits this operation')
+    if (!tools.includes(input.tool)) throw new Error('The original delegation no longer permits this operation')
     if (needed) observe?.(needed)
     return authority
   }
@@ -913,9 +972,7 @@ export class DelegationExecutor {
   authorizeScope(input: OperationScope) {
     const grant = this.operationGrant(input)
     if (grant.needed) return { dynamic: true as const }
-    const tools = MaterialToolSchema.options.filter(tool => hasOperationGrant(tool, grant.tools))
-    if (!tools.length) throw new Error('The original delegation no longer permits this operation')
-    return { ...grant.authority, tools }
+    return { ...grant.authority, tools: grant.tools }
   }
   /** A catalog reference is never a grant. Check the exact active edge and the retained producer registration again. */
   authorizePull(target: string, delegationId: string, selected: ArtifactReference | readonly ArtifactReference[],
@@ -971,7 +1028,8 @@ export class DelegationExecutor {
     return fingerprint([snapshot.delegationId, snapshot.childInstanceId, snapshot.ticketId, snapshot.assignmentId,
       snapshot.status, snapshot.summary, verifiedDelegationArtifacts(snapshot), ...draft ? [draft] : [], ...file ? [file] : [],
       ...snapshot.admissionFence ? [snapshot.admissionFence] : [], ...snapshot.launchFailure ? [snapshot.launchFailure] : [],
-      ...snapshot.researchVerification ? [snapshot.researchVerification] : [], ...snapshot.help ? [snapshot.help] : []])
+      ...snapshot.researchVerification ? [snapshot.researchVerification] : [], ...snapshot.help ? [snapshot.help] : [],
+      ...snapshot.designApproval ? [snapshot.designApproval] : []])
   }
   private combinedEvidence(entries: readonly { row: Binding }[]): string | undefined {
     if (!entries.length || entries.some(item => !item.row.snapshot)) return undefined
@@ -1121,14 +1179,15 @@ export class DelegationExecutor {
   }
   /** Included in the Core review CAS so changed evidence, transport uncertainty or narrowed capabilities invalidate it. */
   reviewContext(ticket: Ticket, assignment: Assignment, tools: readonly string[] = reviewGrantSet(this.toolsFor?.(ticket) ?? this.config.workerTools)): unknown {
-    if (assignment.executionTargets && assignment.executionTargets.length > 1) {
+    const targets = assignmentTargets(assignment, () => this.selected(ticket.origin.triggerId))
+    if (targets.length > 1) {
       const entries = this.entriesFor(ticket.id, assignment.id)
-      const authority = { targets: assignment.executionTargets, tools,
+      const authority = { targets, tools,
         ...(entries.length ? { result: this.combinedEvidence(entries), stopped: entries.some(e => e.row.stopped) } : {}) }
       return withReviewTransport(authority, { error: entries.find(e => e.row.error)?.row.error,
         ...(entries[0]?.row.handoff?.recoveryGeneration ? { recoveryGeneration: entries[0].row.handoff.recoveryGeneration } : {}) })
     }
-    const target = this.target(ticket, assignment), row = this.store.get(this.name(ticket.id, assignment.id))
+    const target = targets[0], row = this.store.get(this.name(ticket.id, assignment.id))
     const authority = { target, tools,
       ...(row && { result: row.snapshot && this.evidence(row.snapshot), stopped: row.stopped }) }
     return withReviewTransport(authority, { error: row?.error,
@@ -1405,6 +1464,15 @@ export class DelegationExecutor {
       }
       const assignment = latestAssignment(ticket)!, original = assignment.resultReviews?.find(review => review.evidenceRef === handoff.evidenceRef)
       if (!original || assignment.resultReviews?.at(-1)?.decision) return
+      // An unchanged review awaiting a person's release decision has already reached its destination.
+      // Reissuing the relay would replace the review and discard the verification that decision needs.
+      const latest = assignment.resultReviews?.at(-1)
+      if (latest?.verification && latest.evidenceRef === handoff.evidenceRef
+        && freshEntries.every(({ row }) => row.reviewId === latest.id && row.handoff?.reviewId === latest.id)
+        && this.engine.pendingReview(ticket)?.id === latest.id && evaluateStage(ticket)?.status === 'verified_waiting_user_confirm') {
+        if (announce) this.store.afterCommit(() => this.recovered.add(groupKey))
+        return
+      }
       // A fresh CAS also creates a fresh durable main-Session relay after an earlier relay was already consumed before the crash.
       for (const item of freshEntries) {
         if (announce) item.row.handoff!.recoveryGeneration = (item.row.handoff!.recoveryGeneration ?? 0) + 1
@@ -2396,6 +2464,9 @@ export class DelegationExecutor {
       if (ticket && this.waitingForReview(row, ticket)) return
       if (ticket && this.canWaitForParallelSiblings(row, ticket)) { this.recoverParallel(name); return }
       if (row.finished) return
+      // A conflicting participant list suspends authority but does not cancel a subscription.
+      // Recheck after IPC, without delaying the stop of an ended or cancelled assignment.
+      if (ticket && row.supply && !row.stopped && this.hasTargetConflict(ticket)) return
       if ((!ticket || row.supply && !this.coordination?.needed(row)) && !row.stopped) {
         if (ticket && row.supply) row.supply.withdrawn = true
         row.stopped = true
@@ -2409,6 +2480,7 @@ export class DelegationExecutor {
       this.verify(row, snapshot)
       const owner = this.current(row)
       if (row.supply && owner && !row.stopped) {
+        if (this.hasTargetConflict(owner)) return
         const target = this.config.delegationTargets?.find(t => t.instanceId === row.request.targetInstanceId)
         if (!target || !row.request.tools.every(tool => this.targetTools(owner, target).includes(tool))) {
           row.supply.failure = '补件部门授权已变更，已停止补件。'
@@ -2432,14 +2504,16 @@ export class DelegationExecutor {
         if (!owner || this.frozen()) return
         const pending = row, targetId = pending.request.targetInstanceId
         const checkSupply = (active: Ticket) => {
-          if (!row.supply) return
+          if (!row.supply) return row.request
           const target = this.config.delegationTargets?.find(t => t.instanceId === targetId)
-          if (!target || !this.ready(targetId) || !this.coordination?.needed(row)
+          const requester = this.coordination?.requester(row)
+          if (!target || !this.ready(targetId) || !requester
             || !this.engine.router.authorizeHelp(active, row.request.parentAssignmentId)
             || !row.request.tools.every(tool => this.targetTools(active, target).includes(tool)))
             throw new Later('Supplemental producer is no longer ready or authorized')
+          return requester.request
         }
-        checkSupply(owner)
+        if (!this.authorizeDispatch(owner, latestAssignment(owner)!, checkSupply(owner))) return
         // A crash can leave the attempt marker set before transport. Inspect every missing child,
         // then recheck ownership and cancellation without holding a transaction across host IPC.
         const inspect = this.config.inspectSubmission
@@ -2448,8 +2522,7 @@ export class DelegationExecutor {
         // a fresh remote read before the first submit, even when a peer already started work.
         const coordinates = pending.request.taskContext?.materialRequirements?.flatMap(item => item.codeCoordinates ?? [])
         let observation: PreflightRead | undefined
-        if (!pending.supply && this.needsPreflight(owner, this.targets(owner))) {
-          if (!this.authorizeDispatch(owner, latestAssignment(owner)!, pending.request)) return
+        if (!pending.supply && this.needsPreflight(owner, this.targets(owner), pending.request)) {
           observation = await this.readPreflight(owner, latestAssignment(owner)!, coordinates)
         }
         const allowed = this.store.atomic(() => {
@@ -2458,15 +2531,15 @@ export class DelegationExecutor {
             || row.parallelTarget !== pending.parallelTarget || fingerprint(row.request) !== fingerprint(pending.request)) return
           const active = this.current(row)
           if (!active || active.decisionId !== owner.decisionId) return
-          checkSupply(active)
+          // Check the supplier's own tools and the requesting participant's committed stage.
+          const dispatch = checkSupply(active)
           if (inspect && !inspected?.has(targetId)) return false
           if (!this.narrowPending(name, row, active, inspected)) return false
-          if (!this.authorizeDispatch(active, latestAssignment(active)!, row.request)) return
+          if (!this.authorizeDispatch(active, latestAssignment(active)!, dispatch)) return
           if (!row.supply) {
             const assignment = latestAssignment(active)!
             const targets = this.targets(active)
-            if (observation && !targets.includes(targetId)) throw new Later(PREFLIGHT_BLOCKED)
-            const candidates = this.checkPreflight(active, assignment, targets, observation, coordinates)
+            const candidates = this.checkPreflight(active, assignment, targets, observation, coordinates, row.request)
             if (candidates === false) throw new Later(PREFLIGHT_BLOCKED)
             if (candidates && !assignment.verificationCandidates) {
               assignment.verificationCandidates = candidates
@@ -2499,7 +2572,7 @@ export class DelegationExecutor {
         if (row.handoff) row.handoff = { ...row.handoff, stopping: false, stopped: snapshot, error: undefined, retryAt: undefined }
       } else {
         const current = this.current(row)
-        if (!current) return
+        if (!current || row.supply && this.hasTargetConflict(current)) return
         if (current.undelivered.length) this.store.atomic(() => {
           this.controls(row, current, snapshot, 'send')
           this.store.setIfChanged(name, row)
@@ -2555,6 +2628,9 @@ export class DelegationExecutor {
         row = refresh()
         if (superseded(row) || row.stopped) return
         this.store.atomic(() => {
+          // Do not mark a late terminal snapshot finished while delivery is suspended.
+          const current = row.supply && this.current(row)
+          if (current && this.hasTargetConflict(current)) return
           this.apply(row, snapshot)
           this.saveBinding(name, row)
           if (row.supply && row.finished) this.coordination?.complete(row)
@@ -2711,7 +2787,7 @@ export class DelegationExecutor {
     const entries: { producer: { instanceId: string; ticketId: string; assignmentId: string }; path?: DelegationLink[]; round: number }[] = []
     for (const row of bindingsFor(this.store, ticket.id)) {
       const round = rounds.get(row.request.parentAssignmentId)
-      if (row.supply || row.error || row.stopped || row.snapshot?.status !== 'completed'
+      if (documentWork(row.request.delegatedWork) || row.supply || row.error || row.stopped || row.snapshot?.status !== 'completed'
         || row.request.parentDecisionId !== ticket.decisionId || round === undefined
         || row.request.parentAssignmentId !== latest?.id && !row.handoff?.stopped?.executionStopped) continue
       this.verify(row, row.snapshot)

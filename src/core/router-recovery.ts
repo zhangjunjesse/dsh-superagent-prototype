@@ -22,7 +22,7 @@ export function currentRouterRequest(event: Partial<RouterRequestIdentity>, acti
 type SessionFailure = 'EMPTY_RESPONSE' | 'TIMEOUT'
 export type RouterFailureCode = RouterFailure['code'] | SessionFailure
 // The existing model stores provider incidents. Keep the more specific cause on that same record.
-type Incident = RouterFailure & { routerRequestSeq?: number; cause?: SessionFailure }
+type Incident = RouterFailure & { cause?: SessionFailure }
 export type RouterRetry = { turn: number; id: string; deliverySeq?: number; routerRequestSeq?: number } & (
   { kind: 'candidate'; threadKey: string; triggerId: string } |
   { kind: 'department'; ticketId: string; assignmentId: string } |
@@ -31,6 +31,24 @@ export type RouterRetry = { turn: number; id: string; deliverySeq?: number; rout
 export const retryRelay = (id: string, turn: number, deliverySeq?: number, routerRequestSeq?: number) => {
   const relay = deliverySeq === undefined ? 'router-retry:' + id + ':' + turn : 'review-redelivery:' + id + ':' + deliverySeq
   return routerRequestSeq === undefined ? relay : relay + ':request:' + routerRequestSeq
+}
+/** Match persisted retry addresses by reconstructing them with the original relay formatter. */
+export function matchesRetryRelay(requestId: string, id: string,
+  failure?: Pick<RouterFailure, 'turn' | 'deliverySeq' | 'routerRequestSeq'>, currentRequestSeq?: number): boolean {
+  if (failure !== undefined) {
+    const { turn, deliverySeq, routerRequestSeq } = failure
+    if (!Number.isSafeInteger(turn) || turn < 0 ||
+      deliverySeq !== undefined && (!Number.isSafeInteger(deliverySeq) || deliverySeq < 0) ||
+      routerRequestSeq !== undefined && (!Number.isSafeInteger(routerRequestSeq) || routerRequestSeq < 1 ||
+        currentRequestSeq !== undefined && !(routerRequestSeq < currentRequestSeq))) return false
+    return requestId === retryRelay(id, turn, deliverySeq, routerRequestSeq)
+  }
+  const suffix = /:(\d+)(?::request:(\d+))?$/.exec(requestId)
+  if (!suffix) return false
+  const sequence = Number(suffix[1]), request = suffix[2] === undefined ? undefined : Number(suffix[2])
+  if (!Number.isSafeInteger(sequence) || request !== undefined && (!Number.isSafeInteger(request) || request < 1 ||
+    currentRequestSeq !== undefined && !(request < currentRequestSeq))) return false
+  return requestId === retryRelay(id, sequence, undefined, request) || requestId === retryRelay(id, 0, sequence, request)
 }
 const retryFor = (id: string, failure: Incident) => retryRelay(id, failure.turn, failure.deliverySeq, failure.routerRequestSeq)
 const retryDelays = [30_000, 120_000]

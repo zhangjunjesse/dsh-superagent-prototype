@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { DecisionLedger, evaluateTaskRiskProfile, ScopedRouter, type RouterDecision, type TaskRiskInput } from '../src/app/scoped-router.ts'
+import { designDigest, delegatedWorkOf } from '../src/core/delegated-work.ts'
 import { Store } from '../src/app/store.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
@@ -94,10 +95,11 @@ it('retains the designated reviewer and rejects a changed plan, reviewer or prem
 })
 
 it.each([
-  { planner: 'parent', reviewer: 'peer', valid: true },
-  { planner: 'peer', reviewer: 'parent', valid: true },
-  { planner: 'parent', reviewer: 'peer', valid: false },
-] as const)('binds planning by $planner and review by $reviewer to one plan (matching vote $valid)', async ({ planner, reviewer, valid }) => {
+  { planner: 'parent', reviewer: 'peer', valid: true, executor: 'parent' },
+  { planner: 'peer', reviewer: 'parent', valid: true, executor: 'parent' },
+  { planner: 'parent', reviewer: 'peer', valid: false, executor: 'parent' },
+  { planner: 'peer', reviewer: 'parent', valid: true, executor: 'peer' },
+] as const)('binds planning by $planner and review by $reviewer to one plan (matching vote $valid, executor $executor)', async ({ planner, reviewer, valid, executor }) => {
   const directory = mkdtempSync(join(tmpdir(), 'risk-stages-'))
   const ids = ['peer', 'parent'] as const
   type Id = typeof ids[number]
@@ -110,9 +112,9 @@ it.each([
       mkdirSync(workspace)
       const config: ProcessRuntimeConfig = {
         instanceId: id, organizationName: id, brainName: id, stateDir: join(directory, id + '-state'), workspace,
-        model: { provider: 'fixture', model: 'test' }, workerTools: ['read', 'write'], maxWorkers: 1,
+        model: { provider: 'fixture', model: 'test' }, workerTools: ['read', 'write', 'edit', 'bash'], maxWorkers: 1,
         ...(id === 'parent' ? { delegationTargets: [{ instanceId: 'peer', organizationName: '协作组',
-          description: '编写或评审发布方案', tools: ['read'] }] } : { allowedParents: ['parent'] }),
+          description: '编写或评审发布方案', tools: ['read', 'write', 'edit', 'bash'] }] } : { allowedParents: ['parent'] }),
       }
       const host: ProcessHost = {
         taskMaterials: declaredTaskMaterials, cancel: async () => ({ cancelled: true }),
@@ -137,6 +139,20 @@ it.each([
           if (!card.ticket_id && !card.trigger_id) return
           workers.push(id)
           if (workers.length < 3) expect(turn.policy.allowedTools).not.toContain('write')
+          if (id === 'peer' && workers.length < 3) {
+            const task = nodes.peer['original'].runtime.store.tickets.get(card.ticket_id)!
+            expect(task.acceptanceSpec).toBeUndefined()
+            expect(delegatedWorkOf(task)?.kind).toBe(workers.length === 1 ? 'planning' : 'design_review')
+            expect(turn.policy.documentOnly).toBe(true)
+            expect(turn.policy.allowedTools).toEqual(['read'])
+            await turn.authorize('read')
+            for (const name of ['write', 'edit', 'bash', 'pwsh', 'orchestrator_inspect_github_draft',
+              'orchestrator_prepare_github_draft', 'orchestrator_commit_github_draft', 'orchestrator_deliver_github_draft',
+              'orchestrator_verify_prior_github_draft', 'research_propose_candidate', 'run_model_verification'])
+              await expect(turn.authorize(name)).rejects.toThrow(/方案|文档/)
+            await expect(turn.tool('orchestrator_report', { state: 'ready', summary: '附加文件', artifacts: [{ path: 'plan.md' }] }))
+              .rejects.toThrow(/文字/)
+          }
           if (workers.length === 2) {
             expect(id).toBe(reviewer)
             const ticket = await turn.tool('orchestrator_read', { resource: 'ticket/' + card.ticket_id }) as { trigger_id: string }
@@ -154,9 +170,15 @@ it.each([
           } else if (workers.length === 1) {
             await turn.tool('orchestrator_report', { state: 'ready', summary: plan })
           } else {
-            expect(workers).toEqual([planner, reviewer, 'parent'])
+            expect(workers).toEqual([planner, reviewer, executor])
             expect(turn.policy.allowedTools).toContain('write')
-            expect(JSON.stringify(card.remaining_work)).toContain(planEvidenceId)
+            if (id === 'peer') {
+              const task = nodes.peer['original'].runtime.store.tickets.get(card.ticket_id)!
+              const owner = nodes.parent['original'].runtime.store.tickets.list()[0]!
+              expect(turn.policy.documentOnly).toBeUndefined()
+              expect(delegatedWorkOf(task)).toMatchObject({ kind: 'execution', requiresDesignReview: true,
+                designApproval: { planEvidenceId, reviewerInstanceId: reviewer, acceptanceSpecDigest: designDigest('parent', owner.id) } })
+            } else expect(JSON.stringify(card.remaining_work)).toContain(planEvidenceId)
             await turn.tool('orchestrator_report', { state: 'ready', summary: '已在测试环境验证方案的执行步骤。' })
           }
           return
@@ -187,6 +209,7 @@ it.each([
           expect(card.planEvidenceId).toBe(planEvidenceId)
           expect(card.reviewerInstanceId).toBe(reviewer)
           if (!valid) {
+            expect(card.producer_state).toBe('blocked')
             expect(card.nextStage).toBe('planning')
             await expect(decide({ kind: 'continue', target_instance_id: reviewer, summary: '直接执行。', instructions: '继续。' }))
               .rejects.toThrow(/独立评审/)
@@ -194,7 +217,8 @@ it.each([
             return
           }
           expect(card.nextStage).toBe('execution')
-          await decide({ kind: 'continue', summary: '指定方案已通过独立评审。', instructions: '按已通过评审的方案执行。' })
+          await decide({ kind: 'continue', summary: '指定方案已通过独立评审。', instructions: '按已通过评审的方案执行。',
+            ...(executor === 'peer' && { target_instance_id: executor }) })
         } else {
           await acceptOriginalReview(turn, '已完成指定方案的执行验证。')
           accepted = true
@@ -204,12 +228,12 @@ it.each([
       nodes[id] = createProcessRuntime(config, host, { native: native.native })
       await nodes[id].ready
     }
-    const text = '部署到生产环境'
+    const text = executor === 'peer' ? '数据库迁移' : '部署到生产环境'
     await nodes.parent.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
       origin: { conversationId: 'conversation', userMessageId: 'deployment', source: 'user', text, at: new Date().toISOString() } })
     await vi.waitFor(() => { expect(errors.flat()).toEqual([]); expect(accepted).toBe(true) }, { timeout: 15_000 })
     const app = nodes.parent['original'].runtime, [ticket] = app.store.tickets.list()
-    expect(workers).toEqual(valid ? [planner, reviewer, 'parent'] : [planner, reviewer])
+    expect(workers).toEqual(valid ? [planner, reviewer, executor] : [planner, reviewer])
     expect(ticket!.assignments).toHaveLength(valid ? 3 : 2)
     expect(ticket!.assignments[0]!.resultReviews![0]!.evidenceRef).toBe(planEvidenceId)
     const ledger = new DecisionLedger(app.store, 'parent').forWork(workRef)

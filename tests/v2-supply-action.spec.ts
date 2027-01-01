@@ -48,7 +48,7 @@ function fixture(operation?: SupplyRead['operation']) {
   onTestFinished(() => { launchLock.close(); reader.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
   const ticket: Ticket = { id: 'ticket', decisionId: 'decision', title: 'Verify version',
     mandate: { scope: 'verify', policyVersion: '1', strength: 'explicit', basis: { via: 'listed' }, actor: { source: 'jarvis', id: 'user' } },
-    assignments: [{ id: 'assignment', state: 'running', createdAt: at }], origin: { triggerId: 't', triggerIds: ['t'] },
+    assignments: [{ id: 'assignment', state: 'running', executionTarget: 'qa', createdAt: at }], origin: { triggerId: 't', triggerIds: ['t'] },
     channels: [], inputs: [], undelivered: [], createdAt: at, updatedAt: at }
   const child: Ticket = { ...ticket, id: 'child', assignments: [{ id: 'receiver', state: 'running', createdAt: at }] }
   recordWorkerHelp(child, { request: { missing: 'base', supply: scope, wait: true } })
@@ -201,6 +201,15 @@ it('rolls back the original routing command on participant or stage refusal befo
   onTestFinished(h.stop)
   const router = new ScopedRouter(h.runtime.store, 'root')
   const tools = (h.runtime as unknown as { toolHost: MainToolsHost }).toolHost
+  // Router decisions use the Engine's committed selection, including parallel targets.
+  const executor = new DelegationExecutor({ instanceId: 'root', workerTools: ['read'],
+    delegationTargets: ['qa', 'product'].map(instanceId => ({
+      instanceId, organizationName: instanceId, description: instanceId, tools: ['read'] })),
+  }, h.runtime.store, h.runtime.engine, vi.fn(), () => false, () => true)
+  h.runtime['options'].prepareTicket = ticket => {
+    executor.bindInitialTargets(ticket)
+    return ticket
+  }
   for (const [id, text] of [['101', '只读查看材料'], ['102', '先准备方案，再修改材料']] as const) {
     const trigger = feishu(id, '@bot ' + text)
     h.runtime.receive(trigger)
@@ -215,7 +224,7 @@ it('rolls back the original routing command on participant or stage refusal befo
         expect(owner).toEqual({ triggerId: trigger.id })
         return { ...request, stage }
       },
-      selectTarget: (_trigger, _target, apply) => apply() }
+      selectTarget(id, target, apply) { executor.select(id, target); return apply() } }
     const route = mainTools(host, { id: SessionId(request.sessionId) }).find(tool => tool.name === 'orchestrator_route')!
     const accept = (parallel = false) => route.execute(route.schema.parse({ decisions: [{
       kind: 'accept', trigger_id: trigger.id, title: text, acknowledgement: '收到，核对材料。', worktree_name: 'verify-material',
@@ -279,6 +288,16 @@ it('awaits the authenticated parent inspection through DelegationExecutor before
   const executor = new DelegationExecutor({ instanceId: 'root', workerTools: ['read'], delegationTargets: [...h.host.targets()],
     supplyAction: h.host.supplyAction, missingMaterial }, h.store, h.host.engine, vi.fn(), () => false, () => true)
   executor.enableHelp(h.host.sessions)
+  const ticket = h.store.tickets.get('ticket')!
+  ticket.assignments[0]!.executionTarget = 'local'
+  h.store.tickets.save(ticket)
+  await expect(executor.resolveHelp(h.args)).rejects.toThrow(/读取权限已失效/)
+  expect(h.execute).not.toHaveBeenCalled()
+  expect(h.inspect).not.toHaveBeenCalled()
+  expect(executor.list()[0]?.commands).toEqual({})
+
+  ticket.assignments[0]!.executionTarget = 'qa'
+  h.store.tickets.save(ticket)
   const inspection = Promise.withResolvers<void>()
   const execute = h.execute.getMockImplementation()!
   h.execute.mockImplementationOnce(async (...args) => { await inspection.promise; return execute(...args) })

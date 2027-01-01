@@ -209,6 +209,37 @@ test('terminal queries after a host restart recheck the binding without opening 
   assert.equal(child.generation, 0);
   assert.equal(child.sleepReason, undefined);
 
+  // Editing a stopped child's records must invalidate the cached response. Check each link independently.
+  const db = new DatabaseSync(join(child.config.stateDir, 'orchestrator.sqlite'));
+  try {
+    const name = 'process-delegation:in:' + request.delegationId;
+    const incoming = JSON.parse(db.prepare('SELECT value FROM kv WHERE key=?').get(name).value);
+    const triggerId = incoming.commands[request.commandId].trigger.id;
+    const rejectsMismatch = async (table, id, change) => {
+      const where = table === 'kv' ? 'key=?' : 'id=?';
+      const original = db.prepare('SELECT value FROM ' + table + ' WHERE ' + where).get(id).value;
+      const altered = JSON.parse(original);
+      change(altered);
+      const update = db.prepare('UPDATE ' + table + ' SET value=? WHERE ' + where);
+      update.run(JSON.stringify(altered), id);
+      try { await assert.rejects(query(), /原始请求/); }
+      finally { update.run(original, id); }
+      assert.deepEqual(await query(), expected);
+    };
+    await rejectsMismatch('kv', name, row => { delete row.commands[request.commandId]; });
+    await rejectsMismatch('kv', name, row => { delete row.commands[request.commandId].trigger; });
+    await rejectsMismatch('disposition', triggerId, row => { delete row.consumption; });
+    await rejectsMismatch('disposition', triggerId, row => { row.consumption.outcome = 'denied'; });
+    await rejectsMismatch('kv', name, row => { row.commands[request.commandId].trigger.id = 'other'; });
+    await rejectsMismatch('trigger', triggerId, trigger => { trigger.meta.delegationId = 'other'; });
+    await rejectsMismatch('trigger', triggerId, trigger => { trigger.dispatch.commandId = 'other'; });
+    await rejectsMismatch('disposition', triggerId, row => { row.consumption.decisionId = 'other'; });
+    await rejectsMismatch('disposition', triggerId, row => { row.consumption.ticketId = 'other'; });
+    await rejectsMismatch('ticket', expected.ticketId, ticket => { ticket.origin.triggerId = 'other'; });
+    for (const field of ['delegationId', 'parentInstanceId', 'parentTicketId', 'parentAssignmentId', 'parentDecisionId'])
+      await rejectsMismatch('ticket', expected.ticketId, ticket => { ticket.mandate.basis.delegation[field] = 'other'; });
+  } finally { db.close(); }
+  assert.deepEqual(opens, []);
   await assert.rejects(query({ parentAssignmentId: 'other-assignment' }), /identity or permission conflict/);
   assert.equal(child.management, undefined);
   assert.deepEqual(await query(), expected);

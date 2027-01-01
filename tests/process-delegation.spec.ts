@@ -5,7 +5,11 @@ import { messageId } from '../src/app/delivery.ts'
 import { key } from '../src/core/ids.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { Engine, UserError, type Policy } from '../src/core/index.ts'
+import { InboundDelegations, type Incoming } from '../src/process-runtime/delegation-ingress.ts'
+import { delegationTaskContext } from '../src/sources/delegation-context.ts'
 import { createProcessRuntime, effectiveWorkerTools, type ProcessRuntime, type ProcessRun, type ProcessHost, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { DelegationRequest } from '../src/process-runtime/delegation-contract.ts'
 import { TaskMaterialFactSchema, TaskMaterialRequirementSchema, type TaskMaterialProvider } from '../src/process-runtime/task-materials.ts'
@@ -364,6 +368,369 @@ it.each([[true, false, false, false], [false, false, false, false], [true, true,
 })
 
 describe('single-hop SuperJarvis delegation', () => {
+  function incomingTask(delegationId: string, operation: 'submit' | 'query' | 'stop' = 'submit') {
+    const request: DelegationRequest = { targetInstanceId: 'child', delegationId, commandId: operation + '-' + delegationId,
+      operation, parentTicketId: 'parent-' + delegationId, parentAssignmentId: 'assignment-' + delegationId,
+      parentDecisionId: 'decision-' + delegationId, path: ['parent'], tools: ['read'],
+      text: operation === 'query' ? undefined : operation === 'stop' ? 'Stop the task.' : 'Read the delegated marker.' }
+    return { sourceInstanceId: 'parent', request }
+  }
+
+  describe('persisted delegation controls', () => {
+    // Keep the command pending between receive and attach, just as on a host restart.
+    async function pending(operation: 'append' | 'answer' | 'stop', includeInput = true) {
+      const config = configuration('child'), store = new Store(join(config.stateDir, 'owner.sqlite'))
+      const policy: Policy = { version: 'test', paused: false, evalTimeoutMs: 60_000,
+        gate: () => ({ admissible: false, reason: 'not_human' }), revalidate: () => true, admitsInferred: () => false }
+      let inbound: InboundDelegations
+      const engine = new Engine({ repo: store, policy: () => policy, assessor: { request: vi.fn() },
+        scope: { scope: () => ({ listened: true, observed: false }) },
+        delegation: { authorize: trigger => inbound.authorize(trigger), revalidate: mandate => inbound.revalidate(mandate) },
+        executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+        outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() } })
+      inbound = new InboundDelegations(config, store, engine, { prepare: vi.fn(), cancel: vi.fn() })
+      onTestFinished(async () => { await inbound.close(); store.close() })
+      const submit = incomingTask('task'), request = submit.request
+      const source = (triggerId: string, text: string) => ({ triggerId, text, kind: 'jarvis' as const, human: true as const,
+        actor: { source: 'jarvis', id: 'person' }, at: new Date().toISOString(), origin: { deploymentId: 'deployment',
+          principalId: 'person', userMessageId: triggerId, conversationId: 'thread', originalMessage: text } })
+      request.taskContext = { scope: '核对清单', strength: 'explicit', assignment: request.text!, source: source('first', '检查文件') }
+      request.delegatedWork = { kind: 'coordinate', designOwnerInstanceId: 'child', requiresDesignReview: false }
+      const start = await inbound.receive(submit), id = start.ticketId!
+      engine.assignmentStarted(id, start.assignmentId!)
+      const ask = (question: string) => engine.report(id, { state: 'blocked', summary: '需要选择', question }).attention!.id
+      const questionId = operation === 'answer' ? ask('检查哪个文件？') : undefined, text = operation === 'stop' ? '请停止' : '检查清单'
+      const inputContext = includeInput && operation !== 'stop' ? { instanceId: 'parent', ticketId: request.parentTicketId, decisionId: request.parentDecisionId,
+        operation, inputId: 'additional', commandId: 'user-input', source: source('second', text) } : undefined
+      const send = () => inbound.receive({ ...submit, request: { ...request, commandId: operation, operation, text, questionId, inputContext } })
+      await send()
+      const address = 'process-delegation:in:task', row = store.get<Incoming>(address)!, trigger = row.commands[operation]!.trigger!
+      const save = () => { store.set(address, row); store.triggers.save(trigger) }
+      const attach = () => engine.attach(id, trigger.id)
+      const ticket = () => store.tickets.get(id)!
+      const query = () => inbound.receiveLifecycle({ ...submit, request: { ...request, commandId: 'query', operation: 'query', text: undefined } })
+      const stop = () => inbound.receiveLifecycle({ ...submit, request: { ...request, commandId: 'stop', operation: 'stop', text: '请停止' } })
+      return { inbound, store, row, trigger, save, attach, ask, ticket, query, stop, send }
+    }
+
+    for (const operation of ['append', 'answer'] as const) {
+      it.each([true, false])('applies ' + operation + ' exactly once with input evidence=%s', async included => {
+        const h = await pending(operation, included)
+        h.attach()
+        expect((await h.send()).receipts[operation]).toBe('applied')
+        expect(h.ticket().inputs).toHaveLength(1)
+        if (operation === 'answer') expect(h.ticket().attention?.answeredBy?.triggerId).toBe(h.trigger.id)
+        expect((await h.stop()).status).toBe('stopped')
+        expect((await h.stop()).status).toBe('stopped')
+      })
+
+      it.each(['message', 'actor', 'missing input', 'original submit', 'operation', 'question'] as const)(
+        'rejects a changed %s before applying ' + operation, async change => {
+          const h = await pending(operation), dispatch = h.trigger.dispatch!
+          const context = delegationTaskContext(h.trigger)!, input = context.sourceInputs![0]!.source
+          if (change === 'message') input.text = input.origin!.originalMessage = '换一个文件'
+          if (change === 'actor') input.actor.id = input.origin!.principalId = 'other'
+          if (change === 'missing input') delete context.sourceInputs
+          if (change === 'original submit') h.row.commands[h.row.request.commandId]!.trigger!.text = '另一项任务'
+          if (change === 'operation') {
+            dispatch.operation = operation === 'answer' ? 'append' : 'answer'
+            if (dispatch.operation === 'answer') dispatch.attentionId = h.ask('选择哪个部门？')
+            else delete dispatch.attentionId
+          }
+          if (change === 'question') dispatch.attentionId = h.ask('选择哪个部门？')
+          h.trigger.meta.taskContext = context
+          h.save()
+          expect(h.inbound.authorize(h.trigger)).toBeUndefined()
+          // An append carrying a question is malformed even before Engine command consumption.
+          const malformed = operation === 'append' && change === 'question'
+          expect(h.attach).toThrow(expect.objectContaining({ code: malformed ? 'invalidDispatch' : 'commandRouteRefused' }))
+          expect(h.store.triggers.disposition(h.trigger.id)?.consumption?.outcome).toBe(malformed ? undefined : 'denied')
+          expect(h.ticket().inputs).toHaveLength(0)
+          expect(h.ticket().attention?.answeredBy).toBeUndefined()
+        })
+
+      it.each(['index', 'index and ticket', 'applied input', 'applied question'] as const)(
+        'rejects query and stop on a changed %s after ' + operation, async change => {
+          const h = await pending(operation)
+          h.attach()
+          const disposition = h.store.triggers.disposition(h.trigger.id)!
+          expect(disposition.consumption?.outcome).toBe('applied')
+          if (change === 'index and ticket') {
+            disposition.consumption!.ticketId = 'other'
+            h.store.triggers.saveDisposition(h.trigger.id, disposition)
+          }
+          if (change.startsWith('index')) h.store.delete('process-delegation:trigger:' + h.trigger.id)
+          if (change === 'applied input') delete h.trigger.meta.taskContext
+          if (change === 'applied question') h.trigger.dispatch!.attentionId = 'other'
+          h.save()
+          await expect(h.query()).rejects.toThrow(/原始请求/)
+          await expect(h.stop()).rejects.toThrow(/原始请求/)
+          expect(h.ticket().ended).toBeUndefined()
+        })
+    }
+
+    it('leaves the ticket running when a pending stop loses its task context', async () => {
+      const h = await pending('stop')
+      delete h.trigger.meta.taskContext
+      h.save()
+      expect(h.inbound.authorize(h.trigger)).toBeUndefined()
+      await expect(h.stop()).rejects.toThrow(UserError)
+      expect(h.ticket().ended).toBeUndefined()
+    })
+
+    it.each([false, true])('preserves an unanswered question after a stale reply with a mismatched receipt=%s',
+      async mismatch => {
+        const h = await pending('answer'), next = h.ask('选择哪个部门？')
+        expect(h.inbound.authorize(h.trigger)).toBeDefined()
+        expect(h.attach).toThrow(UserError)
+        expect((await h.query()).receipts.answer).toBe('conflict')
+        expect(h.ticket().attention?.id).toBe(next)
+        expect(h.ticket().attention?.answeredBy).toBeUndefined()
+        if (mismatch) {
+          const disposition = h.store.triggers.disposition(h.trigger.id)!
+          disposition.consumption!.ticketId = 'other'
+          h.store.triggers.saveDisposition(h.trigger.id, disposition)
+          await expect(h.query()).rejects.toThrow(/原始请求/)
+          await expect(h.stop()).rejects.toThrow(/原始请求/)
+          expect(h.ticket().ended).toBeUndefined()
+        } else expect((await h.stop()).status).toBe('stopped')
+      })
+  })
+
+  it('keeps other tickets visible when a finished delegation loses its request or commands', async () => {
+    const options = { holdWorker: false }, h = pair(options), child = h.nodes.child, store = child['store']
+    const queryA = incomingTask('A', 'query'), queryB = incomingTask('B', 'query')
+    await child.delegation(incomingTask('A'))
+    await vi.waitFor(async () => expect((await child.lifecycleDelegation(queryA)).status).toBe('completed'), { timeout: 4000 })
+    options.holdWorker = true
+    await child.delegation(incomingTask('B'))
+    await vi.waitFor(() => expect(h.waits.size).toBe(1), { timeout: 4000 })
+    const name = 'process-delegation:in:A', original = store.get<Record<string, unknown>>(name)!
+    const details = async () => (await child.state({ readOnly: true })).delegations.incoming
+    const before = await details()
+    try {
+      for (const missing of ['commands', 'request']) {
+        const damaged = { ...original }
+        delete damaged[missing]
+        store.set(name, damaged)
+        const incoming = await details(), activity = child['inbound'].activity()
+        const failed = incoming.find(item => item.delegationId === 'A')!
+        expect(failed.status).toBe('failed')
+        expect(failed.receipts).toEqual({})
+        expect(failed).not.toHaveProperty('ticketId')
+        expect(activity.find(item => item.id === 'A')).toMatchObject({ status: 'failed' })
+        if (missing === 'request') {
+          expect(failed).toMatchObject({ parentTicketId: '', parentAssignmentId: '' })
+          expect(activity.find(item => item.id === 'A')?.title).toBe('')
+        }
+        expect(activity.find(item => item.id === 'B')?.status).toBe('running')
+        expect(incoming.find(item => item.delegationId === 'B')).toEqual(before.find(item => item.delegationId === 'B'))
+        expect((await child.lifecycleDelegation(queryB)).status).toBe('running')
+        expect((await child.state({ readOnly: true, summaryOnly: true })).activeDelegations).toBe(1)
+        expect(store.get(name)).toEqual(damaged)
+      }
+    } finally {
+      store.set(name, original)
+      for (const resume of h.waits.values()) resume()
+    }
+    expect((await child.lifecycleDelegation(queryA)).status).toBe('completed')
+  }, 15000)
+
+  it.each(['receipt', 'command'])('rejects a stop by original trigger when the ticket delegation ID changed and the %s is missing', async missing => {
+    const h = pair({ holdWorker: true }), child = h.nodes.child, store = child['store']
+    const submit = incomingTask('active'), stop = incomingTask('active', 'stop')
+    await child.delegation(submit)
+    await vi.waitFor(() => expect(h.waits.size).toBe(1), { timeout: 4000 })
+    const snapshot = await child.lifecycleDelegation(incomingTask('active', 'query'))
+    const ticket = store.tickets.get(snapshot.ticketId!)!, id = ticket.origin.triggerId
+    const name = 'process-delegation:in:active', original = store.get<{ commands: Record<string, unknown> }>(name)!
+    const saved = store.triggers.disposition(id)!, stopJobs = vi.spyOn(h.nativePorts.child.executor, 'stopBackground')
+    const damaged = structuredClone(ticket), row = structuredClone(original)
+    if (damaged.mandate.basis.via !== 'delegation') throw new Error('Expected a delegated ticket')
+    damaged.mandate.basis.delegation.delegationId = 'other'
+    try {
+      store.tickets.save(damaged)
+      if (missing === 'command') delete row.commands[submit.request.commandId]
+      else store.triggers.saveDisposition(id, { ...saved, consumption: undefined })
+      store.set(name, row)
+      await expect(child.lifecycleDelegation(stop)).rejects.toThrow(/原始请求/)
+      expect(stopJobs).not.toHaveBeenCalled()
+      expect(store.tickets.get(ticket.id)).toEqual(damaged)
+      expect(store.get(name)).toEqual(row)
+    } finally {
+      store.tickets.save(ticket)
+      store.triggers.saveDisposition(id, saved)
+      store.set(name, original)
+    }
+    expect(await child.lifecycleDelegation(stop)).toMatchObject({ status: 'stopped', executionStopped: true, ticketId: ticket.id })
+    expect(stopJobs).toHaveBeenCalled()
+  }, 10000)
+
+  it('isolates a damaged finished delegation in read-only details and activity while keeping direct queries strict', async () => {
+    const options = { holdWorker: false }, h = pair(options), child = h.nodes.child, store = child['store']
+    const queryA = incomingTask('A', 'query'), queryB = incomingTask('B', 'query')
+    await child.delegation(incomingTask('A'))
+    await vi.waitFor(async () => expect((await child.lifecycleDelegation(queryA)).status).toBe('completed'), { timeout: 4000 })
+    options.holdWorker = true
+    await child.delegation(incomingTask('B'))
+    await vi.waitFor(() => expect(h.waits.size).toBe(1), { timeout: 4000 })
+    const a = await child.lifecycleDelegation(queryA), b = await child.lifecycleDelegation(queryB)
+    const id = store.tickets.get(a.ticketId!)!.origin.triggerId, saved = store.triggers.disposition(id)!
+    const details = async () => (await child.state({ readOnly: true })).delegations.incoming
+    const before = await details()
+    const damaged = { ...saved, consumption: { ...saved.consumption!, decisionId: 'other' } }
+    try {
+      store.triggers.saveDisposition(id, damaged)
+      await expect(child.delegation(queryA)).rejects.toThrow(/原始请求/)
+      await expect(child.lifecycleDelegation(queryA)).rejects.toThrow(/原始请求/)
+      expect(await child.lifecycleDelegation(queryB)).toMatchObject({ status: 'running', ticketId: b.ticketId })
+      const incoming = await details()
+      const failed = incoming.find(row => row.delegationId === 'A')!
+      expect(failed).toMatchObject({ status: 'failed', summary: expect.stringMatching(/核对/) })
+      expect(failed.receipts).toEqual({})
+      expect(failed).not.toHaveProperty('ticketId')
+      expect(failed).not.toHaveProperty('assignmentId')
+      expect(incoming.find(row => row.delegationId === 'B')).toEqual(before.find(row => row.delegationId === 'B'))
+      expect((await child.state({ readOnly: true, summaryOnly: true })).activeDelegations).toBe(1)
+      const activity = child['inbound'].activity()
+      expect(activity.find(row => row.id === 'A')).toMatchObject({ status: 'failed' })
+      expect(activity.find(row => row.id === 'A')?.ticketId).toBeUndefined()
+      expect(activity.find(row => row.id === 'B')).toMatchObject({ status: 'running', ticketId: b.ticketId })
+      expect(store.triggers.disposition(id)).toEqual(damaged)
+    } finally {
+      store.triggers.saveDisposition(id, saved)
+      for (const resume of h.waits.values()) resume()
+    }
+    expect(await child.lifecycleDelegation(queryA)).toEqual(a)
+    expect((await details()).find(row => row.delegationId === 'A')).toEqual(before.find(row => row.delegationId === 'A'))
+  }, 15000)
+
+  it('refuses to confirm a stop when only the submit index, receipt or original trigger still links the running ticket', async () => {
+    const h = pair({ holdWorker: true }), child = h.nodes.child, store = child['store']
+    const task = incomingTask('active'), stop = incomingTask('active', 'stop')
+    await child.delegation(task)
+    await vi.waitFor(() => expect(h.waits.size).toBe(1), { timeout: 4000 })
+    const snapshot = await child.lifecycleDelegation(incomingTask('active', 'query'))
+    const ticket = store.tickets.get(snapshot.ticketId!)!, id = ticket.origin.triggerId
+    const name = 'process-delegation:in:active', index = 'process-delegation:trigger:' + id
+    const original = store.get(name)!, disposition = store.triggers.disposition(id)!
+    const stopJobs = vi.spyOn(h.nativePorts.child.executor, 'stopBackground')
+    expect(disposition.consumption).toMatchObject({ outcome: 'applied', ticketId: ticket.id })
+    expect(store.get(index)).toBe('active')
+    try {
+      store.delete(name)
+      for (const source of ['all', 'receipt', 'index', 'trigger']) {
+        const damaged = structuredClone(ticket)
+        if (damaged.mandate.basis.via !== 'delegation') throw new Error('Expected a delegated ticket')
+        damaged.mandate.basis.delegation.delegationId = 'other'
+        if (source === 'receipt') damaged.origin.triggerId = 'other'
+        if (source === 'trigger') store.delete(index)
+        if (source === 'index' || source === 'trigger') store.triggers.saveDisposition(id, { ...disposition, consumption: undefined })
+        store.tickets.save(damaged)
+        await expect(child.lifecycleDelegation(stop), source).rejects.toThrow(/原始请求/)
+        expect(store.get(name)).toBeUndefined()
+        expect(stopJobs).not.toHaveBeenCalled()
+        expect(store.tickets.get(ticket.id)).toEqual(damaged)
+      }
+    } finally {
+      store.set(index, 'active')
+      store.triggers.saveDisposition(id, disposition)
+      store.tickets.save(ticket)
+      store.set(name, original)
+    }
+    expect(await child.lifecycleDelegation(stop)).toMatchObject({ status: 'stopped', executionStopped: true, ticketId: ticket.id })
+    expect(stopJobs).toHaveBeenCalled()
+  }, 10000)
+
+  it.each(['original', 'new'])('refuses retries with the %s submit command after the running delegation loses its incoming row', async mode => {
+    const h = pair({ holdWorker: true }), child = h.nodes.child, store = child['store']
+    const task = incomingTask('active'), stop = incomingTask('active', 'stop')
+    await child.delegation(task)
+    await vi.waitFor(() => expect(h.waits.size).toBe(1), { timeout: 4000 })
+    const snapshot = await child.lifecycleDelegation(incomingTask('active', 'query'))
+    const name = 'process-delegation:in:active', original = store.get(name)!, tickets = store.tickets.list()
+    const stopJobs = vi.spyOn(h.nativePorts.child.executor, 'stopBackground')
+    const retry = structuredClone(task)
+    if (mode === 'new') retry.request.commandId = key('active', 'retry')
+    try {
+      store.delete(name)
+      await expect(child.delegation(retry)).rejects.toThrow(/原始请求/)
+      expect(store.get(name)).toBeUndefined()
+      await expect(child.lifecycleDelegation(stop)).rejects.toThrow(/原始请求/)
+      expect(store.get(name)).toBeUndefined()
+      expect(store.tickets.list()).toEqual(tickets)
+      expect(h.waits.size).toBe(1)
+      expect(stopJobs).not.toHaveBeenCalled()
+    } finally {
+      store.set(name, original)
+    }
+    expect(await child.delegation(task)).toEqual(snapshot)
+    expect(await child.lifecycleDelegation(stop)).toMatchObject({ status: 'stopped', executionStopped: true, ticketId: snapshot.ticketId })
+  }, 10000)
+
+  it('refuses to choose a ticket for query or stop when two historical tickets claim the same delegation', async () => {
+    const options = { holdWorker: false }, h = pair(options), child = h.nodes.child, store = child['store']
+    const query = incomingTask('A', 'query'), stop = incomingTask('A', 'stop'), queryB = incomingTask('B', 'query')
+    await child.delegation(incomingTask('B'))
+    await vi.waitFor(async () => expect((await child.lifecycleDelegation(queryB)).status).toBe('completed'), { timeout: 4000 })
+    options.holdWorker = true
+    await child.delegation(incomingTask('A'))
+    await vi.waitFor(() => expect(h.waits.size).toBe(1), { timeout: 4000 })
+    const a = await child.lifecycleDelegation(query), b = await child.lifecycleDelegation(queryB)
+    const ticket = store.tickets.get(b.ticketId!)!, duplicate = structuredClone(ticket)
+    if (duplicate.mandate.basis.via !== 'delegation') throw new Error('Expected a delegated ticket')
+    duplicate.mandate.basis.delegation.delegationId = 'A'
+    const stopJobs = vi.spyOn(h.nativePorts.child.executor, 'stopBackground')
+    try {
+      store.tickets.save(duplicate)
+      const before = store.tickets.list()
+      await expect(child.lifecycleDelegation(query)).rejects.toThrow(/原始请求/)
+      await expect(child.lifecycleDelegation(stop)).rejects.toThrow(/原始请求/)
+      expect(stopJobs).not.toHaveBeenCalled()
+      expect(store.tickets.list()).toEqual(before)
+    } finally {
+      store.tickets.save(ticket)
+    }
+    expect(await child.lifecycleDelegation(query)).toEqual(a)
+    expect(await child.lifecycleDelegation(stop)).toMatchObject({ status: 'stopped', executionStopped: true, ticketId: a.ticketId })
+    expect(await child.lifecycleDelegation(queryB)).toEqual(b)
+  }, 15000)
+
+  it('never confirms a stop with missing admission evidence for a running delegated ticket', async () => {
+    const h = pair({ holdWorker: true }), child = h.nodes.child, store = child['store']
+    const task = incomingTask('active'), stop = incomingTask('active', 'stop')
+    await child.delegation(task)
+    await vi.waitFor(() => expect(h.waits.size).toBe(1), { timeout: 4000 })
+    const snapshot = await child.lifecycleDelegation(incomingTask('active', 'query'))
+    const ticket = store.tickets.get(snapshot.ticketId!)!, id = ticket.origin.triggerId
+    const name = 'process-delegation:in:active', commandId = task.request.commandId
+    const original = store.get<{ commands: Record<string, { trigger?: unknown }> }>(name)!
+    const saved = store.triggers.disposition(id)!, stopJobs = vi.spyOn(h.nativePorts.child.executor, 'stopBackground')
+    expect(ticket.assignments[0]!.state).toBe('running')
+    try {
+      for (const mode of ['trigger', 'command', 'receipt', 'denied', 'decision']) {
+        const row = structuredClone(original), disposition = structuredClone(saved)
+        if (mode === 'trigger') delete row.commands[commandId]!.trigger
+        if (mode === 'command') delete row.commands[commandId]
+        if (mode === 'receipt') delete disposition.consumption
+        if (mode === 'denied') disposition.consumption!.outcome = 'denied'
+        if (mode === 'decision') disposition.consumption!.decisionId = 'other'
+        store.set(name, row)
+        store.triggers.saveDisposition(id, disposition)
+        await expect(child.lifecycleDelegation(stop), mode).rejects.toThrow(/原始请求/)
+        expect(stopJobs).not.toHaveBeenCalled()
+        expect(store.get(name)).toEqual(row)
+        expect(store.tickets.get(ticket.id)).toEqual(ticket)
+      }
+    } finally {
+      store.triggers.saveDisposition(id, saved)
+      store.set(name, original)
+    }
+    expect(await child.lifecycleDelegation(stop)).toMatchObject({ status: 'stopped', executionStopped: true, ticketId: ticket.id })
+    expect(stopJobs).toHaveBeenCalled()
+    expect(store.tickets.get(ticket.id)?.ended?.outcome).toBe('stopped')
+  }, 10000)
+
   it('reuses only decoded query material and checks every parent, receipt and current assignment again', async () => {
     const h = pair({ worker: async (_request, { call }) => {
       await call('orchestrator_report', { state: 'blocked', summary: 'Need input', human_action: 'Which file?' })
@@ -412,9 +779,7 @@ describe('single-hop SuperJarvis delegation', () => {
     const disposition = store.triggers.disposition(trigger.id)!
     try {
       store.triggers.saveDisposition(trigger.id, { ...disposition, consumption: undefined })
-      const pending = await query()
-      expect(pending.receipts[submit.commandId]).toBe('pending')
-      expect(pending.ticketId).toBeUndefined()
+      await expect(query()).rejects.toThrow(/原始请求/)
     } finally { store.triggers.saveDisposition(trigger.id, disposition) }
     expect(await query()).toEqual(original)
   }, 10000)
@@ -931,8 +1296,14 @@ describe('single-hop SuperJarvis delegation', () => {
     const h = pair({ holdPreparation: true })
     await h.nodes.parent.chat({ id: 'u1', text: 'Read child marker.' })
     await h.until(() => h.waits.size === 1)
+    const submit = h.transport.find(r => r.operation === 'submit')!
+    const pending = await h.nodes.child.lifecycleDelegation({ sourceInstanceId: 'parent',
+      request: { ...submit, commandId: key(submit.delegationId, 'query'), operation: 'query', text: undefined } })
+    expect(pending.receipts[submit.commandId]).toBe('pending')
+    expect(pending.ticketId).toBeUndefined()
     await h.control('stop')
-    await h.until(state => state.delegations.outgoing[0]?.finished === true)
+    const finished = await h.until(state => state.delegations.outgoing[0]?.finished === true)
+    expect(finished.delegations.outgoing[0]?.snapshot?.executionStopped).toBe(true)
     expect((await h.nodes.child.state()).tickets).toHaveLength(0)
     expect(h.calls.filter(item => item.request.role === 'worker')).toHaveLength(0)
     expect((await h.nodes.parent.state()).tickets[0]?.ended?.outcome).toBe('stopped')

@@ -10,14 +10,14 @@ import { DelegationExecutor } from '../src/process-runtime/delegation-executor.t
 const cleanup: (() => void)[] = []
 afterEach(() => { while (cleanup.length) cleanup.pop()!() })
 
-function setup() {
+function setup(executionTarget = 'dev') {
   const directory = mkdtempSync(join(tmpdir(), 'operation-scope-'))
   const store = new Store(join(directory, 'owner.sqlite'))
   cleanup.push(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
   const parent = { instanceId: 'manager', delegationId: 'direct', ticketId: 'plan', decisionId: 'decision', assignmentId: 'assignment' }
   const edge = { receiver: 'dev', parent }
   const ticket = { id: parent.ticketId, decisionId: parent.decisionId, origin: { triggerId: 'origin' },
-    assignments: [{ id: parent.assignmentId, state: 'running' }], mandate: { basis: { via: 'delegation', delegation: {
+    assignments: [{ id: parent.assignmentId, state: 'running', executionTarget }], mandate: { basis: { via: 'delegation', delegation: {
       parentInstanceId: 'root', delegationId: 'order', parentTicketId: 'work', parentDecisionId: 'root-decision', parentAssignmentId: 'manage',
     } } } } as unknown as Ticket
   store.tickets.save(ticket)
@@ -84,7 +84,7 @@ it('does not issue a scope for a frozen, paused, stopped or superseded parent', 
 })
 
 it('marks active supplemental work as dynamic and denies it once the subscription or help grant ends', () => {
-  const f = setup()
+  const f = setup('test')
   const request = { id: 'build', revision: 1, assignmentId: 'inspect', status: 'open' }
   const id = key('parent-help', 'test-branch', request.id, '1', request.assignmentId)
   f.store.set(f.rowKey, { ...f.row, supply: { subscribers: [id] } })
@@ -97,6 +97,11 @@ it('marks active supplemental work as dynamic and denies it once the subscriptio
   let needed: (() => boolean) | undefined
   expect(f.executor.authorizeOperation({ receiver: 'dev', parent: { instanceId: 'manager', delegationId: 'direct',
     ticketId: 'plan', decisionId: 'decision', assignmentId: 'assignment' }, tool: 'bash' }, check => { needed = check }).authorized).toBe(true)
+  expect(needed?.()).toBe(true)
+  f.store.tickets.save({ ...f.ticket, assignments: [{ ...f.ticket.assignments[0]!, executionTarget: 'local' }] })
+  expect(needed?.()).toBe(false)
+  expect(f.scope).toThrow()
+  f.store.tickets.save(f.ticket)
   expect(needed?.()).toBe(true)
   f.state.help = false
   expect(f.scope).toThrow()

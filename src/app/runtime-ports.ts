@@ -21,6 +21,7 @@ export interface NativeSkill { name: string; description: string; content: strin
 export interface NativeSessionAuthority {
   sessionId: string; role: 'orchestrator' | 'worker'; ticketId?: string; assignmentId?: string;
   routerStopCandidate?: true;
+  documentOnly?: true;
   /** Original role limits intersected with configured organization/mandate capabilities. */
   allowedTools: string[];
 }

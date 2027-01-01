@@ -1,4 +1,5 @@
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
+import type { DelegatedWork, DocumentBinding, DocumentEvidence } from './delegated-work.ts'
 import type { WorkerHelpAnswer, WorkerHelpState } from './worker-help.ts'
 import type { Reason } from './reasons.ts'
 import { key } from './ids.ts'
@@ -156,6 +157,10 @@ export type AcceptMode = 'off' | 'observe' | 'auto'
 export const DELEGATION_TOOLS = ['read', 'glob', 'grep', 'read_image', 'write', 'edit', 'bash', 'pwsh', 'web_search', 'web_fetch', 'run_model_verification'] as const
 /** Host-verified authority inherited from one accepted direct parent's task; never supplied by a model. */
 export interface DelegationAuthority {
+  /** Present only on stage-bound requests. Legacy grants retain their original fingerprint. */
+  delegatedWork?: DelegatedWork
+  requestHash?: string
+  targetInstanceId?: string
   delegationId: string
   parentInstanceId: string
   parentTicketId: string
@@ -201,6 +206,11 @@ export interface Mandate {
 /** Durable model incident on an exact Router request. Raw provider messages may contain credentials. */
 export interface RouterFailure {
   turn: number
+  /** Scoped model turns retain their request identity. A lost delivery may only have a sequence. */
+  sessionId?: string
+  requestId?: string
+  /** Earlier unscoped failures have no request sequence. */
+  routerRequestSeq?: number
   /** An acknowledged review lost before a read has a dequeue sequence, not a new model turn. */
   deliverySeq?: number
   at: string
@@ -294,6 +304,12 @@ export interface Decision {
   dismissed?: true
 }
 
+/** A policy change retires an evaluation without deciding the queued command. */
+export function isPolicyReassess(decision: Decision) {
+  return decision.kind === 'unavailable' && decision.ticketId === undefined &&
+    Array.isArray(decision.reason) && decision.reason.length === 1 && decision.reason[0]?.code === 'policyChanged'
+}
+
 export type AssignmentState = 'pending' | 'running' | 'ended'
 /**
  * What an Assignment reports: work is in progress (`progress`), its worker waits for a Trigger (`waiting`), a result is
@@ -320,6 +336,8 @@ export interface WorkerExecution {
 }
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
+  documentBinding?: DocumentBinding
+  documentEvidence?: DocumentEvidence
   id: string
   state: AssignmentState
   createdAt: string
@@ -355,6 +373,9 @@ export interface Assignment {
 /** A result held for the owning main Session, bound to immutable evidence and the complete current task context. */
 export interface ResultReview {
   modelFailure?: RouterFailure
+  /** Core replaces the producer report with the owner's ready report on acceptance.
+   * Preserve the original and bind it to the exact replacement for later checks. */
+  acceptedReport?: { state: 'waiting'; summary: string; at: string; readyRef: string }
   id: string
   evidenceRef: string
   contextRef: string
@@ -432,6 +453,7 @@ export interface Attention {
 }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
+  planningAttestation?: string
   id: string
   title: string
   decisionId: string
