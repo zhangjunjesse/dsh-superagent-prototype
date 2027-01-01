@@ -24,7 +24,7 @@ import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnap
 import { readOriginalAdoption } from './original-adoption.mjs';
 import * as runtimeApi from '../../lib/process-runtime.js';
 import { inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary, ProcessRuntime, sameDelegationParent,
-  verifiedDelegationArtifacts, verifiedProducerLineages } from '../../lib/process-runtime.js';
+  verifiedCurrentLineages, verifiedDelegationArtifacts, verifiedProducerLineages } from '../../lib/process-runtime.js';
 import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewGrantSet, reviewRecovering, withReviewTransport } from '../../lib/index.js';
 import { z } from 'zod';
 import { fingerprint } from '../../lib/jarvis-gateway.js';
@@ -613,13 +613,20 @@ function stoppedSnapshot(config, store, row, base, grant, explicitlyStopped) {
   const failure = ['blocked', 'failed'].includes(report?.state);
   const stalled = failure && (!hasControl || failedLaunch) && failureStatus(ticket, reportReference(assignment),
     { recovering: () => downstream.recovering(engine) }, 'delegation') === 'current' && report;
+  const pendingReview = ticket && assignment && report?.state === 'waiting' && !hasControl &&
+    liveTicket(ticket) && assignment.state !== 'ended' ? engine.pendingReview(ticket) : undefined;
+  const stalledReview = pendingReview?.modelFailure && !reviewRecovering(pendingReview) &&
+    !downstream.recovering(engine) ? pendingReview.modelFailure : undefined;
   const status = row.phase === 'stopped' || ticket?.ended?.outcome === 'stopped' ? 'stopped'
     : ticket?.ended?.outcome === 'completed' ? 'completed'
-    : row.phase === 'failed' || rejected || stalled?.state === 'failed' ? 'failed'
+    : row.phase === 'failed' || rejected || stalled?.state === 'failed' || !!stalledReview ? 'failed'
     : stalled?.state === 'blocked' || question ? 'blocked' : ticket ? 'running' : 'pending';
-  const summary = status === 'running' && failure ? row.error : failedLaunch && status === 'failed'
-    ? 'Worker did not start. Review unconsumed inputs before continuing: ' + JSON.stringify(report.undeliveredAtFailure) + '\n' + report.summary
-    : report?.summary ?? row.error;
+  const summary = status === 'running' && failure ? row.error
+    : stalledReview && status === 'failed'
+      ? `子部门任务路由复核失败（${typeof stalledReview.cause === 'string' ? stalledReview.cause : stalledReview.code}），自动重试已耗尽，请核对并重试或继续处理：\n${report?.summary ?? ''}`
+    : failedLaunch && status === 'failed'
+      ? 'Worker did not start. Review unconsumed inputs before continuing: ' + JSON.stringify(report.undeliveredAtFailure) + '\n' + report.summary
+      : report?.summary ?? row.error;
   const help = ticket?.workerHelp;
   const researchVerification = status === 'completed' && taskContext?.researchSource && assignment &&
     store.get('process-runtime:research-verification:' + assignment.id);
@@ -748,8 +755,40 @@ function stoppedResults(store, ticket, assignment, instanceId) {
     : single ? [single] : ordered.filter(row => row.request.parentAssignmentId === assignment.id);
   const results = current.flatMap(row => row.snapshot ?? []);
   const route = store.get('process-delegation:route:' + ticket.origin.triggerId);
-  const target = assignment?.executionTarget ?? (typeof route === 'string' ? route : route?.target);
+  const routeTarget = typeof route === 'string' ? route : route?.target;
+  const targetsOf = item => {
+    if (item?.executionTargets && item.executionTargets.length > 1) return [...item.executionTargets];
+    const singleTarget = item?.executionTarget ?? routeTarget;
+    return singleTarget && singleTarget !== 'local' ? [singleTarget] : [];
+  };
+  const isRemote = (_ticket, item = assignment) => targetsOf(item).length > 0;
+  const target = assignment?.executionTarget ?? routeTarget;
   const remote = parallel || target && target !== 'local';
+  const rounds = new Map(), activeRound = new Map();
+  for (const [index, item] of ticket.assignments.entries()) {
+    if (item !== assignment && item.endedReason !== 'continuedAfterReview') continue;
+    rounds.set(item.id, index);
+    const itemTargets = targetsOf(item);
+    for (const id of itemTargets.length ? itemTargets : [instanceId]) activeRound.set(id, index);
+  }
+  const producerEntries = [];
+  for (const row of ordered) {
+    const round = rounds.get(row.request.parentAssignmentId);
+    if (row.error || row.stopped || row.snapshot?.status !== 'completed' ||
+        row.request.parentDecisionId !== ticket.decisionId || round === undefined ||
+        row.request.parentAssignmentId !== assignment?.id && !row.handoff?.stopped?.executionStopped) continue;
+    const rowPaths = [...verifiedCurrentLineages(row.snapshot), ...verifiedProducerLineages(row.snapshot)];
+    for (const path of rowPaths) {
+      const leaf = path.at(-1);
+      if (!leaf || rowPaths.some(other => other.some(step => step.parentTicketId === leaf.childTicketId &&
+          step.parentAssignmentId === leaf.childAssignmentId && step.parentInstanceId === leaf.childInstanceId))) continue;
+      activeRound.set(leaf.childInstanceId, Math.max(round, activeRound.get(leaf.childInstanceId) ?? -1));
+      producerEntries.push({ producerId: leaf.childInstanceId, path, round });
+    }
+  }
+  const producerPaths = [...new Map(producerEntries
+    .filter(entry => activeRound.get(entry.producerId) === entry.round)
+    .map(entry => [fingerprint(entry.path), entry.path])).values()];
   const paths = new Map(), decisions = new Map(), artifacts = new Map();
   const local = stoppedDecisions.parse(store.get('worker-decisions:' + ticket.id) ?? []);
   for (const decision of local) {
@@ -831,6 +870,8 @@ function stoppedResults(store, ticket, assignment, instanceId) {
   };
   return {
     results: () => results,
+    remote: isRemote,
+    producerLineages: () => producerPaths,
     artifacts: () => bindings.flatMap(row => artifacts.get(row.snapshot) ?? []),
     artifactLineages: () => [...paths.values()],
     decisionLineages: () => [...decisions.values()],

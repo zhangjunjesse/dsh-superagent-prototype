@@ -62,7 +62,7 @@ export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspecti
 export { GithubDraftHistorySchema } from './github-draft-contract.ts'
 export { DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema } from './github-draft-file.ts'
 export { ArtifactWireTransferSchema, PullGrantRequestSchema, ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
-export { DelegationRequestSchema, verifiedProducerLineages } from './delegation-contract.ts'
+export { DelegationRequestSchema, verifiedCurrentLineages, verifiedProducerLineages } from './delegation-contract.ts'
 export { inspectParentSelection } from './parent-repository.ts'
 export { sameDelegationParent } from './delegation-ingress.ts'
 export { canVerifyResearchSource, verifyResearchCandidate } from './research-verification.ts'

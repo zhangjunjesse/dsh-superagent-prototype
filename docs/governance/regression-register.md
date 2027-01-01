@@ -2,6 +2,14 @@
 
 每项记录现象、根因、影响、复现方法、修复、长期防线、负责人、复验版本及结论。优先消除架构根因，其次用类型或状态限制、自动检查、回归测试，最后才补文字提醒。保留修复前反例和修复后结果。仅写规则、只改提示词或仅重试通过不得关闭。
 
+## 2027-01-01 · 停止态子部门离线查询补齐 `remote`/`producerLineages` 与 `stalledReview` 对齐（PR #87）
+
+- **现象与影响**：PR #86 热升级上线 `4318` 后，`unit-mwu5afwl-f7seb` 成功上浮 `TIMEOUT` 失败，但 `unit-mwr8iikx-ckz0f` 并行组内已完成审核的 `unit-sj-quality-20261127` 因空闲休眠进入停止态，离线查询其工单结果时在 [manager.mjs](jarvis/process-runtime/manager.mjs) `stoppedResults` 上抛出 `Error: this.delegated.remote is not a function`，导致并行组 `reviewContext` 混入报错，管理部复核通知 `relay:f0f19490c0aa...` 卡在 `核对结果已经变化，请重新查看。` 无法投递。
+- **根因**：PR #83 为 [runtime.ts](src/process-runtime/runtime.ts) `ProcessRuntime.delegationResult()` 新增 `this.delegated.remote(ticket, item)` 与 `this.delegated.producerLineages(snapshot.ticketId)` 调用，以及 PR #86 为 [delegation-ingress.ts](src/process-runtime/delegation-ingress.ts) 新增 `stalledReview` 判定时，离线只读投影 `stoppedResults()` 与 `stoppedDelegation()` 未同步补齐对应方法与状态判定（且 `verifiedCurrentLineages` 未从 [runtime.ts](src/process-runtime/runtime.ts) 再导出到 `lib/process-runtime.js`）。
+- **修复与防线**：
+  - 在 [runtime.ts](src/process-runtime/runtime.ts) 再导出 `verifiedCurrentLineages`，并在 [manager.mjs](jarvis/process-runtime/manager.mjs) `stoppedResults()` 补齐与 `DelegationExecutor` 一致的 `remote` 和 `producerLineages()`，在 `stoppedDelegation()` 补齐与 `InboundDelegations.snapshot` 一致的 `stalledReview` 失败判定与诊断摘要。
+  - 在 [wave1-runtime.test.mjs](jarvis/process-runtime/wave1-runtime.test.mjs) 增加停止态多轮 `continuedAfterReview`（含本地续接与远端委派前序血缘）与 `stalledReview` 耗尽的离线/在线一致性回归测试（`assert.deepEqual(projected, reference)`）。
+
 ## 2027-01-01 · 阶段验证记录结构、路由工具与质审越界及子部门超时挂死根因修复（PR #86）
 
 - **现象与影响**：PR #84 上线后推进 `m-7045a15f253a`（`JW-082e0f4101ac`），总耗时达 ~70 分钟且测试验收部最终挂死不动：
