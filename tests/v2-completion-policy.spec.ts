@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, type EngineOptions, type Ticket } from '../src/core/index.ts'
+import { Engine, latestAssignment, MemoryRepositories, type EngineOptions, type Ticket } from '../src/core/index.ts'
 import { AcceptanceSpecSchema } from '../src/core/acceptance-spec.ts'
+import { pullRole } from '../src/core/pull-registry.ts'
 import { evaluateStage, requireStageAcceptance, type CandidateObservation } from '../src/core/stage.ts'
 import type { DispatchConstraint, Trigger } from '../src/core/model.ts'
-import { completionContext, completionPolicy, CompletionPolicySchema, recordCompletionEvidence, verifyHandoffPullHead,
+import { bindCompletionPolicy, completionContext, completionPolicy, CompletionPolicySchema, recordCompletionEvidence, verifyHandoffPullHead,
   type CompletionFacts, type CompletionPolicy } from '../src/core/completion-policy.ts'
 
 const one = { source: 'github', id: '7' }, two = { source: 'github-pr', id: 'org/client#7' }
@@ -430,5 +431,169 @@ describe('P0-02 · create and dispatch via the real engine', () => {
     const current = dispatch().read()
     delete current.completionPolicy
     expect(() => requireStageAcceptance(current)).toThrow(/交付要求/)
+  })
+})
+
+describe('PR #83 · 3-level coordinator, leaf roles, and pr_ready completion', () => {
+  const coordinatorTarget = { ...primary, baseRef: 'main', authorInstanceId: 'dev',
+    qaInstanceId: 'qa', reviewInstanceId: 'quality', isSelfRepo: true }
+  const prSpec = AcceptanceSpecSchema.parse({ criteria: [{ id: 'save', description: '保存订单' }],
+    mandatoryIds: ['save'], forbiddenChanges: [], targetMilestone: 'pr_ready' })
+  const prodSpec = AcceptanceSpecSchema.parse({ criteria: [{ id: 'save', description: '保存订单' }],
+    mandatoryIds: ['save'], forbiddenChanges: [], targetMilestone: 'deployed_prod' })
+  const prBinding = { repoId: primary.repoId, baseRef: 'main', baseSha: 'b'.repeat(40),
+    headSha: sha, candidateTreeSha: 'c'.repeat(40), acceptanceSpecDigest: prSpec.acceptanceSpecDigest }
+
+  it('keeps delegated coordinator and releaser on all_deliverables across repeated bindCompletionPolicy calls on pr_ready', () => {
+    for (const role of ['coordinator', 'releaser'] as const) {
+      const { read, repo } = fixture({ mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] })
+      const ticket = read()
+      delete ticket.completionPolicy
+      delete ticket.assignments[0]!.completionPolicy
+      ticket.acceptanceSpec = ticket.assignments[0]!.acceptanceSpec = prSpec
+      ticket.mandate.basis.scope = { role }
+      bindCompletionPolicy(ticket, true)
+      repo.tickets.save(ticket)
+      expect(read().completionPolicy?.mode).toBe('all_deliverables')
+      const next = read()
+      next.joinBarrier = [coordinatorTarget]
+      bindCompletionPolicy(next, false)
+      repo.tickets.save(next)
+      expect(read().completionPolicy?.mode).toBe('all_deliverables')
+      expect(read().completionPolicy?.requiredPulls).toEqual([primary])
+    }
+  })
+
+  it.each(['author', 'verifier', 'reviewer'] as const)('keeps delegated leaf %s on stage_handoff for both pr_ready and deployed_prod even with joinBarrier', role => {
+    for (const spec of [prSpec, prodSpec]) {
+      const { read, repo } = fixture({ mode: 'stage_handoff', requiredPulls: [primary], deliverables: [] })
+      const ticket = read()
+      delete ticket.completionPolicy
+      delete ticket.assignments[0]!.completionPolicy
+      ticket.acceptanceSpec = ticket.assignments[0]!.acceptanceSpec = spec
+      ticket.joinBarrier = [coordinatorTarget]
+      ticket.mandate.basis.scope = { pullRole: role }
+      bindCompletionPolicy(ticket, true)
+      repo.tickets.save(ticket)
+      expect(read().completionPolicy?.mode).toBe('stage_handoff')
+      expect(read().completionPolicy?.requiredPulls).toEqual([primary])
+    }
+  })
+
+  it('auto-binds pre-authorized verifier/reviewer pullGrants at ticket creation on pr_ready and deployed_prod', () => {
+    for (const [role, spec] of [['verifier', prSpec], ['reviewer', prodSpec]] as const) {
+      const { repo } = fixture({ mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] })
+      const executor = { start: vi.fn(), stop: vi.fn(), deliver: vi.fn(), assertWorkspacePublished: vi.fn() }
+      const grant = { ticketId: 'auto-leaf', decisionId: 'decision-auto', repoId: secondary.repoId,
+        repository: 'org/client', prNumber: secondary.prNumber, thread: 'github-pr:org/client#7', workRef: 'work-leaf', role } as const
+      const barrierTarget = { ...secondary, baseRef: 'main', authorInstanceId: 'dev',
+        qaInstanceId: 'qa', reviewInstanceId: 'quality', isSelfRepo: true }
+      const trigger: Trigger = { id: 'leaf-trigger', source: 'delegation', actor: { source: 'delegation', id: 'manager' },
+        addressed: 'direct', human: false, text: '独立核对 PR', at, threads: [{ source: 'delegation', id: 'leaf-trigger' }],
+        meta: {}, dispatch: { operation: 'new', commandId: 'leaf-cmd', payloadHash: 'hash',
+          expectedInitialRecipients: [], acceptanceSpec: spec, joinBarrier: [barrierTarget] } }
+      const engine = new Engine({ repo, executor, now: () => at, assessor: { request: vi.fn() },
+        outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() },
+        scope: { scope: () => ({ listened: true, observed: false }) },
+        delegation: { authorize: () => ({ delegationId: 'leaf-del', parentInstanceId: 'manager',
+          parentTicketId: 'parent', parentAssignmentId: 'batch', parentDecisionId: 'parent-dec', tools: ['read'] }), revalidate: () => true },
+        policy: () => ({ version: 'v1', paused: false, evalTimeoutMs: 1000, revalidate: () => true, admitsInferred: () => false,
+          gate: () => ({ admissible: true, strength: 'explicit', basis: { via: 'listed' } }) }),
+        prepareTicket: ticket => {
+          ticket.pullGrants = [{ ...grant, ticketId: ticket.id, decisionId: ticket.decisionId }]
+          ticket.completionPolicy = { mode: 'stage_handoff', reportRequired: true, requiredPulls: [], deliverables: [] }
+          return ticket
+        } })
+      engine.receive(trigger)
+      engine.evaluateDue()
+      const created = engine.decide(trigger.id, { kind: 'accept', title: '核对', scope: '核对 PR', reason: 'explicit' }).ticketId!
+      const saved = repo.tickets.get(created)!
+      expect(saved.completionPolicy).toMatchObject({ mode: 'stage_handoff', requiredPulls: [secondary] })
+      expect(saved.follows).toEqual([expect.objectContaining({ thread: grant.thread, own: false, role, repoId: secondary.repoId, repository: 'org/client' })])
+    }
+  })
+
+  it('requires approved joinBarrier and open PR for all_deliverables pr_ready completion, rejecting merged or unverified PRs', () => {
+    const { engine, repo, read } = fixture({ mode: 'all_deliverables', reportRequired: true, requiredPulls: [primary], deliverables: [] })
+    const ticket = read()
+    ticket.mandate.basis.scope = { role: 'coordinator' }
+    ticket.acceptanceSpec = ticket.assignments[0]!.acceptanceSpec = prSpec
+    ticket.joinBarrier = [coordinatorTarget]
+    const review = { id: 'rv', at, summary: '准备好了', contextRef: 'ctx', evidenceRef: 'ev',
+      stageContext: '', verificationRevision: 1 } as NonNullable<typeof ticket.assignments[0]['resultReviews']>[number]
+    ticket.assignments[0]!.report = { state: 'waiting', summary: '准备好了', at }
+    ticket.assignments[0]!.resultReviews = [review]
+    review.stageContext = 'placeholder'
+    repo.tickets.save(ticket)
+    const refreshed = read()
+    const cand: CandidateObservation = {
+      target: coordinatorTarget,
+      pull: { ...prBinding, prNumber: 7, changedFiles: 2, renamedFiles: 0, state: 'open', isDraft: false,
+        mergeable: true, testsCommitted: true, requiredChecks: ['success'],
+        selfTestEvidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'dev/save' }] },
+      currentRemoteState: prBinding,
+      qa: { instanceId: 'qa', binding: prBinding, verdict: 'passed', suiteEvidence: 'qa/suite',
+        corePathEvidence: 'qa/core', evidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'qa/save' }] },
+      review: { instanceId: 'quality', binding: prBinding, verdict: 'passed', codeEvidence: 'qr/code',
+        permissionsEvidence: 'qr/perm', testIntegrityEvidence: 'qr/test' },
+    }
+    const queryDigest = 'd'.repeat(64)
+    const context = completionContext(refreshed)
+    expect(evaluateStage(refreshed)?.status).toBe('pending')
+    refreshed.assignments[0]!.resultReviews![0]!.verification = {
+      context, queryDigest, revision: 1, observation: { candidates: [cand] }, verifiedGateReceipts: [],
+    }
+    repo.tickets.save(refreshed)
+    expect(evaluateStage(read())?.status).toBe('failed')
+    expect(() => requireStageAcceptance(read())).toThrow()
+    engine.report('child', ready)
+    expect(read().ended).toBeUndefined()
+  })
+
+  it('normalizes dsh-superagent prefixed roles and keeps coordinator/releaser on all_deliverables even when binding an own PR', () => {
+    for (const [rawRole, expected] of [['dsh-superagent-sj-coordinator', 'coordinator'],
+      ['dsh-superagent-sj-release-ops', 'releaser'], ['dsh-superagent-sj-qa-verifier', 'verifier']] as const) {
+      expect(pullRole(rawRole)).toBe(expected)
+    }
+    for (const [role, spec] of [['coordinator', prSpec], ['releaser', prodSpec]] as const) {
+      const { engine, repo, read } = fixture({ mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] })
+      const ticket = read()
+      ticket.acceptanceSpec = ticket.assignments[0]!.acceptanceSpec = spec
+      ticket.mandate.basis.scope = { role }
+      repo.tickets.save(ticket)
+      engine.bindThread('child', { source: 'github-pr', id: 'org/shop#7', repoId: 'shop', repository: 'org/shop', prNumber: 7 }, true)
+      expect(read().completionPolicy?.mode).toBe('all_deliverables')
+      expect(latestAssignment(read())?.completionPolicy?.mode).toBe('all_deliverables')
+    }
+  })
+
+  it('rejects non-GitHub, malformed, mismatched, and conflicting pre-existing verifier pullGrants during Tickets.create', () => {
+    for (const mode of ['non-github', 'no-colon', 'wrong-decision', 'existing-follow', 'coordinator-role'] as const) {
+      const { repo } = fixture({ mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] })
+      const executor = { start: vi.fn(), stop: vi.fn(), deliver: vi.fn(), assertWorkspacePublished: vi.fn() }
+      const trigger: Trigger = { id: 'bad-leaf-' + mode, source: 'delegation', actor: { source: 'delegation', id: 'manager' },
+        addressed: 'direct', human: false, text: '核对 PR', at, threads: [{ source: 'delegation', id: 'bad-leaf-' + mode }],
+        meta: {}, dispatch: { operation: 'new', commandId: 'bad-cmd-' + mode, payloadHash: 'hash',
+          expectedInitialRecipients: [], acceptanceSpec: prSpec } }
+      const engine = new Engine({ repo, executor, now: () => at, assessor: { request: vi.fn() },
+        outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() },
+        scope: { scope: () => ({ listened: true, observed: false }) },
+        delegation: { authorize: () => ({ delegationId: 'del-' + mode, parentInstanceId: 'manager',
+          parentTicketId: 'parent', parentAssignmentId: 'batch', parentDecisionId: 'parent-dec', tools: ['read'] }), revalidate: () => true },
+        policy: () => ({ version: 'v1', paused: false, evalTimeoutMs: 1000, revalidate: () => true, admitsInferred: () => false,
+          gate: () => ({ admissible: true, strength: 'explicit', basis: { via: 'listed' } }) }),
+        prepareTicket: ticket => {
+          if (mode === 'coordinator-role') ticket.mandate.basis.scope = { role: 'coordinator' }
+          const thread = mode === 'non-github' ? 'feishu:forged' : mode === 'no-colon' ? 'malformed' : 'github-pr:org/shop#7'
+          if (mode === 'existing-follow') ticket.follows = [{ thread, own: false }]
+          ticket.pullGrants = [{ ticketId: ticket.id,
+            decisionId: mode === 'wrong-decision' ? 'forged-decision' : ticket.decisionId,
+            repoId: primary.repoId, repository: 'org/shop', prNumber: primary.prNumber, thread, workRef: 'work-leaf', role: 'verifier' }]
+          return ticket
+        } })
+      engine.receive(trigger)
+      engine.evaluateDue()
+      expect(() => engine.decide(trigger.id, { kind: 'accept', title: '核对', scope: '核对 PR', reason: 'explicit' })).toThrow()
+    }
   })
 })

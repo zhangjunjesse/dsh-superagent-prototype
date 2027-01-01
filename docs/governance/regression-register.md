@@ -2,6 +2,24 @@
 
 每项记录现象、根因、影响、复现方法、修复、长期防线、负责人、复验版本及结论。优先消除架构根因，其次用类型或状态限制、自动检查、回归测试，最后才补文字提醒。保留修复前反例和修复后结果。仅写规则、只改提示词或仅重试通过不得关闭。
 
+## 2027-01-01 · 三层组织 pr_ready 协调器闭环、祖先血缘保留与独立核验拉取授权（PR #83）
+
+- **现象与影响**：`JW-df028258c038`（事项 `m-7045a15f253a`，目标「提交待审 PR」）在研发部门打开 PR #82 后，上层三层协调器持续停留在 `PREFLIGHT_BLOCKED` 循环，无法继续交给独立测试部与质量审核部，也无法在验证通过后结束当前工单。
+- **根因**：
+  1. `bindCompletionPolicy` 与 `evaluateStage` 在 `pr_ready` 下未保留协调器与发布角色（含 `dsh-superagent-` 前缀和 `0` 个下级目标的协调器）的 `all_deliverables` 模式，且 `evaluateStage` 在显式 `merge`/`deploy` 之外阻止了协调器无下游 `follows` 时的 `pr_ready` 完结；同时绑定自身 `author` PR 时会意外把模式改回 `stage_handoff`。
+  2. `pullRole` 未去掉 `dsh-superagent-` 前缀；`Tickets.create` 未按固定 `pullIdentity` 与 `decisionId` 自动绑定受限 `verifier`/`reviewer` 的 `pullGrants`，且存在绕过校验路径；`stageReview` 在 `joinBarrier` 冲突或角色不合法时曾被 `try/catch` 吞错。
+  3. 协调器使用 `continuedAfterReview` 进入第 2 轮并行独立测试与质量审核后，阶段结果查询未通过 `verifiedProducerLineages` 保留第 1 轮研发产出部门血缘，导致跨轮次丢掉开发 PR 的作者身份。
+  4. 多进程管理层 `manager.mjs` 未阻止作者祖先兼任核验部门、未隔离非委派与跨事项复用工单及跨分支协调器可见 PR，导致多轮与跨部门场景下出现权限串单或自审风险。
+- **修复与防线**：
+  - 在 [completion-policy.ts](src/core/completion-policy.ts)、[stage.ts](src/core/stage.ts)、[pull-registry.ts](src/core/pull-registry.ts)、[tickets.ts](src/core/tickets.ts) 固化单一角色完成态模型与 `pullGrants` 边界校验，`pr_ready` 必须经过已钉死的 `joinBarrier` 与 `verifiedGateReceipts` 并显式拦截 `merge`/`deploy`，非 `pr_ready` 无 `follows` 完成态需同时核实 `mergedCommit` 与 `released`。
+  - 在 [delegation-contract.ts](src/process-runtime/delegation-contract.ts)、[delegation-executor.ts](src/process-runtime/delegation-executor.ts)、[original-runtime.ts](src/process-runtime/original-runtime.ts)、[runtime.ts](src/process-runtime/runtime.ts) 传播并校验 `producerLineages`，并在 `stageReview` 失败时直接报错中断，消除静默兜底。
+  - 在 [manager.mjs](jarvis/process-runtime/manager.mjs) 通过 `verificationDepartments` 禁止祖先自审，在 `ticketPolicy` 校验已存在工单的 `workRef` 与委派祖先一致性，按部门分支隔离 `#publishedPulls`。
+  - 修复 [system-api.test.mjs](jarvis/dsh/system-api.test.mjs) 3 处测试改用系统临时目录并清理，避免污染工作区临时产物。
+- **双路对抗复核（Adversary A + B）与修复后复验**：
+  - 修复双路只读对抗发现的全部高危项（Adversary A 4 项 P1：`Tickets.create` 非 GitHub 来源绕过、空 `follows` 缺少 `mergedCommit` 校验、`stageReview` 吞错、非委派与自审防御；Adversary B 1 项 P0 与 2 项 P1：跨 `continue` 轮次丢失开发部门血缘、多部门测试选人与跨分支 PR 隔离、单协调器 `roleSkill` 剥离与绑定自身 PR 后误切模式）及跨事项 `qa-ticket` 碰撞问题。
+  - 复验结果（Host Node v24.24.0 + 规范 `TMPDIR`）：`git diff --check && pnpm typecheck && pnpm build` 通过；`jarvis/plain-language-copy.test.mjs` 32/32 通过；8 组核心 Vitest 用例（[v2-completion-policy.spec.ts](tests/v2-completion-policy.spec.ts) 等，含非模拟 3 层实测与反例回归）524/524 通过；[v2-multiprocess-bootstrap.test.mjs](jarvis/v2-multiprocess-bootstrap.test.mjs) 10/10 通过；[gateway.test.mjs](jarvis/dsh/gateway.test.mjs) 99/99 通过；[system-api.test.mjs](jarvis/dsh/system-api.test.mjs) 定向 3/3 通过；5 个对抗复现脚本中 `repro1.ts` 跑通三层 `pr_ready` 完结，`repro2.ts`/`repro3.ts`/`repro3_manager.mjs` 正常退出，`repro4.ts` 在 [stage.ts](src/core/stage.ts) 第 280 行按预期拦截未独立核验的协调器自建 PR。
+- **当前边界**：本地修复与对抗复验已完成；待并入 `main`（PR #83）、热升级本地 `4318` 服务，并在真实组织进程上重跑 `m-7045a15f253a` 与 `sj-logs-token`。
+
 ## 2026-12-27 · 测试范围说明与合并交办（Wave 13）
 
 - 本轮复审覆盖 8 项 P1 和前两项 P2。限制说明中提到失败、未测核心功能或已取消时，仍须停止验收。混合通知按任务核对取消和失败，进度中的失败优先。模型提供的列表不能改派已有任务。直接交办和恢复都要核对原事项的创建时间、归属和删除记录。

@@ -15,7 +15,7 @@ import { replyCapability } from '../app/cards.ts'
 import { tool } from '../app/tools/tool.ts'
 import { pullBindingWriter, WorkspacePublicationRequired, type StagedReport } from '../app/tools/executor.ts'
 import { retryRelay } from '../core/router-recovery.ts'
-import { PullRegistry, type PullGrant } from '../core/pull-registry.ts'
+import { PullRegistry, pullRole, type PullGrant } from '../core/pull-registry.ts'
 import { deriveAcceptance, dispatchRequirements } from '../core/dispatch.ts'
 import { reportOnly } from '../core/completion-policy.ts'
 import type { CandidateBinding, CurrentRemoteState } from '../core/acceptance-spec.ts'
@@ -167,7 +167,8 @@ export interface ProcessMaterialHost extends Omit<VerificationHost, 'instanceId'
   resolveMatterProject?(matterId: string): string | { projectId: string } | null | undefined
   materialScope?(workRef: string): { projectKey: string; matterId: string; workRef: string } | null | undefined
   ticketPolicy?(input: { instanceId: string; originInstanceId: string; originTriggerId: string; workRef?: string
-    ticketId: string; decisionId: string; assignmentId: string; acceptanceSpecDigest?: string }): TicketPolicy | null | undefined
+    ticketId: string; decisionId: string; assignmentId: string; acceptanceSpecDigest?: string
+    parentInstanceId?: string; parentTicketId?: string; parentAssignmentId?: string; parentDecisionId?: string }): TicketPolicy | null | undefined
   registerReleaseCheck?(check: (input: ReleaseCheck) => Promise<CandidateBinding>): void
 }
 
@@ -343,8 +344,11 @@ export class OriginalProcess {
     if (!trigger || !this.host.ticketPolicy) return
     const origin = this.workspaceOrigin(ticket, trigger)
     if (!origin) return
+    const delegation = ticket.mandate.basis.via === 'delegation' ? ticket.mandate.basis.delegation : undefined
     const policy = this.host.ticketPolicy({ ...origin, instanceId: this.config.instanceId, ticketId: ticket.id,
       decisionId: ticket.decisionId, assignmentId: latestAssignment(ticket)!.id,
+      ...(delegation && { parentInstanceId: delegation.parentInstanceId, parentTicketId: delegation.parentTicketId,
+        parentAssignmentId: delegation.parentAssignmentId, parentDecisionId: delegation.parentDecisionId }),
       acceptanceSpecDigest: (ticket.acceptanceSpec ?? deriveAcceptance(ticket, trigger))?.acceptanceSpecDigest })
     if (!policy) return
     const { completionPolicy, joinBarrier, projectProfile } = policy
@@ -906,6 +910,20 @@ export class OriginalProcess {
               registry.register(ticket, grant)
             }
           }
+          if (!ticket.completionPolicy && ticket.mandate.basis.via === 'delegation') {
+            const skills = this.workerCapabilities(ticket).skills
+            const scopeRole = pullRole(ticket.mandate.basis.scope?.pullRole ?? ticket.mandate.basis.scope?.role)
+            const coordinatorOrReleaser = (this.config.delegationTargets?.length ?? 0) > 0
+              || scopeRole === 'coordinator' || scopeRole === 'releaser'
+              || skills.some(skill => { const role = pullRole(skill); return role === 'coordinator' || role === 'releaser' })
+            const stageLeaf = !coordinatorOrReleaser
+              && skills.some(skill => { const role = pullRole(skill); return role === 'author' || role === 'verifier' || role === 'reviewer' })
+            if (coordinatorOrReleaser) {
+              ticket.completionPolicy = { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] }
+            } else if (stageLeaf && ticket.acceptanceSpec && ticket.acceptanceSpec.targetMilestone !== 'demo_only') {
+              ticket.completionPolicy = { mode: 'stage_handoff', reportRequired: true, requiredPulls: [], deliverables: [] }
+            }
+          }
           if (trigger?.human && source === 'jarvis' && trigger.dispatch?.operation === 'new') {
             const grants = OfflineSourceExports.safeParse(trigger.meta.offlineSourceExports)
             const runId = latestAssignment(ticket)?.id
@@ -1310,6 +1328,11 @@ export class OriginalProcess {
           return ready && new Map([[target, ready.tools]])
         },
         get workerTools() { return config.workerTools },
+        resolveJoinBarrier: ticket => {
+          if (ticket.joinBarrier?.length || !ticket.acceptanceSpec || ticket.acceptanceSpec.targetMilestone === 'demo_only'
+            || ticket.completionPolicy?.mode === 'stage_handoff') return
+          return this.ticketPolicy(ticket, runtime!.store.triggers.get(ticket.origin.triggerId))?.fixed.joinBarrier
+        },
         // Forward the complete host capability, including role, roleSkill, roleSkills and
         // workerSkills. Display names and the Router's choice cannot grant a role.
         get delegationTargets(): Capability[] | undefined { return config.delegationTargets },

@@ -8,11 +8,12 @@ import { mainTools, type MainToolsHost } from '../src/app/tools/main.ts'
 import { Engine, latestAssignment, ticketStage, type Ticket } from '../src/core/index.ts'
 import { AcceptanceSpecSchema, type CandidateBinding } from '../src/core/acceptance-spec.ts'
 import { candidateReview, evaluateStage, type CandidateObservation } from '../src/core/stage.ts'
+import { bindCompletionPolicy, completionContext } from '../src/core/completion-policy.ts'
 import { requestDynamicVerification } from '../src/core/join-barrier.ts'
 import { BusinessVerification, type StageQuery, type StageResponse } from '../src/process-runtime/business-verification.ts'
 import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { pinPull } from '../src/process-runtime/pull-policy.ts'
-import { DelegationCatalogSchema, type Capability, type DelegationRequest, type DelegationSnapshot } from '../src/process-runtime/delegation-contract.ts'
+import { DelegationCatalogSchema, type Capability, type DelegationLink, type DelegationRequest, type DelegationSnapshot } from '../src/process-runtime/delegation-contract.ts'
 import { fingerprint } from '../src/jarvis-gateway/contracts.ts'
 
 const cleanup: Array<() => void> = []
@@ -20,7 +21,8 @@ afterEach(() => { for (const close of cleanup.splice(0)) close() })
 const at = '2026-12-26T00:00:00.000Z'
 const accept = { kind: 'accept' as const, summary: '已逐项验证' }
 
-function fixture(targetMilestone: 'merged' | 'deployed_prod' | 'pr_ready' | 'demo_only' = 'merged', bindPull = false) {
+function fixture(targetMilestone: 'merged' | 'deployed_prod' | 'pr_ready' | 'demo_only' = 'merged', bindPull = false,
+  allowDelegation = false) {
   const directory = mkdtempSync(join(tmpdir(), 'verification-')), path = join(directory, 'core.sqlite')
   const store = new Store(path)
   cleanup.push(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
@@ -55,6 +57,7 @@ function fixture(targetMilestone: 'merged' | 'deployed_prod' | 'pr_ready' | 'dem
   const executor = { start: vi.fn(), stop: vi.fn(), deliver: vi.fn() }
   const engine = new Engine({ repo: store, executor, now: () => at, scope: { scope: () => ({ listened: true, observed: false }) },
     outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined }, assessor: { request: vi.fn() },
+    ...(allowDelegation && { delegation: { authorize: () => undefined, revalidate: () => true } }),
     policy: () => ({ version: 'v', paused: false, evalTimeoutMs: 1000, revalidate: () => true, admitsInferred: () => false,
       gate: () => ({ admissible: true, strength: 'explicit', basis: { via: 'listed' } }) }),
     resultReview: { request: vi.fn(), authorize: (t, a, decision) => {
@@ -84,8 +87,8 @@ function fixture(targetMilestone: 'merged' | 'deployed_prod' | 'pr_ready' | 'dem
 
 type RoleHints = Pick<Capability, 'role' | 'roleSkill' | 'roleSkills' | 'workerSkills'>
 function dispatchFixture(targets = ['qa', 'quality'], coordinates?: import('../src/process-runtime/artifact-contract.ts').CodeCoordinate[],
-  roles?: RoleHints, milestone: 'merged' | 'demo_only' = 'merged') {
-  const f = fixture(milestone)
+  roles?: RoleHints, milestone: 'merged' | 'pr_ready' | 'demo_only' = 'merged', allowDelegation = false) {
+  const f = fixture(milestone, false, allowDelegation)
   const ticket = f.read()
   ticket.assignments = [{ id: 'verification', createdAt: at, state: 'running', acceptanceSpec: f.spec,
     executionTarget: targets[0], ...(targets.length > 1 && { executionTargets: targets }) }]
@@ -885,7 +888,7 @@ describe('P0-07 · check deployed assets against the build during real release r
       await expect(f.refresh()).rejects.toThrow(/改动文件清单/)
       delete f.candidate.pull.changedFilePaths
       await f.refresh()
-      expect(evaluateStage(f.read())?.status).toBe('verified_waiting_user_confirm')
+      expect(evaluateStage(f.read())?.status).toBe(milestone === 'pr_ready' ? 'approved' : 'verified_waiting_user_confirm')
       delete f.candidate.changedFilePaths
       await expect(f.refresh()).rejects.toThrow(/改动文件清单/)
       expect(evaluateStage(f.read())?.status).toBe('stale')
@@ -1126,7 +1129,7 @@ describe('P0-07 · check deployed assets against the build during real release r
     await expect(f.refresh()).rejects.toThrow(/静态文件/)
     f.candidate.assetManifest = { build }
     await f.refresh()
-    expect(evaluateStage(f.read())?.status).toBe('verified_waiting_user_confirm')
+    expect(evaluateStage(f.read())?.status).toBe(milestone === 'pr_ready' ? 'approved' : 'verified_waiting_user_confirm')
   })
 
   it.each([0, 1])('rejects stale hashes before release and again at completion for file %i', async index => {
@@ -1218,10 +1221,11 @@ describe('P0-07 · check deployed assets against the build during real release r
     delete f.candidate.pull.changedFilePaths
     f.candidate.changedFilePaths = [{ oldPath: 'src/previous.SVG', newPath: 'src/renamed.txt' }, 'tests/save.ts']
     await f.refresh()
-    expect(evaluateStage(f.read())?.status).toBe('verified_waiting_user_confirm')
+    expect(evaluateStage(f.read())?.status).toBe('approved')
+    expect(evaluateStage(f.read(), 'merge', f.candidate.target)?.status).toBe('failed')
     f.candidate.projectProfile = { projectId: 'shop', assetManifest: ['src/previous.SVG'] }
     await f.refresh()
-    expect(evaluateStage(f.read())?.status).toBe('verified_waiting_user_confirm')
+    expect(evaluateStage(f.read())?.status).toBe('approved')
     const g = assets()
     g.candidate.pull.renamedFiles = 1
     delete g.candidate.pull.changedFilePaths
@@ -1234,7 +1238,9 @@ describe('P0-07 · check deployed assets against the build during real release r
     f.candidate.pull.changedFilePaths = g.candidate.pull.changedFilePaths = g.profile.changedFiles
     f.candidate.assetManifest = g.candidate.assetManifest = { build: g.build }
     await f.refresh()
-    expect(evaluateStage(f.read())?.status).toBe('verified_waiting_user_confirm')
+    expect(evaluateStage(f.read())?.status).toBe('approved')
+    await expect(f.owner.beforeRelease('ticket', 'parallel', f.review.id, 'merge', f.candidate.target,
+      async () => f.binding)).rejects.toThrow(/授权/)
     await expect(g.release()).resolves.toEqual(g.binding)
     g.candidate.released = { action: 'deploy', binding: g.binding, evidenceRef: 'deploy/1' }
     await expect(g.refresh()).rejects.toThrow('请先提供构建和发布后的静态文件清单。')
@@ -1369,5 +1375,226 @@ describe('persistent review fences', () => {
     expect(f.read().undelivered).toEqual([])
     await expect(f.owner.beforeRelease('ticket', 'parallel', f.review.id, 'merge', f.candidate.target,
       async () => f.binding)).rejects.toThrow(/变化/)
+  })
+})
+
+describe('PR #83 · 3-level coordinator preflight, ancestor joinBarrier pinning, and pr_ready completion', () => {
+  it('allows a delegated coordinator on pr_ready to pass preflight, run qa||quality, and complete with PR still open while refusing release', async () => {
+    const f = dispatchFixture(['qa', 'quality'], undefined, { roleSkill: 'sj-qa-verifier' }, 'pr_ready', true)
+    const coordinator = f.read()
+    delete coordinator.joinBarrier
+    coordinator.mandate = {
+      ...coordinator.mandate,
+      actor: { source: 'delegation', id: 'root' },
+      basis: { via: 'delegation', source: 'delegation', scope: { role: 'coordinator' },
+        delegation: { parentInstanceId: 'root', parentTicketId: 'root-ticket', parentAssignmentId: 'root-assign',
+          parentDecisionId: 'root-decision', delegationId: 'coord-del', tools: ['read'] } },
+    }
+    coordinator.completionPolicy = { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] }
+    coordinator.assignments = [{ id: 'verification', createdAt: at, state: 'running', acceptanceSpec: f.spec,
+      executionTargets: ['qa', 'quality'], executionTarget: 'qa',
+      completionPolicy: structuredClone(coordinator.completionPolicy) }]
+    f.store.tickets.save(coordinator)
+    f.observeStage.mockImplementation(async query => ({
+      queryDigest: fingerprint(query),
+      sources: query.phase === 'preflight'
+        ? [{ instanceId: 'dev', ticketId: 'dev-ticket', assignmentId: 'dev-run' }]
+        : f.producers,
+      observation: f.observation,
+    }))
+    const proxy = new DelegationExecutor({
+      instanceId: 'coord', workerTools: ['read'],
+      delegationTargets: DelegationCatalogSchema.parse({
+        targets: [
+          { instanceId: 'qa', organizationName: '测试验收部', description: '独立测试', tools: ['read'], roleSkills: ['sj-independent-test'] },
+          { instanceId: 'quality', organizationName: '质量审核部', description: '质量审核', tools: ['read'], roleSkills: ['sj-quality-review'] },
+        ],
+        readyInstanceIds: ['qa', 'quality'],
+      }).targets,
+    }, f.store, f.engine, f.send, () => false, () => true)
+    const producersSpy = vi.spyOn(proxy, 'businessProducers').mockReturnValue([
+      { instanceId: 'dev', ticketId: 'dev-ticket', assignmentId: 'dev-run' },
+    ])
+    await proxy.start(f.read(), latestAssignment(f.read())!)
+    expect(f.read().completionPolicy?.mode).toBe('all_deliverables')
+    expect(f.read().joinBarrier).toEqual([f.candidate.target])
+    expect(proxy.list().map(row => row.request.targetInstanceId).sort()).toEqual(['qa', 'quality'])
+    await proxy.tick()
+    expect(f.send.mock.calls.filter(([req]) => req.operation === 'submit')).toHaveLength(2)
+
+    producersSpy.mockReturnValue(f.producers)
+    const review = f.engine.stageResultReview('ticket', 'verification', 'qa-quality-evidence', '双验证均已完成')
+    await f.owner.refresh('ticket', 'verification', review.id)
+    expect(evaluateStage(f.read())?.status).toBe('approved')
+    expect(evaluateStage(f.read(), 'merge', f.candidate.target)?.status).toBe('failed')
+    await expect(f.owner.beforeRelease('ticket', 'verification', review.id, 'merge', f.candidate.target,
+      async () => f.candidate.currentRemoteState)).rejects.toThrow(/授权/)
+    const done = f.engine.resolveResultReview('ticket', 'verification', review.id, accept)
+    expect(done.ended?.outcome).toBe('completed')
+    expect(done.follows ?? []).toEqual([])
+  })
+
+  it('rejects pr_ready completion if the PR merged or if independent QA or Review is missing', async () => {
+    for (const reason of ['missing_qa', 'missing_review', 'merged_pr'] as const) {
+      const f = fixture('pr_ready')
+      if (reason === 'missing_qa') delete f.candidate.qa
+      if (reason === 'missing_review') delete f.candidate.review
+      if (reason === 'merged_pr') {
+        f.candidate.pull.merged = true
+        f.candidate.pull.state = 'closed'
+        f.candidate.mergedCommit = { sha: '4'.repeat(40), treeSha: f.binding.candidateTreeSha, evidenceRef: 'org/shop/commit/' + '4'.repeat(40) }
+        f.candidate.released = { action: 'merge', binding: f.binding, evidenceRef: f.candidate.mergedCommit.evidenceRef }
+      }
+      if (reason === 'merged_pr') {
+        await expect(f.refresh()).rejects.toThrow()
+      } else {
+        await f.refresh()
+        expect(evaluateStage(f.read())?.status).toBe('pending')
+      }
+      expect(f.resolve).toThrow()
+    }
+  })
+
+  it('pins joinBarrier on a 3-level ancestor ticket during stageReview via real producerLineages across coordinator continue rounds', async () => {
+    const f = fixture('pr_ready')
+    const rootTicket = f.read()
+    delete rootTicket.joinBarrier
+    rootTicket.completionPolicy = { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] }
+    rootTicket.assignments = [{ id: 'root-run', createdAt: at, state: 'running', acceptanceSpec: f.spec,
+      executionTarget: 'coord', completionPolicy: structuredClone(rootTicket.completionPolicy) }]
+    f.store.tickets.save(rootTicket)
+
+    const link = (delegationId: string, parentInstanceId: string, parentTicketId: string, parentAssignmentId: string,
+      parentDecisionId: string, childInstanceId: string, childTicketId: string, childAssignmentId: string,
+      childDecisionId: string): DelegationLink => ({
+      delegationId, parentInstanceId, parentTicketId, parentAssignmentId, parentDecisionId,
+      childInstanceId, childTicketId, childAssignmentId, childDecisionId,
+      tools: ['read'], scope: '订单', strength: 'explicit', assignment: '核对订单',
+    })
+    const rootToCoordR0 = link('del-coord', 'root', 'ticket', 'root-run', 'decision', 'coord', 'coord-ticket', 'coord-r0', 'coord-dec')
+    const rootToCoordR1 = link('del-coord', 'root', 'ticket', 'root-run', 'decision', 'coord', 'coord-ticket', 'coord-r1', 'coord-dec')
+    const coordToDev = link('del-dev', 'coord', 'coord-ticket', 'coord-r0', 'coord-dec', 'dev', 'dev-t', 'dev-a', 'dev-dec')
+    const coordToQa = link('del-qa', 'coord', 'coord-ticket', 'coord-r1', 'coord-dec', 'qa', 'child-qa', 'task-qa', 'qa-dec')
+    const coordToQuality = link('del-quality', 'coord', 'coord-ticket', 'coord-r1', 'coord-dec', 'quality', 'child-quality', 'task-quality', 'quality-dec')
+
+    const devSnapshot: DelegationSnapshot = {
+      delegationId: 'del-dev', parentTicketId: 'coord-ticket', parentAssignmentId: 'coord-r0',
+      childInstanceId: 'dev', ticketId: 'dev-t', assignmentId: 'dev-a', status: 'completed',
+      receipts: { 'sub-dev': 'applied' }, executionStopped: true, lineage: [coordToDev],
+    }
+    const coordSnapshot: DelegationSnapshot = {
+      delegationId: 'del-coord', parentTicketId: 'ticket', parentAssignmentId: 'root-run',
+      childInstanceId: 'coord', ticketId: 'coord-ticket', assignmentId: 'coord-r1', status: 'completed',
+      receipts: { 'sub-coord': 'applied' },
+      lineage: [rootToCoordR1, coordToQa],
+      parallelLinks: [coordToQuality],
+      producerLineages: [[rootToCoordR0, devSnapshot.lineage![0]!]],
+    }
+    const resolveJoinBarrier = vi.fn(() => [{ ...f.candidate.target, authorInstanceId: 'spoofed-dev' }])
+    const proxy = new DelegationExecutor({
+      instanceId: 'root', workerTools: ['read'],
+      delegationTargets: [{ instanceId: 'coord', organizationName: '研发管理部', description: '管理', tools: ['read'] }],
+      resolveJoinBarrier,
+    }, f.store, f.engine, async () => coordSnapshot, () => false, () => true)
+    // Persist the genuine root->coord outgoing binding so businessProducers reads real producerLineages (no spy/mock).
+    f.store.set('process-delegation:out:' + 'del-coord' as `process-delegation:out:${string}`, {
+      request: {
+        targetInstanceId: 'coord', delegationId: 'del-coord', parentTicketId: 'ticket', parentAssignmentId: 'root-run',
+        parentDecisionId: 'decision', operation: 'submit', commandId: 'sub-coord', tools: ['read'], path: ['root'],
+        acceptanceSpec: f.spec,
+      },
+      accepted: true, submitAttempted: true, commands: {}, snapshot: coordSnapshot,
+    })
+
+    // Without mocking businessProducers, root sees [qa, quality, dev] across coordinator's continued round.
+    expect(proxy.businessProducers(f.read())).toEqual([
+      { instanceId: 'qa', ticketId: 'child-qa', assignmentId: 'task-qa' },
+      { instanceId: 'quality', ticketId: 'child-quality', assignmentId: 'task-quality' },
+      { instanceId: 'dev', ticketId: 'dev-t', assignmentId: 'dev-a' },
+    ])
+
+    // Spoofed authorInstanceId and self-verification (qaInstanceId === 'root') are ignored without poisoning the ticket.
+    const stageReview = (proxy as unknown as {
+      stageReview(ticket: Ticket, assignmentId: string, evidence: string, summary: string): { id: string; stageContext?: string }
+    }).stageReview.bind(proxy)
+    const firstReview = stageReview(f.read(), 'root-run', 'coord-ev-1', '研发管理部已完成阶段回报')
+    expect(f.read().joinBarrier).toBeUndefined()
+    expect(firstReview.id).toBeTruthy()
+    resolveJoinBarrier.mockReturnValue([{ ...f.candidate.target, qaInstanceId: 'root' }])
+    const selfQaReview = stageReview(f.read(), 'root-run', 'coord-ev-self', '不应允许自己核验')
+    expect(f.read().joinBarrier).toBeUndefined()
+    expect(selfQaReview.id).toBeTruthy()
+
+    // Authenticated descendant producer pins joinBarrier and requiredPulls inside stageResultReview transaction.
+    resolveJoinBarrier.mockReturnValue([f.candidate.target])
+    const secondReview = stageReview(f.read(), 'root-run', 'coord-ev-2', '研发管理部已提交待审 PR 与双验证')
+    expect(f.read().joinBarrier).toEqual([f.candidate.target])
+    expect(f.read().completionPolicy?.requiredPulls).toEqual([{ repoId: f.candidate.target.repoId, prNumber: f.candidate.target.prNumber }])
+    expect(secondReview.stageContext).toMatch(/^[a-f0-9]{32}$/)
+    expect(secondReview.stageContext).not.toBe(firstReview.stageContext)
+
+    // Conflicting joinBarrier vs pinned requiredPulls fails closed instead of silently skipping.
+    const conflicted = f.read()
+    delete conflicted.joinBarrier
+    f.store.tickets.save(conflicted)
+    resolveJoinBarrier.mockReturnValue([{ ...f.candidate.target, prNumber: 999 }])
+    expect(() => stageReview(f.read(), 'root-run', 'coord-ev-conflict', '冲突目标')).toThrow(/不一致/)
+    // Assignment policy violation inside bindCompletionPolicy is never swallowed.
+    const mismatched = f.read()
+    mismatched.completionPolicy = { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] }
+    mismatched.assignments[0]!.completionPolicy = { mode: 'all_deliverables', reportRequired: true,
+      requiredPulls: [{ repoId: f.candidate.target.repoId, prNumber: 1 }], deliverables: [] }
+    f.store.tickets.save(mismatched)
+    resolveJoinBarrier.mockReturnValue([f.candidate.target])
+    expect(() => stageReview(f.read(), 'root-run', 'coord-ev-mismatch', '要求变化')).toThrow(/交付要求已变化/)
+    const restoreBarrier = f.read()
+    restoreBarrier.completionPolicy = restoreBarrier.assignments[0]!.completionPolicy = {
+      mode: 'all_deliverables', reportRequired: true,
+      requiredPulls: [{ repoId: f.candidate.target.repoId, prNumber: f.candidate.target.prNumber }], deliverables: [],
+    }
+    restoreBarrier.joinBarrier = [f.candidate.target]
+    f.store.tickets.save(restoreBarrier)
+
+    f.producers.push({ instanceId: 'dev', ticketId: 'dev-t', assignmentId: 'dev-a' })
+    await f.owner.refresh('ticket', 'root-run', secondReview.id)
+    expect(evaluateStage(f.read())?.status).toBe('approved')
+    const completed = f.engine.resolveResultReview('ticket', 'root-run', secondReview.id, accept)
+    expect(completed.ended?.outcome).toBe('completed')
+  })
+
+  it('keeps coordinator merged/deployed_prod tickets with empty follows blocked until merge/deploy is verified', async () => {
+    for (const milestone of ['merged', 'deployed_prod'] as const) {
+      const f = fixture(milestone)
+      const ticket = f.read()
+      ticket.completionPolicy = { mode: 'all_deliverables', reportRequired: true,
+        requiredPulls: [{ repoId: f.candidate.target.repoId, prNumber: f.candidate.target.prNumber }], deliverables: [] }
+      ticket.assignments[0]!.completionPolicy = structuredClone(ticket.completionPolicy)
+      f.store.tickets.save(ticket)
+      f.approve(true)
+      const review = f.stage()
+      await f.owner.refresh('ticket', 'parallel', review.id)
+      expect(() => f.engine.resolveResultReview('ticket', 'parallel', review.id, accept)).toThrow()
+      const mergeSha = '4'.repeat(40), mergeRef = 'org/shop/commit/' + mergeSha
+      if (milestone === 'merged') {
+        // Without mergedCommit, released alone cannot approve evaluateStage when requiredPulls has unfollowed pulls.
+        f.candidate.released = { action: 'merge', binding: f.binding, evidenceRef: mergeRef }
+        await f.owner.refresh('ticket', 'parallel', review.id)
+        expect(evaluateStage(f.read())?.status).toBe('pending')
+        expect(() => f.engine.resolveResultReview('ticket', 'parallel', review.id, accept)).toThrow()
+        f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: mergeSha }
+        f.candidate.mergedCommit = { sha: mergeSha, treeSha: f.binding.candidateTreeSha, evidenceRef: mergeRef }
+      } else {
+        f.candidate.merge = { approval: { ...f.candidate.explicitReleaseApproval!, action: 'merge' }, evidenceRef: mergeRef }
+        f.candidate.released = { action: 'deploy', binding: f.binding, evidenceRef: 'prod/deploy/1' }
+        await f.owner.refresh('ticket', 'parallel', review.id)
+        expect(evaluateStage(f.read())?.status).toBe('pending')
+        expect(() => f.engine.resolveResultReview('ticket', 'parallel', review.id, accept)).toThrow()
+        f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: mergeSha }
+        f.candidate.mergedCommit = { sha: mergeSha, treeSha: f.binding.candidateTreeSha, evidenceRef: mergeRef }
+      }
+      await f.owner.refresh('ticket', 'parallel', review.id)
+      expect(evaluateStage(f.read())?.status).toBe('approved')
+      expect(f.engine.resolveResultReview('ticket', 'parallel', review.id, accept).ended?.outcome).toBe('completed')
+    }
   })
 })

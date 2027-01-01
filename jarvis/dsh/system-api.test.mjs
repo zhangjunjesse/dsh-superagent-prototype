@@ -42,12 +42,11 @@ test('system API exposes persisted snapshot and selected instance detail, retain
 });
 
 test('system API saves and reloads a group-management-research organization hierarchy', async t => {
-  const artifacts = resolve('.artifacts/multilevel-organization/system-api');
-  mkdirSync(artifacts, { recursive: true });
+  const rootDir = mkdtempSync(join(tmpdir(), 'sj-system-api-hierarchy-'));
   const model = { provider: 'controlled', model: 'model-a', reasoningEffort: 'high' };
-  const options = { rootDir: mkdtempSync(join(artifacts, 'hierarchy-')), defaultModel: model };
+  const options = { rootDir, defaultModel: model };
   let control = new SystemControl({}, options);
-  t.after(() => control.close());
+  t.after(async () => { await control.close(); rmSync(rootDir, { recursive: true, force: true }); });
   const request = await host(t, control);
   const initial = await request('/api/system?view=topology');
   assert.equal(initial.status, 200);
@@ -334,9 +333,7 @@ test('invalid instance configuration keeps history/settings readable but rejects
 });
 
 test('PUT /jarvis/api/model syncs root.model into system-config.json and PUT /jarvis/api/system removes stopped sub-department cleanly', async t => {
-  const artifacts = resolve('.artifacts/multilevel-organization/system-api');
-  mkdirSync(artifacts, { recursive: true });
-  const rootDir = mkdtempSync(join(artifacts, 'sync-delete-'));
+  const rootDir = mkdtempSync(join(tmpdir(), 'sj-system-api-sync-delete-'));
   const modelA = { provider: 'controlled', model: 'model-a', reasoningEffort: 'high' };
   const control = new SystemControl({}, {
     rootDir,
@@ -392,9 +389,7 @@ test('PUT /jarvis/api/model syncs root.model into system-config.json and PUT /ja
 });
 
 test('control.management maps instance lifecycle unavailability to clear 503 messages while keeping unknown errors redacted', async t => {
-  const artifacts = resolve('.artifacts/multilevel-organization/system-api');
-  mkdirSync(artifacts, { recursive: true });
-  const rootDir = mkdtempSync(join(artifacts, 'mgmt-lifecycle-'));
+  const rootDir = mkdtempSync(join(tmpdir(), 'sj-system-api-mgmt-lifecycle-'));
   const model = { provider: 'controlled', model: 'model-a', reasoningEffort: 'high' };
   const control = new SystemControl({}, { rootDir, defaultModel: model });
   t.after(async () => { await control.close(); rmSync(rootDir, { recursive: true, force: true }); });
