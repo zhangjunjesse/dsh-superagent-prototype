@@ -10,7 +10,7 @@ import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { matchesReviewReport, reviewContext } from './result-reviews.ts'
 import { canRetry, evaluateStage } from './stage.ts'
-import { matchesPullClose, PullRegistry, ticketPullIdentity } from './pull-registry.ts'
+import { matchesPullClose, pullIdentity, PullRegistry, ticketPullIdentity } from './pull-registry.ts'
 import { bindCompletionPolicy, evaluateCompletionPolicy, preservesAssignmentPolicy, reportOnly, stageContext, trackedPulls, type Completion } from './completion-policy.ts'
 import { deriveAcceptance, dispatchAcceptance, dispatchRequirements } from './dispatch.ts'
 import type { AcceptanceSpec } from './acceptance-spec.ts'
@@ -143,6 +143,23 @@ export class Tickets extends EnginePart {
     }
     bindCompletionPolicy(ticket, true)
     this.repo.tickets.save(ticket)
+    for (const grant of ticket.pullGrants ?? []) {
+      if (grant.role !== 'verifier' && grant.role !== 'reviewer') continue
+      const colon = grant.thread.indexOf(':')
+      const source = colon > 0 ? grant.thread.slice(0, colon) : ''
+      const threadId = colon > 0 ? grant.thread.slice(colon + 1) : ''
+      const grantId = pullIdentity(grant)
+      if (!grantId || (source !== 'github' && source !== 'github-pr') || grant.ticketId !== id
+        || grant.decisionId !== decisionId || grantId.repoId !== grant.repoId || grantId.prNumber !== grant.prNumber)
+        throw new Error('这个拉取请求已关联其他工作，请核对仓库、编号和工单授权。')
+      this.bind(id, {
+        source,
+        id: threadId,
+        repoId: grant.repoId,
+        repository: grant.repository,
+        prNumber: grant.prNumber,
+      }, false)
+    }
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
     this.options.executor.start(this.require(id), assignment)

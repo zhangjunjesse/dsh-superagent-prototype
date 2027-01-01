@@ -207,6 +207,8 @@ export interface DelegationSnapshot {
   workerDecisions?: WorkerDecision[];
   /** Historical decision provenance cannot authorize artifacts, live waits or PR operations. */
   decisionLineages?: DelegationLink[][];
+  /** Active producer paths from prior continued rounds for ancestor verification only; grants no artifact or wait authority. */
+  producerLineages?: DelegationLink[][];
 }
 /** Current authority is a tree. Historical artifact paths cannot authorize a live wait or draft. */
 export function verifiedCurrentLineages(snapshot: DelegationSnapshot): DelegationLink[][] {
@@ -280,15 +282,21 @@ export function verifiedDelegationLineage(snapshot: DelegationSnapshot): Delegat
     throw new Error('Delegation lineage does not match the fixed child task')
   return links
 }
-export function verifiedDecisionLineages(snapshot: DelegationSnapshot): DelegationLink[][] {
-  const paths = z.array(LineageSchema).parse(snapshot.decisionLineages ?? [])
+function verifiedPriorLineages(rows: DelegationLink[][] | undefined, snapshot: DelegationSnapshot, message: string): DelegationLink[][] {
+  const paths = z.array(LineageSchema).parse(rows ?? [])
   for (const path of paths) {
     const first = path[0]
     if (!first || first.delegationId !== snapshot.delegationId || first.parentTicketId !== snapshot.parentTicketId
       || first.parentAssignmentId !== snapshot.parentAssignmentId || first.childInstanceId !== snapshot.childInstanceId
-      || first.childTicketId !== snapshot.ticketId) throw new Error('Worker decision path changed the fixed receiving task')
+      || first.childTicketId !== snapshot.ticketId) throw new Error(message)
   }
   return paths
+}
+export function verifiedDecisionLineages(snapshot: DelegationSnapshot): DelegationLink[][] {
+  return verifiedPriorLineages(snapshot.decisionLineages, snapshot, 'Worker decision path changed the fixed receiving task')
+}
+export function verifiedProducerLineages(snapshot: DelegationSnapshot): DelegationLink[][] {
+  return verifiedPriorLineages(snapshot.producerLineages, snapshot, 'Producer path changed the fixed receiving task')
 }
 export function verifiedWorkerDecisions(snapshot: DelegationSnapshot): WorkerDecision[] {
   const rows = z.array(WorkerDecisionSchema).parse(snapshot.workerDecisions ?? [])

@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { Engine, REWORK_REASONS, key, latestAssignment, liveTicket, reviewGrantSet, reviewRecovering, withReviewTransport, type Assignment, type ResultReview, type ResultReviewDecision, type ResultRework, type Ticket, type TicketInput, type Trigger, type WorkerReport } from '../core/index.ts'
 import { dispatchAcceptance, VerificationTargetsSchema } from '../core/dispatch.ts'
 import { revalidateCandidate, VerificationReferenceSchema } from '../core/acceptance-spec.ts'
-import { completionContext, reportOnly, trackedPulls } from '../core/completion-policy.ts'
+import { bindCompletionPolicy, completionContext, reportOnly, trackedPulls } from '../core/completion-policy.ts'
 import { pullRole } from '../core/pull-registry.ts'
-import { checkPullPreflight, type CandidateObservation } from '../core/stage.ts'
+import { checkPullPreflight, type CandidateObservation, type VerificationTarget } from '../core/stage.ts'
 import { readStageObservation, verifyProducerConstraints, type StageQuery, type VerificationHost } from './business-verification.ts'
 import { preflightObserver } from './pr-preflight.ts'
 import { listFinalizedArtifacts, verifyHostAttestedConstraints } from './task-files.ts'
@@ -15,7 +15,7 @@ import { ParentHelp, inactiveForHelp, pendingHelp, settleStoppedHelp, verifyHelp
 import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import { DelegationRequestSchema, VerifiedArtifactSchema, verifiedArtifactLineages, verifiedCurrentLineages, verifiedDecisionLineages, verifiedWorkerDecisions, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
+import { DelegationRequestSchema, VerifiedArtifactSchema, verifiedArtifactLineages, verifiedCurrentLineages, verifiedDecisionLineages, verifiedProducerLineages, verifiedWorkerDecisions, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type Capability, type DelegationLink, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
 import { DelegationSourceInputSchema, DelegationTaskContextSchema, delegationSourceOf, mergeDelegationSourceInputs, safeEnd, type DelegationSourceInput } from '../sources/delegation-context.ts'
 import { acceptsNote, notePrefix, type InboundDelegations } from './delegation-ingress.ts'
 import { isPullTicket } from './pull-policy.ts'
@@ -133,6 +133,7 @@ type PendingSupply = Promise<HelpResolution> & { [field in keyof HelpResolution]
 type Config = VerificationHost & Pick<ConstructorParameters<typeof ParentHelp>[0], 'supplyAction' | 'missingMaterial'> & {
   instanceId: string; workerTools: string[]; delegationTargets?: Capability[]; materialContractRequired?: boolean
   inspectSubmission?: (ticket: Ticket, target: string) => Promise<InspectedTools | undefined>
+  resolveJoinBarrier?: (ticket: Ticket) => readonly VerificationTarget[] | undefined
 }
 
 function admissionRejected(snapshot: DelegationSnapshot, commandId: string): boolean {
@@ -1565,7 +1566,7 @@ export class DelegationExecutor {
         || snapshot.launchFailure.assignmentId !== snapshot.assignmentId || !snapshot.launchFailure.inputRevision))
       throw new Error('Invalid Worker launch failure')
     const starts = [verifiedDelegationLineage(snapshot)[0], ...verifiedArtifactLineages(snapshot).map(path => path[0]),
-      ...verifiedDecisionLineages(snapshot).map(path => path[0])]
+      ...verifiedDecisionLineages(snapshot).map(path => path[0]), ...verifiedProducerLineages(snapshot).map(path => path[0])]
     if (starts.some(first => first && (first.parentInstanceId !== this.config.instanceId || first.parentDecisionId !== r.parentDecisionId
       || fingerprint(first.tools) !== fingerprint(r.tools) || r.taskContext && (first.scope !== r.taskContext.scope
         || first.strength !== r.taskContext.strength || first.assignment !== r.taskContext.assignment))))
@@ -1752,7 +1753,41 @@ export class DelegationExecutor {
   }
   private stageReview(ticket: Ticket, assignmentId: string, evidence: string, summary: string,
     recovery?: Parameters<Engine['stageResultReview']>[4], report?: WorkerReport, answeredTriggerId?: string) {
-    const result = this.relay(ticket, () => this.engine.stageResultReview(ticket.id, assignmentId, evidence, summary, recovery, report))
+    const result = this.relay(ticket, () => this.store.atomic(() => {
+      const current = this.store.tickets.get(ticket.id)
+      if (current && liveTicket(current) && latestAssignment(current)?.id === assignmentId
+        && report?.state !== 'blocked' && report?.state !== 'failed'
+        && !current.joinBarrier?.length && current.acceptanceSpec
+        && current.acceptanceSpec.targetMilestone !== 'demo_only'
+        && current.completionPolicy?.mode !== 'stage_handoff'
+        && this.config.resolveJoinBarrier) {
+        let candidateTargets: unknown
+        try { candidateTargets = this.config.resolveJoinBarrier(current) } catch { /* Host PR discovery may wait for stage observation */ }
+        const parsed = Array.isArray(candidateTargets) && candidateTargets.length
+          ? VerificationTargetsSchema.safeParse(candidateTargets) : undefined
+        if (parsed?.success) {
+          const producers = new Set(this.businessProducers(current).map(p => p.instanceId))
+          const targets = parsed.data
+          const validRoles = targets.every(t => producers.has(t.authorInstanceId)
+            && t.qaInstanceId !== t.authorInstanceId && t.reviewInstanceId !== t.authorInstanceId
+            && t.qaInstanceId !== t.reviewInstanceId && t.qaInstanceId !== this.config.instanceId
+            && t.reviewInstanceId !== this.config.instanceId)
+          const uniquePulls = new Set(targets.map(t => JSON.stringify([t.repoId, t.prNumber]))).size === targets.length
+          if (uniquePulls && validRoles) {
+            const sameTarget = (item: { repoId: string; prNumber: number }) =>
+              targets.some(t => t.repoId === item.repoId && t.prNumber === item.prNumber)
+            if (current.completionPolicy?.requiredPulls.some(item => !sameTarget(item))
+              || current.pullGrants?.some(item => !sameTarget(item))
+              || trackedPulls(current).some(item => item.follow.closed || !sameTarget(item)))
+              throw new Error('拉取请求或交付目标与已登记的工单要求不一致，请重新核对。')
+            current.joinBarrier = [...targets]
+            bindCompletionPolicy(current)
+            this.store.tickets.save(current)
+          }
+        }
+      }
+      return this.engine.stageResultReview(ticket.id, assignmentId, evidence, summary, recovery, report)
+    }))
     if (answeredTriggerId) {
       const current = this.store.tickets.get(ticket.id)!, review = latestAssignment(current)!.resultReviews!.at(-1)!
       if (review.id === result.id && !review.decision && !review.answeredTriggerId) {
@@ -2660,7 +2695,7 @@ export class DelegationExecutor {
         || row.handoff.reviewId !== review.id || row.handoff.evidenceRef !== review.evidenceRef))
       throw new Error('请先核实全部交付部门的实际作业已结束，报告版本与当前指派一致')
   }
-  businessProducers(ticket: Ticket) {
+  private activeProducerEntries(ticket: Ticket) {
     // A rework request retires that department's prior evidence immediately,
     // including while the replacement is blocked. Unchanged siblings keep
     // their completed observations. SQLite row order is not the round order.
@@ -2673,31 +2708,42 @@ export class DelegationExecutor {
       const targets = this.targets(ticket, item)
       for (const id of targets.length ? targets : [this.config.instanceId]) active.set(id, index)
     }
-    const producers = bindingsFor(this.store, ticket.id).flatMap(row => {
+    const entries: { producer: { instanceId: string; ticketId: string; assignmentId: string }; path?: DelegationLink[]; round: number }[] = []
+    for (const row of bindingsFor(this.store, ticket.id)) {
       const round = rounds.get(row.request.parentAssignmentId)
       if (row.supply || row.error || row.stopped || row.snapshot?.status !== 'completed'
         || row.request.parentDecisionId !== ticket.decisionId || round === undefined
-        || row.request.parentAssignmentId !== latest?.id && !row.handoff?.stopped?.executionStopped) return []
+        || row.request.parentAssignmentId !== latest?.id && !row.handoff?.stopped?.executionStopped) continue
       this.verify(row, row.snapshot)
-      const paths = verifiedCurrentLineages(row.snapshot)
-      return paths.flatMap(path => {
+      const paths = [...verifiedCurrentLineages(row.snapshot), ...verifiedProducerLineages(row.snapshot)]
+      for (const path of paths) {
         const leaf = path.at(-1)
         if (!leaf || paths.some(other => other.some(step => step.parentTicketId === leaf.childTicketId
-          && step.parentAssignmentId === leaf.childAssignmentId && step.parentInstanceId === leaf.childInstanceId))) return []
+          && step.parentAssignmentId === leaf.childAssignmentId && step.parentInstanceId === leaf.childInstanceId))) continue
         // A nested department may also be reached through a coordinator.
         active.set(leaf.childInstanceId, Math.max(round, active.get(leaf.childInstanceId) ?? -1))
-        return [{ instanceId: leaf.childInstanceId, ticketId: leaf.childTicketId, assignmentId: leaf.childAssignmentId, round }]
-      })
-    })
+        entries.push({ producer: { instanceId: leaf.childInstanceId, ticketId: leaf.childTicketId, assignmentId: leaf.childAssignmentId },
+          path, round })
+      }
+    }
     for (const item of ticket.assignments) {
       const round = rounds.get(item.id)
       if (round === undefined || this.remote(ticket, item)) continue
       const review = item.resultReviews?.at(-1)
       if (!review || review.evidenceRef !== key('local-result', item.id, 'ready', review.summary, '')
         || item.report?.state === 'blocked' || item.report?.state === 'failed') continue
-      producers.push({ instanceId: this.config.instanceId, ticketId: ticket.id, assignmentId: item.id, round })
+      entries.push({ producer: { instanceId: this.config.instanceId, ticketId: ticket.id, assignmentId: item.id }, round })
     }
-    const current = producers.filter(item => active.get(item.instanceId) === item.round).map(({ round: _, ...item }) => item)
+    return entries.filter(item => active.get(item.producer.instanceId) === item.round)
+  }
+  producerLineages(ticketId: string): DelegationLink[][] {
+    const ticket = this.store.tickets.get(ticketId)
+    if (!ticket) return []
+    const paths = this.activeProducerEntries(ticket).flatMap(entry => entry.path ? [entry.path] : [])
+    return [...new Map(paths.map(path => [fingerprint(path), path])).values()]
+  }
+  businessProducers(ticket: Ticket) {
+    const current = this.activeProducerEntries(ticket).map(entry => entry.producer)
     return [...new Map(current.map(item => [fingerprint(item), item])).values()]
   }
   decisionLineages(ticketId: string) {

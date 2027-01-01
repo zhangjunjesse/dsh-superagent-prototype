@@ -47,7 +47,7 @@ const roleNames = new Map<string, PullRole>([
   ['sj-requirements', 'requirements'], ['requirements', 'requirements'],
 ])
 export function pullRole(value: unknown): PullRole | undefined {
-  return typeof value === 'string' ? roleNames.get(value) : undefined
+  return typeof value === 'string' ? roleNames.get(value.replace(/^dsh-superagent-/, '')) : undefined
 }
 
 /** Old primary follows have only a numeric thread. Never guess a mounted repository from a number. */

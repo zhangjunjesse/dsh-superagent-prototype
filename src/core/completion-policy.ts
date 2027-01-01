@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { key } from './ids.ts'
 import { latestAssignment, liveTicket, type Follow, type Ticket } from './model.ts'
-import { ticketPullIdentity } from './pull-registry.ts'
+import { pullRole, ticketPullIdentity } from './pull-registry.ts'
 import { evaluateStage } from './stage.ts'
 import { workerHelpPending } from './worker-help.ts'
 
@@ -82,16 +82,23 @@ export function bindCompletionPolicy(ticket: Ticket, initial = false): void {
   if (!preservesAssignmentPolicy(ticket)) throw new Error('本次派工的交付要求已变化，请重新核对。')
   const pulls = trackedPulls(ticket)
   const delegated = ticket.mandate.basis.via === 'delegation'
-  const internalStage = delegated && (pulls.some(p => p.follow.own || p.follow.role === 'verifier' || p.follow.role === 'reviewer')
-    || !pulls.length && ticket.acceptanceSpec?.targetMilestone === 'pr_ready'
-      && !ticket.pullGrants?.some(grant => grant.role === 'releaser' || grant.role === 'coordinator'))
+  const ownOrReviewFollow = pulls.some(p => p.follow.own || p.follow.role === 'verifier' || p.follow.role === 'reviewer')
+  const scopeRole = pullRole(ticket.mandate.basis.scope?.pullRole ?? ticket.mandate.basis.scope?.role)
+  const stageRole = scopeRole === 'author' || scopeRole === 'verifier' || scopeRole === 'reviewer'
+    || !!ticket.pullGrants?.some(grant => grant.role === 'author' || grant.role === 'verifier' || grant.role === 'reviewer')
+  const nonStageRole = scopeRole === 'coordinator' || scopeRole === 'releaser'
+    || !!ticket.pullGrants?.some(grant => grant.role === 'releaser' || grant.role === 'coordinator')
+    || (initial && ticket.completionPolicy?.mode === 'all_deliverables')
+  const internalStage = delegated && (ownOrReviewFollow
+    || (stageRole && ticket.acceptanceSpec?.targetMilestone !== 'demo_only' && !nonStageRole)
+    || (!pulls.length && ticket.acceptanceSpec?.targetMilestone === 'pr_ready' && !nonStageRole))
   if (!initial && !ticket.completionPolicy && !pulls.some(p => p.follow.role)
     && !internalStage && !(pulls.some(p => p.follow.own) && pulls.some(p => !p.follow.own))) return
   const policy = CompletionPolicySchema.parse(ticket.completionPolicy ?? {
     mode: internalStage ? 'stage_handoff' : 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [],
   })
   if (policy.mode === 'stage_handoff' && !delegated) throw new Error('只有受委派的任务可以按阶段交付。')
-  if (internalStage && reportOnly(policy)) policy.mode = 'stage_handoff'
+  if (delegated && ownOrReviewFollow && !nonStageRole && reportOnly(policy)) policy.mode = 'stage_handoff'
   const required = new Set(policy.requiredPulls.map(identity))
   for (const item of [...ticket.joinBarrier ?? [], ...pulls]) {
     const { repoId, prNumber } = item
@@ -203,8 +210,7 @@ export const completionPolicy = {
     }
     if (hasPendingWork(ticket)) return
     const unique = new Map(followed.map(p => [identity(p), p.follow]))
-    if (unique.size !== followed.length || unique.size !== requiredPulls.length
-      || !requiredPulls.every(required => unique.has(identity(required)))) return
+    if (unique.size !== followed.length) return
     const proof = ticket.completionEvidence
     const observed = proof?.context === completionContext(ticket) ? facts.safeParse(proof.facts).data : undefined
     const results = observed?.deliverables ?? []
@@ -214,15 +220,37 @@ export const completionPolicy = {
     })) return
     const at = latestAssignment(ticket)?.report?.at ?? ticket.updatedAt
     if (mode === 'stage_handoff') {
-      if (!requiredPulls.length || ticket.mandate.basis.via !== 'delegation' || ticket.mandate.strength !== 'explicit'
+      if (!requiredPulls.length || unique.size !== requiredPulls.length
+        || !requiredPulls.every(required => unique.has(identity(required)))
+        || ticket.mandate.basis.via !== 'delegation' || ticket.mandate.strength !== 'explicit'
         || !observed || observed.handoffs?.length !== requiredPulls.length || !requiredPulls.every(required => {
         const follow = unique.get(identity(required))!
         return !!handoffRole(ticket, required, follow) && !follow.closed && this.verifyHandoffPullHead(required, observed)
       })) return
       return { outcome: 'completed', at }
     }
-    if (!requiredPulls.every(required => unique.get(identity(required))?.closed?.outcome === 'merged')) return
-    return { outcome: requiredPulls.length ? 'merged' : 'completed',
-      at: followed.reduce((last, { follow }) => follow.closed!.at > last ? follow.closed!.at : last, at) }
+    if (ticket.acceptanceSpec?.targetMilestone === 'pr_ready') {
+      const barrier = ticket.joinBarrier
+      if (!barrier?.length
+        || !requiredPulls.every(required => barrier.some(target => identity(target) === identity(required)))
+        || !followed.every(p => !p.follow.closed && barrier.some(target => identity(target) === identity(p)))
+        || evaluateStage(ticket)?.status !== 'approved') return
+      return { outcome: 'completed', at }
+    }
+    if (!followed.every(p => requiredPulls.some(required => identity(required) === identity(p)))) return
+    const candidates = latestAssignment(ticket)?.resultReviews?.at(-1)?.verification?.observation.candidates
+    let stageApproved: boolean | undefined
+    const pullDone = (required: PullKey) => {
+      const follow = unique.get(identity(required))
+      if (follow) return follow.closed?.outcome === 'merged'
+      if (!ticket.joinBarrier?.some(target => identity(target) === identity(required))) return false
+      stageApproved ??= evaluateStage(ticket)?.status === 'approved'
+      if (!stageApproved) return false
+      const candidate = candidates?.find(item => item.target.repoId === required.repoId && item.target.prNumber === required.prNumber)
+      return !!(candidate?.mergedCommit && candidate?.released)
+    }
+    if (!requiredPulls.every(pullDone)) return
+    return { outcome: requiredPulls.length && unique.size === requiredPulls.length ? 'merged' : 'completed',
+      at: followed.length ? followed.reduce((last, { follow }) => follow.closed!.at > last ? follow.closed!.at : last, at) : at }
   },
 }

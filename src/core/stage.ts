@@ -417,7 +417,8 @@ function assessStage(ticket: Ticket, operation?: ReleaseApproval['action'], sele
     || new Set(ticket.joinBarrier.map(t => JSON.stringify([t.repoId, t.prNumber]))).size !== candidates.length
     || !candidates.every(c => matchesTarget(ticket, c.target))))
     return failed('验证目标与原任务不一致。')
-  if (operation && (spec.targetMilestone === 'demo_only' || ticket.completionPolicy?.mode === 'stage_handoff')) return failed('这项工作没有合并或上线授权。')
+  if (operation && (spec.targetMilestone === 'demo_only' || spec.targetMilestone === 'pr_ready'
+    || ticket.completionPolicy?.mode === 'stage_handoff')) return failed('这项工作没有合并或上线授权。')
   if (ticket.completionPolicy?.mode === 'stage_handoff') {
     // A child hands back its own work. The parent must still join both independent results.
     const handoffs = ticket.completionEvidence?.facts.handoffs
@@ -490,11 +491,18 @@ function assessStage(ticket: Ticket, operation?: ReleaseApproval['action'], sele
     // Check every peer's independent results, including the persisted receipt.
     // Only the PR being acted on needs consent for this operation. The final
     // ticket decision still requires every approval and every release result.
-    if (result.status !== 'approved' && !(peer && result.status === 'verified_waiting_user_confirm')) return result
+    const prReady = !operation && spec.targetMilestone === 'pr_ready'
+    if (result.status !== 'approved' && !(peer && result.status === 'verified_waiting_user_confirm')
+      && !(prReady && result.status === 'verified_waiting_user_confirm')) return result
     const receipts = record.verifiedGateReceipts?.filter(item => samePull(item, observed.target))
     const expected = verifiedGateReceipt(ticket, observed, record.queryDigest)
     if (!expected || receipts?.length !== 1 || JSON.stringify(receipts[0]) !== JSON.stringify(expected))
       return failed('缺少这个版本的独立测试和质量审核通过记录，请重新验证。')
+    if (prReady) {
+      if (observed.mergedCommit || observed.merge || observed.released || follows.some(f => samePull(f, observed.target) && f.closed))
+        return failed('待审拉取请求应保持未合并状态，请重新核对。')
+      return { status: 'approved', message: '拉取请求已通过独立测试和质量审核，可以提交待审。' }
+    }
     if (action === 'deploy' && (!observed.merge || !VerificationReferenceSchema.safeParse(observed.merge.evidenceRef).success
       || requiresMergeConfirmation({ ...input, action: 'merge',
         explicitReleaseApproval: scopedApproval(observed.target, observed.merge.approval, requireNumber) })))
@@ -508,6 +516,10 @@ function assessStage(ticket: Ticket, operation?: ReleaseApproval['action'], sele
     // Each sibling reports its own outstanding approval or merge.
     if (follows.some(f => samePull(f, observed.target) && f.closed?.outcome !== 'merged'))
       return pending('还在核对这个拉取请求是否已合并。')
+    if (!follows.some(f => samePull(f, observed.target))
+      && ticket.completionPolicy?.requiredPulls.some(p => samePull(p, observed.target))
+      && !observed.mergedCommit)
+      return pending('还在核对这个拉取请求合并后的提交。')
     return result
   }).filter(result => result !== undefined)
   return results.find(r => r.status === 'failed' || r.status === 'stale') ?? results.find(r => r.dynamicReviewRequest)

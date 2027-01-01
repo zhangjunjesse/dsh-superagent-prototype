@@ -22,7 +22,7 @@ import { GatewayLedger } from '../jarvis-gateway/ledger.ts'
 import type { GatewayService } from '../jarvis-gateway/service.ts'
 import type { GatewayPump, WorkerStopNotice } from '../jarvis-gateway/pump.ts'
 import { AutonomySchema, QuerySchema, SubmitSchema, UserContextSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
-import { CapabilitySchema, currentDelegationTree, verifiedCurrentLineages, DelegationRequestSchema, DELEGATION_CONTEXT_MAX_PAGE_CHARS, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
+import { CapabilitySchema, currentDelegationTree, verifiedCurrentLineages, verifiedProducerLineages, DelegationRequestSchema, DELEGATION_CONTEXT_MAX_PAGE_CHARS, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationLink, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
 import { HistoryQuerySchema, type HistoryReader } from './delegation-history.ts'
 export { HistoryQuerySchema, HistoryPageSchema } from './delegation-history.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
@@ -62,7 +62,7 @@ export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspecti
 export { GithubDraftHistorySchema } from './github-draft-contract.ts'
 export { DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema } from './github-draft-file.ts'
 export { ArtifactWireTransferSchema, PullGrantRequestSchema, ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
-export { DelegationRequestSchema } from './delegation-contract.ts'
+export { DelegationRequestSchema, verifiedProducerLineages } from './delegation-contract.ts'
 export { inspectParentSelection } from './parent-repository.ts'
 export { sameDelegationParent } from './delegation-ingress.ts'
 export { canVerifyResearchSource, verifyResearchCandidate } from './research-verification.ts'
@@ -1255,9 +1255,9 @@ export class ProcessRuntime {
     const tree = currentDelegationTree(snapshot, downstream)
     const ticket = snapshot.ticketId ? this.store.tickets.get(snapshot.ticketId) : undefined
     const workerDecisions = this.original.workerDecisionsForTicket(ticket)
+    const leaves = snapshot.ticketId ? verifiedCurrentLineages({ ...snapshot, ...tree }).map(path => path.at(-1)!) : []
     const decisionLineages = []
     if (snapshot.ticketId && workerDecisions.length) {
-      const leaves = verifiedCurrentLineages({ ...snapshot, ...tree }).map(path => path.at(-1)!)
       const history = this.delegated.decisionLineages(snapshot.ticketId)
       const priorLocal = new Set(workerDecisions.filter(row => row.instanceId === this.config.instanceId
         && row.assignmentId !== snapshot.assignmentId).map(row => row.assignmentId))
@@ -1269,6 +1269,23 @@ export class ProcessRuntime {
           decisionLineages.push([this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path])
       }
     }
+    const producerLineages: DelegationLink[][] = []
+    if (snapshot.ticketId && ticket) {
+      for (const item of ticket.assignments) {
+        if (item.id === snapshot.assignmentId || item.endedReason !== 'continuedAfterReview'
+          || this.delegated.remote(ticket, item)) continue
+        const review = item.resultReviews?.at(-1)
+        if (!review || review.evidenceRef !== key('local-result', item.id, 'ready', review.summary, '')
+          || item.report?.state === 'blocked' || item.report?.state === 'failed') continue
+        producerLineages.push([this.inbound.resultLink(snapshot.delegationId, item.id)])
+      }
+      for (const path of this.delegated.producerLineages(snapshot.ticketId)) {
+        const leaf = path.at(-1)!
+        if (!leaves.some(item => item.childInstanceId === leaf.childInstanceId && item.childTicketId === leaf.childTicketId
+          && item.childAssignmentId === leaf.childAssignmentId))
+          producerLineages.push([this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path])
+      }
+    }
     const paths = snapshot.ticketId ? this.delegated.artifactLineages(snapshot.ticketId).map(path =>
       [this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path]) : []
     const receipt = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftReceipt(snapshot.ticketId, snapshot.assignmentId)
@@ -1277,6 +1294,7 @@ export class ProcessRuntime {
       ...(file && { githubDraftFileVerification: file }),
       ...(snapshot.ticketId ? { departmentWaits: this.original.departmentWaitsForTicket(snapshot.ticketId) } : {}),
       ...tree, ...(workerDecisions.length ? { workerDecisions } : {}), ...(decisionLineages.length ? { decisionLineages } : {}),
+      ...(producerLineages.length ? { producerLineages } : {}),
       ...(paths.length ? { artifactLineages: paths } : {}) }
   }
   async fenceMissingDelegation(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {

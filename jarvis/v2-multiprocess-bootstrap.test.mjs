@@ -531,6 +531,8 @@ async function publishedPolicy(t, manager, hub, call, daily, source) {
     const expected = [{ repoId, prNumber: 83, baseRef: 'main', authorInstanceId: 'dev',
       qaInstanceId: 'qa', reviewInstanceId: 'quality', isSelfRepo: true }];
     assert.deepEqual((await call('policy', request)).joinBarrier, expected);
+    // Coordinator receives only joinBarrier (no verifier/reviewer pullGrants); QA and Quality receive host-attested pullGrants.
+    assert.equal((await call('policy', request)).pullGrants, undefined);
     for (const orgId of ['qa', 'quality']) {
       hub.repoRegistry.setOrgRepoPolicy({ projectId: projectKey, orgId, repoAccessRole: 'none' });
       await assert.rejects(call('policy', request), /无法确认独立测试/);
@@ -538,6 +540,65 @@ async function publishedPolicy(t, manager, hub, call, daily, source) {
       hub.repoRegistry.setOrgRepoPolicy({ projectId: projectKey, orgId, repoAccessRole: 'read-verify' });
     }
     assert.deepEqual((await call('policy', request)).joinBarrier, expected);
+    assert.equal((await call('policy', request)).pullGrants, undefined);
+    // Un-delegated org calls to ticketPolicy without matching parent delegation are denied,
+    // as are spoofed decisionIds on existing saved tickets.
+    const parentTicket = { ...ticket, assignments: [{ ...ticket.assignments[0], executionTarget: 'qa', executionTargets: ['qa', 'quality'] }] };
+    await call('record', parentTicket);
+    await manager.start('qa');
+    await manager.start('quality');
+    await assert.rejects(manager.instance('qa').peer.call('probe.policy',
+      { ...request, instanceId: 'qa', ticketId: 'qa-unauth', assignmentId: 'qa-run', decisionId: 'qa-dec' }, 10000),
+      /无法确认这份资料与本次工作的关系/);
+    await manager.instance('qa').peer.call('probe.record', {
+      id: 'qa-existing', decisionId: 'real-qa-dec', acceptanceSpec,
+      origin: { triggerId: 'delegation:qa' }, mandate: { basis: { via: 'delegation',
+        delegation: { parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId,
+          parentDecisionId: ticket.decisionId, tools: ['read'] } } },
+      assignments: [{ id: 'qa-existing-run', state: 'running', acceptanceSpec }],
+    }, 5000);
+    await assert.rejects(manager.instance('qa').peer.call('probe.policy',
+      { ...request, instanceId: 'qa', ticketId: 'qa-existing', assignmentId: 'qa-existing-run', decisionId: 'spoofed-dec' }, 10000),
+      /无法确认这份资料与本次工作的关系/);
+    // Reusing a ticket from another workRef (independentDemo's JW-integration qa-ticket) is also denied.
+    await assert.rejects(manager.instance('qa').peer.call('probe.policy',
+      { ...request, instanceId: 'qa', ticketId: 'qa-ticket', assignmentId: 'qa-pr-run', decisionId: 'qa-pr-decision',
+        parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId, parentDecisionId: ticket.decisionId }, 10000),
+      /无法确认这份资料与本次工作的关系/);
+    for (const [roleOrg, role] of [['qa', 'verifier'], ['quality', 'reviewer']]) {
+      const rolePolicy = await manager.instance(roleOrg).peer.call('probe.policy',
+        { ...request, instanceId: roleOrg, ticketId: roleOrg + '-pr-ticket', assignmentId: roleOrg + '-pr-run', decisionId: roleOrg + '-pr-decision',
+          parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId, parentDecisionId: ticket.decisionId }, 10000);
+      assert.deepEqual(rolePolicy.joinBarrier, expected);
+      assert.deepEqual(rolePolicy.pullGrants, [{
+        ticketId: roleOrg + '-pr-ticket', decisionId: roleOrg + '-pr-decision', repoId, repository: 'example/code',
+        prNumber: 83, thread: 'github-pr:example/code#83', workRef: request.workRef, role,
+      }]);
+    }
+    // Foreign sub-coordinator branch does not see dev's PR #83; multi-QA selection picks explicit dept-1 when permitted.
+    await manager.start('second');
+    const foreignCoord = {
+      id: 'second-pr-ticket', decisionId: 'second-pr-dec', acceptanceSpec,
+      origin: { triggerId: 'delegation:second' }, mandate: { basis: { via: 'delegation',
+        delegation: { parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId,
+          parentDecisionId: ticket.decisionId, tools: ['read'] } } },
+      assignments: [{ id: 'second-pr-run', state: 'running', acceptanceSpec }],
+    };
+    await manager.instance('second').peer.call('probe.record', foreignCoord, 5000);
+    hub.bindMaterialWork({ instanceId: 'second', ticketId: 'second-pr-ticket', assignmentId: 'second-pr-run', workRef: request.workRef });
+    assert.equal(await manager.instance('second').peer.call('probe.policy',
+      { ...request, instanceId: 'second', ticketId: 'second-pr-ticket', assignmentId: 'second-pr-run', decisionId: 'second-pr-dec' }, 10000), null);
+    hub.repoRegistry.setOrgRepoPolicy({ projectId: projectKey, orgId: 'dept-1', repoAccessRole: 'read-verify' });
+    try {
+      await call('record', { ...ticket, assignments: [{ ...ticket.assignments[0], executionTargets: ['dept-1', 'quality'] }] });
+      assert.deepEqual((await call('policy', request)).joinBarrier, [{
+        repoId, prNumber: 83, baseRef: 'main', authorInstanceId: 'dev',
+        qaInstanceId: 'dept-1', reviewInstanceId: 'quality', isSelfRepo: true,
+      }]);
+    } finally {
+      hub.repoRegistry.setOrgRepoPolicy({ projectId: projectKey, orgId: 'dept-1', repoAccessRole: 'none' });
+    }
+    await call('record', ticket);
     // The original coordinator has no pinned targets yet. Discovery must
     // actually request the published PR, and a missing birth grant must
     // still stop the host before it contacts a remote repository.
@@ -901,6 +962,25 @@ else {
     instances.get('root').config.delegationTargets.push({ instanceId: 'qa2', tools: ['read'] });
     instances.set(...org('qa2', 'sj-qa-verifier', 'root'));
     assert.deepEqual(verificationDepartments(instances, 'root', 'dev', ['qa'], id => id !== 'qa'),
+      { qaInstanceId: 'qa2', reviewInstanceId: 'qr' });
+    // An ancestor of dev (parent/coordinator) carrying sj-qa-verifier cannot self-verify dev.
+    const parentVerifier = new Map([
+      org('root', 'sj-coordinator', null, ['lead']),
+      ['lead', { config: { roleSkill: 'sj-qa-verifier', allowedParents: ['root'],
+        delegationTargets: [{ instanceId: 'dev', tools: ['read'] }, { instanceId: 'qr', tools: ['read'] }] } }],
+      org('dev', 'sj-developer', 'lead'),
+      org('qr', 'sj-quality-review', 'lead'),
+    ]);
+    assert.throws(() => verificationDepartments(parentVerifier, 'lead', 'dev', [], () => true), /无法确认独立测试/);
+    // Explicit parent selection resolves multi-QA ambiguity cleanly.
+    const multiQa = new Map([
+      org('root', 'sj-coordinator', null, ['dev', 'qa', 'qa2', 'qr']),
+      org('dev', 'sj-developer', 'root'),
+      org('qa', 'sj-independent-test', 'root'),
+      org('qa2', 'sj-qa-verifier', 'root'),
+      org('qr', 'sj-quality-review', 'root'),
+    ]);
+    assert.deepEqual(verificationDepartments(multiQa, 'qa2', 'dev', ['qa2', 'qr'], () => true),
       { qaInstanceId: 'qa2', reviewInstanceId: 'qr' });
   });
   test('an old verdict for the same PR cannot compete with or replace an exact current binding', async () => {

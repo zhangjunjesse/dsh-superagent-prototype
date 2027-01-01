@@ -24,7 +24,7 @@ import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnap
 import { readOriginalAdoption } from './original-adoption.mjs';
 import * as runtimeApi from '../../lib/process-runtime.js';
 import { inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary, ProcessRuntime, sameDelegationParent,
-  verifiedDelegationArtifacts } from '../../lib/process-runtime.js';
+  verifiedDelegationArtifacts, verifiedProducerLineages } from '../../lib/process-runtime.js';
 import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewGrantSet, reviewRecovering, withReviewTransport } from '../../lib/index.js';
 import { z } from 'zod';
 import { fingerprint } from '../../lib/jarvis-gateway.js';
@@ -88,7 +88,7 @@ export function verificationDepartments(instances, instanceId, authorInstanceId,
     for (const id of pool) if (!hasRole(instances.get(id).config, 'sj-coordinator'))
       for (const child of children(id)) pool.add(child);
     const select = name => {
-      let matches = [...pool].filter(id => id !== authorInstanceId &&
+      let matches = [...pool].filter(id => !path.has(id) &&
         hasRole(instances.get(id).config, name) && permitted(id) === true);
       const active = matches.filter(id => assigned.includes(id));
       if (active.length) matches = active;
@@ -769,6 +769,7 @@ function stoppedResults(store, ticket, assignment, instanceId) {
     // as artifact history, even when that producer supplied no files.
     if (snapshot.decisionLineages)
       verifiedDelegationArtifacts({ ...snapshot, artifacts: [], artifactLineages: snapshot.decisionLineages });
+    if (snapshot.producerLineages) verifiedProducerLineages(snapshot);
     artifacts.set(snapshot, files);
     const links = [...snapshot.lineage ?? [], ...snapshot.parallelLinks ?? []];
     const chains = new Map(), parents = new Set();
@@ -777,7 +778,8 @@ function stoppedResults(store, ticket, assignment, instanceId) {
       parents.add(link.parentInstanceId);
     }
     const leaves = [...chains.values()].filter(path => !parents.has(path.at(-1).childInstanceId));
-    for (const path of [...leaves, ...snapshot.artifactLineages ?? [], ...snapshot.decisionLineages ?? []]) {
+    for (const path of [...leaves, ...snapshot.artifactLineages ?? [], ...snapshot.decisionLineages ?? [],
+      ...snapshot.producerLineages ?? []]) {
       const first = path[0];
       if (!first || first.parentInstanceId !== instanceId || first.parentDecisionId !== request.parentDecisionId ||
           first.parentTicketId !== ticket.id || first.delegationId !== request.delegationId ||
@@ -2245,11 +2247,47 @@ export class ProcessManager {
       const order = originalOrder(owner, input.originTriggerId);
       if (!order || input.workRef && input.workRef !== order.workRef) throw denied();
       const workRef = order.workRef;
+      let ticket;
+      try { ticket = this.#ownerTicket(instanceId, ticketId); } catch {}
+      if (ticket) {
+        if (input.decisionId && ticket.decisionId !== input.decisionId) throw denied();
+        let existingWorkRef;
+        try { existingWorkRef = this.#workForStage(hub, ticket, instanceId, assignmentId); } catch { throw denied(); }
+        if (existingWorkRef && existingWorkRef !== workRef) throw denied();
+        const edge = ticket.mandate?.basis?.via === 'delegation' ? ticket.mandate.basis.delegation : undefined;
+        if (edge) {
+          if (input.parentInstanceId && input.parentInstanceId !== edge.parentInstanceId
+            || input.parentTicketId && input.parentTicketId !== edge.parentTicketId
+            || input.parentAssignmentId && input.parentAssignmentId !== edge.parentAssignmentId
+            || input.parentDecisionId && input.parentDecisionId !== edge.parentDecisionId
+            || !this.instances.get(instanceId)?.config.allowedParents?.includes(edge.parentInstanceId)) throw denied();
+          let parent;
+          try { parent = this.#ownerTicket(edge.parentInstanceId, edge.parentTicketId); } catch { throw denied(); }
+          if (parent.decisionId !== edge.parentDecisionId) throw denied();
+          let parentWorkRef;
+          try { parentWorkRef = this.#workForStage(hub, parent, edge.parentInstanceId, edge.parentAssignmentId); } catch { throw denied(); }
+          if (parentWorkRef && parentWorkRef !== workRef) throw denied();
+        }
+      }
+      let parentTicket, parentAssignment;
+      if (!ticket && instanceId !== input.originInstanceId) {
+        const { parentInstanceId, parentTicketId, parentAssignmentId, parentDecisionId } = input;
+        if (![parentInstanceId, parentTicketId, parentAssignmentId].every(v => typeof v === 'string' && v)
+          || !this.instances.get(instanceId)?.config.allowedParents?.includes(parentInstanceId)) throw denied();
+        try { parentTicket = this.#ownerTicket(parentInstanceId, parentTicketId); } catch { throw denied(); }
+        if (parentDecisionId && parentTicket.decisionId !== parentDecisionId) throw denied();
+        parentAssignment = parentTicket.assignments.find(a => a.id === parentAssignmentId);
+        const parentTargets = parentAssignment?.executionTargets ?? (parentAssignment?.executionTarget ? [parentAssignment.executionTarget] : []);
+        if (!parentAssignment || parentAssignment.state === 'ended' || !parentTargets.includes(instanceId)
+          || this.#workForStage(hub, parentTicket, parentInstanceId, parentAssignmentId) !== workRef) throw denied();
+      }
       // No consumer authorization is possible before the child commits its ticket.
       hub?.bindMaterialWork?.({ ...binding, workRef });
       const projectId = this.#orderProject(hub, order, instanceId);
-      const scope = { ...binding, workRef, decisionId: input.decisionId, acceptanceSpecDigest: input.acceptanceSpecDigest,
-        ...(projectId && { projectId }) };
+      const scope = { ...binding, ...(ticket && { ticket }), ...(parentTicket && { parentTicket,
+        parentInstanceId: input.parentInstanceId, parentAssignment }), originInstanceId: input.originInstanceId,
+        workRef, decisionId: ticket?.decisionId ?? input.decisionId,
+        acceptanceSpecDigest: input.acceptanceSpecDigest, ...(projectId && { projectId }) };
       const policy = this.workspaceRuntime?.store?.resolveTicketPolicy?.(scope) ?? this.#management?.resolveTicketPolicy?.(scope);
       if (policy?.then || projectId && policy?.projectProfile && policy.projectProfile.projectId !== projectId) throw denied();
       const fixed = policy ?? this.#ticketPolicy(hub, scope);
@@ -2328,7 +2366,8 @@ export class ProcessManager {
 
   // Resolve targets from host-owned publications. A coordinate in a query
   // can narrow a published handoff but cannot grant access to a new repo.
-  #publishedPulls(hub, { workRef, instanceId, ticket, codeCoordinates = [] }) {
+  #publishedPulls(hub, scope) {
+    const { workRef, instanceId, ticket, codeCoordinates = [] } = scope;
     const db = hub?.db, registry = hub?.repositories?.registryFor(instanceId) ?? hub?.repoRegistry;
     if (!workRef || !db || !registry) return [];
     const invalid = () => new Error('无法核对这次工作的仓库和合并请求。');
@@ -2402,9 +2441,20 @@ export class ProcessManager {
     }
     // A coordinator sees only publications in its own branch of this work.
     return [...published.values()].filter(({ target, producers }) => {
-      if (!ticket || target.authorInstanceId === instanceId) return true;
-      if (ticket.mandate?.basis?.via === 'delegation' && !this.instance(instanceId).config.delegationTargets.length)
-        return true; // the checked reviewer still needs a live grant for every read
+      if (ticket ? target.authorInstanceId === instanceId : scope.parentInstanceId && target.authorInstanceId === scope.parentInstanceId)
+        return true;
+      const cfg = this.instance(instanceId).config;
+      const isStageLeaf = !hasRole(cfg, 'sj-coordinator') && !hasRole(cfg, 'sj-release-ops') && !cfg.delegationTargets.length;
+      if (isStageLeaf && (ticket?.mandate?.basis?.via === 'delegation' || (!ticket && scope.parentTicket))) {
+        const ownerId = ticket ? ticket.mandate.basis.delegation.parentInstanceId : scope.parentInstanceId;
+        const ownerTicketId = ticket ? ticket.mandate.basis.delegation.parentTicketId : scope.parentTicket.id;
+        const ownerTicket = scope.parentTicket ?? this.#ownerTicket(ownerId, ownerTicketId);
+        if (ownerTicket?.joinBarrier?.length
+          && !ownerTicket.joinBarrier.some(item => item.repoId === target.repoId && item.prNumber === target.prNumber))
+          return false;
+        return producers.some(p => p.ticketId && this.#producerOf(ownerId, p, workRef, ownerTicketId));
+      }
+      if (!ticket) return instanceId === scope.originInstanceId;
       return producers.some(p => p.ticketId && this.#producerOf(instanceId, p, workRef, ticket.id));
     });
   }
@@ -2453,20 +2503,43 @@ export class ProcessManager {
   }
 
   #ticketPolicy(hub, scope) {
-    const { instanceId, ticket, acceptanceSpecDigest } = scope;
+    const { instanceId, originInstanceId, ticket, ticketId, decisionId, workRef, acceptanceSpecDigest, parentAssignment } = scope;
     if (!acceptanceSpecDigest || !hub?.db) return;
-    const assigned = ticket && latestAssignment(ticket);
-    const selected = assigned?.executionTargets ?? [assigned?.executionTarget];
-    const joinBarrier = this.#publishedPulls(hub, scope).map(({ target, repo }) => {
+    const cfg = this.instances.get(instanceId)?.config;
+    const isCoordOrReleaser = !!cfg && (hasRole(cfg, 'sj-coordinator') || hasRole(cfg, 'sj-release-ops') || (cfg.delegationTargets?.length ?? 0) > 0);
+    const assigned = (ticket && latestAssignment(ticket)) ?? parentAssignment;
+    const selected = assigned?.executionTargets ?? (assigned?.executionTarget ? [assigned.executionTarget] : []);
+    const joinBarrier = [], pullGrants = [];
+    const resolvedDecisionId = ticket?.decisionId ?? decisionId;
+    for (const { target, repo } of this.#publishedPulls(hub, scope)) {
       const permitted = id => {
         const registry = hub.repositories?.registryFor(id) ?? hub.repoRegistry;
         return registry?.resolveEffectiveOrgRepos(id, this.#orgTree()).some(r =>
           r.repoId === repo.repoId && r.projectId === repo.projectId && r.slug === repo.slug);
       };
       const departments = verificationDepartments(this.instances, instanceId, target.authorInstanceId, selected, permitted);
-      return { ...target, ...departments };
-    });
-    if (joinBarrier.length) return { joinBarrier };
+      if (!isCoordOrReleaser && instanceId !== target.authorInstanceId
+        && instanceId !== departments.qaInstanceId && instanceId !== departments.reviewInstanceId) continue;
+      joinBarrier.push({ ...target, ...departments });
+      const role = instanceId === departments.qaInstanceId ? 'verifier'
+        : instanceId === departments.reviewInstanceId ? 'reviewer' : undefined;
+      if (role && ticketId && resolvedDecisionId && workRef) {
+        const repository = repo.slug.toLowerCase();
+        pullGrants.push({ ticketId, decisionId: resolvedDecisionId, repoId: target.repoId, repository, prNumber: target.prNumber,
+          thread: `github-pr:${repository}#${target.prNumber}`, workRef, role });
+      }
+    }
+    const completionPolicy = !ticket && isCoordOrReleaser && originInstanceId && instanceId !== originInstanceId
+      ? { mode: 'all_deliverables', reportRequired: true,
+          requiredPulls: joinBarrier.map(({ repoId, prNumber }) => ({ repoId, prNumber })), deliverables: [] }
+      : undefined;
+    if (joinBarrier.length || completionPolicy) {
+      return {
+        ...(joinBarrier.length && { joinBarrier }),
+        ...(pullGrants.length && { pullGrants }),
+        ...(completionPolicy && { completionPolicy }),
+      };
+    }
   }
 
   #producerRound(owner, binding, workRef, ownerTicketId) {
