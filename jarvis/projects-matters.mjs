@@ -6,11 +6,16 @@ export const PROJECTS_MATTERS_SETTING_ID = 'projects-matters';
 export const PROJECT_MODES = Object.freeze(['sj', 'external']);
 export const MATTER_KINDS = Object.freeze(['task', 'inquiry']);
 export const MILESTONES = Object.freeze(['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产']);
+export const REMOTE_WRITE_MILESTONES = Object.freeze(['提交待审 PR', '合并 main', '更新生产']);
 export const MATTER_STATUSES = Object.freeze(['attention', 'active', 'blocked', 'plan', 'idea', 'paused', 'done', 'cancelled']);
 export const ACTION_TYPES = Object.freeze(['decide', 'clarify', 'accept']);
 export const INVOLVEMENT_MODES = Object.freeze(['deep', 'auto']);
 export const DECISION_TIERS = Object.freeze(['L1', 'L2', 'L3']);
 export const DECISION_ACTORS = Object.freeze(['department', 'management', 'root', 'user']);
+
+export function requiresRemoteBranchWrite(matter) {
+  return Boolean(matter && matter.kind === 'task' && REMOTE_WRITE_MILESTONES.includes(matter.targetMilestone));
+}
 
 export const LIMITS = Object.freeze({
   maxProjects: 30,

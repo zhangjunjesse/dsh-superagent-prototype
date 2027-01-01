@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../store.mjs';
-import { extractAndApplyMatterUpdate, getMatterById, mutateMatter, mutateProject } from '../projects-matters.mjs';
+import { extractAndApplyMatterUpdate, getMatterById, mutateMatter, mutateProject, PROJECTS_MATTERS_SETTING_ID } from '../projects-matters.mjs';
 import { prepareResearch } from './rsi-intake.mjs';
 import { observationInputs } from './rsi-evidence.mjs';
-import { JarvisRuntime } from './runtime.mjs';
+import { JarvisRuntime, resolveChatDeliveryAuthority } from './runtime.mjs';
 import { createJarvisHandler } from './index.mjs';
 import { currentInputSource, notificationText } from './gateway.mjs';
 import { materialDispatch, splitSiblingMatters } from './matter-control.mjs';
@@ -84,6 +84,93 @@ async function materialBatch(t) {
     conversationId: binding.conversationId, generation: binding.generation };
   return { ...h, ids, turn, origin, store, service };
 }
+
+test('chat delivery authority is derived only from every matching pre-turn task matter', () => {
+  const matters = [
+    ...['提交待审 PR', '合并 main', '更新生产'].map((targetMilestone, index) =>
+      ({ id: 'write-' + index, kind: 'task', targetMilestone, conversationId: 'conversation' })),
+    { id: 'design', kind: 'task', targetMilestone: '方案设计' },
+    { id: 'demo', kind: 'task', targetMilestone: '交互 Demo' },
+    { id: 'inquiry', kind: 'inquiry', targetMilestone: '提交待审 PR' },
+    { id: 'other-conversation', kind: 'task', targetMilestone: '更新生产', conversationId: 'elsewhere' },
+  ];
+  const store = { setting: id => id === PROJECTS_MATTERS_SETTING_ID ? { value: { matters } } : undefined };
+  const resolve = (requestedTagIds, text = '请安排任务', input = {}) => resolveChatDeliveryAuthority(input, {
+    store, binding: { conversationId: 'conversation' }, requestedTagIds, text,
+  });
+  for (const id of ['write-0', 'write-1', 'write-2'])
+    assert.deepEqual(resolve(['matter:' + id]), { remoteWriteAuthorized: true }, id);
+  for (const id of ['design', 'demo', 'inquiry', 'other-conversation', 'missing'])
+    assert.deepEqual(resolve(['matter:' + id]), {}, id);
+  assert.deepEqual(resolve(['matter:design', 'matter:write-0']), {});
+  assert.deepEqual(resolve(['proj:write-0']), {});
+  assert.deepEqual(resolve([]), {});
+  assert.deepEqual(resolve(['matter:write-0'], '请安排任务', { remoteWriteAuthorized: false }),
+    { remoteWriteAuthorized: false });
+  assert.deepEqual(resolve(['matter:design'], '请安排任务', { remoteWriteAuthorized: true }),
+    { remoteWriteAuthorized: true });
+  const readGrant = { role: 'read-verify', repoId: 'repo' };
+  assert.deepEqual(resolve(['matter:write-0'], '请安排任务', { remoteGrants: [readGrant] }),
+    { remoteGrants: [readGrant] });
+  assert.deepEqual(resolve(['matter:write-0'], '[RSI-RESEARCH/' + 'a'.repeat(64) + ']\n检查结果'), {});
+  assert.throws(() => resolve(['matter:write-0'], '请安排任务', { remoteWriteAuthorized: 'yes' }), { status: 400 });
+});
+
+test('a real chat turn persists matter-derived branch-write authority and passes it to the Gateway', async t => {
+  const h = harness(t);
+  const service = { submit(input, origin) {
+    h.calls.push({ input, origin });
+    return { status: 'denied', reason: 'test captured the original order' };
+  }, query() {} };
+  h.setService(service);
+  h.runtime.gateway.organization = service;
+  await h.runtime.ready();
+  const binding = h.runtime.store.sessionBinding(), setting = h.runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
+  h.runtime.store.save(PROJECTS_MATTERS_SETTING_ID, setting.revision, { ...setting.value,
+    matters: [{ id: 'chat-pr', kind: 'task', title: '提交候选', targetMilestone: '提交待审 PR',
+      conversationId: binding.conversationId }] });
+  h.setResponder(async ({ tools, signal }) => {
+    await tools.get('jarvis_work_submit').execute({ operation: 'new',
+      request: { quote: '请安排提交候选', summary: '提交候选' } }, { signal });
+    return '已核对当前事项。';
+  });
+  const turn = { id: 'matter-chat-write-1', text: '请安排提交候选', contextTagIds: ['matter:chat-pr'] };
+  await h.runtime.chat(turn, () => {}, new AbortController().signal);
+  assert.equal(h.runtime.store.turn(turn.id).deliveryAuthority.remoteWriteAuthorized, true);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].origin.remoteWriteAuthorized, true);
+});
+
+test('chat retries reuse only the stored delivery authority and ignore new authorization fields', async t => {
+  const h = harness(t);
+  const service = { submit(input, origin) {
+    h.calls.push({ input, origin });
+    return { status: 'denied', reason: 'test captured the retry authority' };
+  }, query() {} };
+  h.setService(service);
+  h.runtime.gateway.organization = service;
+  await h.runtime.ready();
+  const binding = h.runtime.store.sessionBinding();
+  const remoteGrants = [{ role: 'read-verify', slug: 'org/code' }];
+  const offlineSourceExports = [{ path: 'report.txt', sha256: 'a'.repeat(64) }];
+  const id = 'matter-retry-authority';
+  h.runtime.store.addTurn({ id, ...binding, source: 'user', user: '请继续处理这个事项', assistant: '上次未完成',
+    status: 'failed', createdAt: new Date().toISOString(), attempt: 1,
+    deliveryAuthority: { remoteWriteAuthorized: false, remoteGrants, offlineSourceExports } });
+  h.setResponder(async ({ tools, signal }) => {
+    await tools.get('jarvis_work_submit').execute({ operation: 'new',
+      request: { quote: '请继续处理这个事项', summary: '重试' } }, { signal });
+    return '已重新核对。';
+  });
+  await h.runtime.chat({ id, retry: true, remoteWriteAuthorized: true },
+    () => {}, new AbortController().signal);
+  assert.deepEqual(h.runtime.store.turn(id).deliveryAuthority,
+    { remoteWriteAuthorized: false, remoteGrants, offlineSourceExports });
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual({ remoteWriteAuthorized: h.calls[0].origin.remoteWriteAuthorized,
+    remoteGrants: h.calls[0].origin.remoteGrants, offlineSourceExports: h.calls[0].origin.offlineSourceExports },
+  { remoteWriteAuthorized: false, remoteGrants, offlineSourceExports });
+});
 
 test('real multi-matter chat records every mandatory clause for each selection before gateway submission', async t => {
   const h = await materialBatch(t);

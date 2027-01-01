@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { HostRepoBroker, createWorkerRepoShims, productionDeploymentObserver, productionDeploymentOptions, readProductionDeployment,
   registerDeploymentPermit } from './host-repo-broker.mjs';
+import { GatewayLedger, GatewayService } from '../../lib/jarvis-gateway.js';
+import { JarvisRuntime, resolveChatDeliveryAuthority } from '../dsh/runtime.mjs';
 import { LaunchLock } from './operation-changes.mjs';
 import { OperationPermits } from './operation-permits.mjs';
 import { ExternalOperationLedger, GithubCollectorStore, RepoRegistry, ensureRepoRegistrySchema,
@@ -974,6 +976,25 @@ async function brokerRpc(f, token, path, body) {
 }
 
 const ghRpc = (f, token, args, repoId) => brokerRpc(f, token, '/rpc/gh', { args, repoId });
+
+test('authorization denial diagnostics preserve the decision code and reason without request secrets', async t => {
+  const denials = [];
+  const f = fixture(t, { onDenied: event => denials.push(event) });
+  const ticketId = 'diagnostic-ticket';
+  const token = f.issue('release-merge', { ticketId, allowedActions: ['gh_pr_create'], parentChainGrant: 'release-merge' });
+  const permit = registerDeploymentPermit({ instanceId: binding.orgId, ticketId, assignmentId: binding.assignmentId,
+    leaseToken: token, repoId: primary.repoId, prNumber: 17, revision: 'a'.repeat(40), launch: callback => callback() });
+  t.after(() => permit.finish());
+  const reply = await brokerRpc(f, token, '/rpc/prod-deploy', { deployPermit: permit.id,
+    args: ['--repo-id', primary.repoId, '--pr', '17', '--revision', 'a'.repeat(40)] });
+  assert.equal(reply.status, 403);
+  assert.equal(reply.stderr, '这项任务没有获准发布到生产环境。\n');
+  assert.deepEqual(denials, [{ orgId: binding.orgId, workRef: binding.workRef, repoId: primary.repoId,
+    kind: 'prod_deploy', targetRef: '17', code: 'ACTION_DENIED', effectiveRole: 'none' }]);
+  assert.equal(JSON.stringify(denials).includes(token), false);
+  assert.deepEqual(Object.keys(denials[0]).sort(),
+    ['code', 'effectiveRole', 'kind', 'orgId', 'repoId', 'targetRef', 'workRef']);
+});
 
 test('gh RPC requires two complete proofs and a fresh successful release check before a merge', async t => {
   const requests = [];
@@ -3424,6 +3445,108 @@ test('loopback branch-write checks the whole push, ancestry, protected branches,
     assert.deepEqual(call.args.slice(-2), ['-R', primary.slug]);
   }
   assert.deepEqual(f.ledger.getActiveSubmittedOperations(), []);
+});
+
+test('a persisted matter-derived work_repo_grants scope runs branch work and gates release actions', async t => {
+  const denials = [];
+  const f = fixture(t, { onDenied: event => denials.push(event) });
+  const runtimeRoot = mkdtempSync(join(tmpdir(), 'sj-repo-grant-vertical-slice-'));
+  const runtime = new JarvisRuntime({ on: () => () => {}, get: () => undefined, sessionPersistence: { flush() {} } },
+    { workspace: runtimeRoot, dataFile: join(runtimeRoot, 'daily.sqlite'),
+      workspaceHub: { dataRoot: join(runtimeRoot, 'hub'), tmutil: false } });
+  const config = { instanceId: 'root', stateDir: runtimeRoot };
+  const identity = { deploymentId: 'repo-grant-vertical-slice', principalId: 'local-user' };
+  const gatewayLedger = new GatewayLedger(join(runtimeRoot, 'jarvis-gateway.sqlite'), identity);
+  const gateway = new GatewayService(gatewayLedger, { available: () => true, related: () => [] }, identity);
+  t.after(async () => {
+    gatewayLedger.close();
+    await runtime.close();
+    rmSync(runtimeRoot, { recursive: true, force: true });
+  });
+
+  const store = runtime.store, sessionBinding = store.sessionBinding();
+  const projectId = primary.projectId, matterId = 'pr-write-task';
+  const assets = { repositories: [{ alias: primary.alias, slug: primary.slug, accessMode: 'write' }], sources: [] };
+  const project = { id: projectId, name: 'Loopback fixture', mode: 'sj', assets };
+  const saved = store.setting('projects-matters');
+  store.save('projects-matters', saved.revision, { ...saved.value, projects: [project], matters: [{ id: matterId,
+    kind: 'task', title: '提交候选', projectId, targetMilestone: '提交待审 PR', conversationId: sessionBinding.conversationId,
+    workRefs: [] }] });
+
+  const hub = runtime.openWorkspaceHub();
+  const { credentialId: _credentialId, ...repo } = primary;
+  runtime.repoRegistry.upsertProjectRepository({ ...repo, defaultBranch: 'main', defaultBranchSource: 'explicit' });
+  hub.saveProjectAssets({ projectKey: projectId, ...assets });
+  const registeredRepo = runtime.repoRegistry.listProjectRepositories(projectId)
+    .find(item => item.repoId === primary.repoId && item.slug === primary.slug);
+  assert.ok(registeredRepo, 'the project_repositories row must match the loopback repo fixture');
+
+  const text = '请为事项提交候选创建待审 PR';
+  const contextTagIds = ['matter:' + matterId, 'proj:' + projectId];
+  const authority = resolveChatDeliveryAuthority({}, { store, binding: sessionBinding, requestedTagIds: contextTagIds, text });
+  assert.deepEqual(authority, { remoteWriteAuthorized: true });
+  const at = new Date().toISOString();
+  const origin = { ...sessionBinding, source: 'user', userMessageId: 'matter-pr-order-1', text, at, ...authority,
+    userContext: { tags: [{ kind: 'matter', id: 'matter:' + matterId, name: '提交候选' },
+      { kind: 'project', id: 'proj:' + projectId, name: project.name }] } };
+  const input = { operation: 'new', request: { quote: text, summary: text } };
+  const captured = runtime.captureWorkspaceOrder(config, { operation: 'submit', input, origin });
+  const receipt = gateway.submit(input, captured.origin);
+  assert.equal(receipt.status, 'queued', JSON.stringify(receipt));
+  assert.ok(receipt.workRef && receipt.commandId, JSON.stringify(receipt));
+  await runtime.recordWorkspaceOrigin(config, 'jarvis:' + receipt.commandId);
+
+  const grantRow = hub.db.prepare(`SELECT userOriginGrant,remoteGrant FROM work_repo_grants
+    WHERE workRef=? AND repoId=?`).get(receipt.workRef, registeredRepo.repoId);
+  assert.ok(grantRow);
+  const persisted = { role: grantRow.userOriginGrant, ...JSON.parse(grantRow.remoteGrant) };
+  assert.equal(persisted.role, 'branch-write');
+  assert.equal(persisted.allowPush, true);
+  assert.equal(persisted.role, JSON.parse(grantRow.remoteGrant).role);
+
+  await seedRepo(f);
+  const hostPolicy = f.registry.setOrgRepoPolicy({ ...policy, orgId: 'dev', repoAccessRole: persisted.role,
+    boundRepoIds: [registeredRepo.repoId] });
+  await start(f);
+  const taskBranchForWork = 'sj/' + receipt.workRef.toLowerCase() + '/fix';
+  const scope = { ...persisted, repoAccessRole: persisted.role, userOriginGrant: persisted.role,
+    birthRepoGrant: persisted.role, workBirthGrant: persisted.role, remoteGrant: persisted };
+  const token = f.issue(persisted.role, { workRef: receipt.workRef, ticketId: 'ticket-' + receipt.workRef,
+    taskBranch: taskBranchForWork, repoAccessRole: persisted.role, userOriginGrant: persisted.role,
+    birthRepoGrant: persisted.role, remoteGrant: persisted, allowPush: persisted.allowPush,
+    allowedActions: persisted.allowedActions, parentChainGrant: hostPolicy.parentChainGrant ?? persisted.role,
+    repoRoles: { [registeredRepo.repoId]: scope } });
+  const w = f.worker(token);
+  await w.clone();
+  await w.git('commit', '--allow-empty', '-m', 'authorized task change');
+  const candidate = await w.git('rev-parse', 'HEAD');
+  await w.git('push', 'origin', 'HEAD:refs/heads/' + taskBranchForWork);
+  assert.equal(await f.ref('refs/heads/' + taskBranchForWork), candidate);
+
+  const refsBeforeProtectedAttempt = await f.refs();
+  await assert.rejects(w.git('push', 'origin', 'HEAD:refs/heads/main'), gitError);
+  assert.equal(await f.refs(), refsBeforeProtectedAttempt);
+  assert.equal(await w.gh('pr', 'create', '--title', 'Authorized', '--body', 'Task branch'), 'pr create');
+  assert.equal(await w.gh('pr', 'edit', '17', '--title', 'Updated'), 'pr edit');
+  assert.equal((await ghRpc(f, token, ['pr', 'merge', '17'])).status, 403);
+
+  const deployRevision = 'a'.repeat(40);
+  const deploymentPermit = registerDeploymentPermit({ instanceId: binding.orgId, ticketId: 'ticket-' + receipt.workRef,
+    assignmentId: binding.assignmentId, leaseToken: token, repoId: registeredRepo.repoId, prNumber: 17,
+    revision: deployRevision, launch: callback => callback() });
+  t.after(() => deploymentPermit.finish());
+  const deploy = await brokerRpc(f, token, '/rpc/prod-deploy', { deployPermit: deploymentPermit.id,
+    args: ['--repo-id', registeredRepo.repoId, '--pr', '17', '--revision', deployRevision] });
+  assert.equal(deploy.status, 403);
+  assert.ok(denials.some(event => event.kind === 'git_push' && event.targetRef === 'refs/heads/main' &&
+    event.code === 'PROTECTED_BRANCH'));
+  assert.ok(denials.some(event => event.kind === 'gh_pr_merge' && event.targetRef === '17' && event.code === 'ROLE_DENIED'));
+  assert.ok(denials.some(event => event.kind === 'prod_deploy' && event.targetRef === '17' && event.code === 'ROLE_DENIED'));
+  assert.ok(denials.every(event => Object.keys(event).sort().join(',') ===
+    'code,effectiveRole,kind,orgId,repoId,targetRef,workRef'));
+  assert.equal(JSON.stringify(denials).includes(token), false);
+  assert.deepEqual(f.rows().map(row => row.kind), ['git_push', 'gh_pr_create', 'gh_pr_edit']);
+  assert.equal(f.broker.registry.getCredentialProfile('acct').verifiedPush, true);
 });
 
 test('loopback protocol handles compressed requests and flush probes without forwarding invalid writes', async t => {

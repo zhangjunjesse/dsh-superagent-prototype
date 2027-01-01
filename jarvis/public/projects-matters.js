@@ -962,7 +962,9 @@
         ? `关于事项「${current.title}」，我已确认采用方案「${opt.title}」${opt.desc ? `（${opt.desc}）` : ''}，请直接按此方案推进并交办负责部门。`
         : `关于事项「${current.title}」，我已确认继续推进，请安排负责部门处理。`);
     }
-    return { matterId: m.id, contextTagIds, text };
+    return { matterId: m.id, contextTagIds, text,
+      ...(current.kind === 'task' && ['提交待审 PR', '合并 main', '更新生产'].includes(current.targetMilestone) &&
+        { remoteWriteAuthorized: true }) };
   }
 
   async function submitMatterDispatch(payload, decisionTitle) {
