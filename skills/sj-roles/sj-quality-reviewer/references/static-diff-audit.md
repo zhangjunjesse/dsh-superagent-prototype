@@ -10,6 +10,8 @@
 
 ## 只请求必要的动态验证
 
+质量审核严格保持只读静态审查边界：**禁止**克隆仓库做隔离构建（`pnpm build`）、重跑完整测试套件、或启动浏览器/Playwright 复测；动态构建、全量测试与浏览器端到端验证由并行的独立测试部负责。
+
 静态结论要分别引用代码、权限和测试可信度的证据（`codeEvidence`、`permissionsEvidence`、`testIntegrityEvidence`）。在 `forbiddenChangeEvidence` 中逐条保留 `change` 原文、`unchanged` 结论和可核实的 `evidenceRef`。不要代填部门身份或更换系统核实的候选信息。
 
 静态证据仍无法判断时，先核对独立测试部已有证据。缺少特定场景时，在静态审核结果中列出 `dynamicCases`，每项只填写以下四个字段。系统通过 `requestDynamicVerification` 把它们与审核人、候选版本及静态证据关联，生成复验请求编号。
@@ -24,3 +26,40 @@
 `requestDynamicVerification` 只由系统调用，`dynamicCases` 属于审核记录。二者都不能作为参数直接传给 `orchestrator_report`。若没有可核实的审核记录入口，在 `summary` 说明缺口和所需场景，保留审查文件并请求上级协助。文字说明不能替代审核记录或正式补测请求，不得声称已经派出任务。
 
 静态部分的结论与指定补测分开，不能为触发补测把静态失败改为通过。独立测试部返回后，核实同一版本、实测步骤和原始结果。缺证据或问题未解决时保留异议，不能判定整体验收通过。
+
+### 结构化质量审核记录：`verification/quality.json`
+
+提交 `orchestrator_report`（`state: "ready"`）时，必须在 `artifacts` 中包含 `verification/quality.json`（禁止命名为 `verification/quality-review.json` 等其他文件名），并严格使用嵌套的 `{ prNumber, binding, verdict }` 结构：
+- 外层 `binding` 与 `verdict.binding` 必须完全一致，且**仅包含** `repoId`、`baseRef`、`baseSha`、`headSha`、`candidateTreeSha`、`acceptanceSpecDigest` 6 个字段（不得额外添加 `repository`、`headRef`、`targetMilestone` 等字段）。
+- `verdict.instanceId` 必须填写本质量审核部门的准确组织标识，`verdict.verdict` 为 `"passed"` 或 `"failed"`，`verdict.reviewMode` 为 `"static"`。
+- `verdict.codeEvidence`、`verdict.permissionsEvidence`、`verdict.testIntegrityEvidence` 与 `verdict.forbiddenChangeEvidence[].evidenceRef` 必须为各自分离的唯一引用字符串，禁止复用研发 `selfTestEvidence` 或彼此重复。若 `AcceptanceSpec.forbiddenChanges` 非空，必须通过 `verdict.forbiddenChangeEvidence` 逐项覆盖并确认 `unchanged: true`。
+
+```json
+{
+  "prNumber": 85,
+  "binding": {
+    "repoId": "<repoId>",
+    "baseRef": "main",
+    "baseSha": "<40位或64位基线SHA>",
+    "headSha": "<40位或64位候选提交SHA>",
+    "candidateTreeSha": "<40位或64位合并树SHA>",
+    "acceptanceSpecDigest": "<64位验收规范摘要>"
+  },
+  "verdict": {
+    "instanceId": "<本质量审核部门 instanceId>",
+    "binding": {
+      "repoId": "<repoId>",
+      "baseRef": "main",
+      "baseSha": "<40位或64位基线SHA>",
+      "headSha": "<40位或64位候选提交SHA>",
+      "candidateTreeSha": "<40位或64位合并树SHA>",
+      "acceptanceSpecDigest": "<64位验收规范摘要>"
+    },
+    "verdict": "passed",
+    "reviewMode": "static",
+    "codeEvidence": "quality/<prNumber>/<headSha>/code-review",
+    "permissionsEvidence": "quality/<prNumber>/<headSha>/permissions-boundaries",
+    "testIntegrityEvidence": "quality/<prNumber>/<headSha>/test-integrity"
+  }
+}
+```

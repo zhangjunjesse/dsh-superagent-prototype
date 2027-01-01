@@ -19,6 +19,27 @@ const deliveries = new WeakMap();
 const promptWorkspaces = new WeakMap();
 const routerActivityIntervalMs = 5_000;
 
+const staticReviewDenied = '质量审核部仅执行只读静态差异审查，禁止克隆仓库、构建或运行测试套件与浏览器；需动态验证的场景请写入 verification/quality.json 的 dynamicCases 交由独立测试部执行。';
+const reviewShellLead = String.raw`(?:^|[;\n|&(\`])\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"\n]*"|'[^'\n]*'|\S*)\s+|(?:env|exec|nohup|command)\s+|timeout\s+(?:-\S+\s+)*\S+\s+)*)`;
+const reviewExePrefix = String.raw`(?:['"]?(?:[^\s"';|&()]*[/\\])?)`;
+const forbiddenStaticReviewShell = new RegExp(
+  `${reviewShellLead}(?:` +
+    `${reviewExePrefix}(?:pnpm|npm|npx|yarn|vitest|jest|mocha|playwright|puppeteer|chromium|google-chrome|chrome|tsx|ts-node|bun|deno|vite|tsc)(?:\\.cmd|\\.exe)?['"]?(?=\\s|$|[;|&)\`])` +
+    `|${reviewExePrefix}node(?:\\.exe)?['"]?\\s+(?:(?:--?(?!(?:test|e|eval|p|print)\\b)[A-Za-z0-9_-]+(?:=\\S+)?\\s+)*(?:--?test\\b|--?eval\\b|--?print\\b|-[ep]\\b)|[^\\n;|&]*\\.(?:m?js|cjs|ts)\\b)` +
+    `|(?:Start-Process|saps|start)\\s+[^\\n;|&]*\\b(?:node|pnpm|npm|npx|vitest|jest|mocha|playwright|chrome|chromium|tsx|ts-node|bun|deno|vite|tsc)\\b` +
+    `|${reviewExePrefix}git(?:\\.exe)?['"]?(?:\\s+-(?:[Cc](?=\\s)\\s+\\S+|(?![Cc]\\s)[^\\s;|&]+))*(?=\\s)\\s+(?:clone|archive|worktree)\\b` +
+    `|['"]?[^\\n;|&]*\\.app[/\\\\]Contents[/\\\\]MacOS[/\\\\][^\\n;|&]*(?:Chrome|Chromium)[^"'\\s]*(?:['"]|(?=\\s|$|[;|&)\`]))` +
+  `)`,
+  'i',
+);
+
+/** Enforce static-diff-only boundary at the tool-execution guard for quality reviewers. */
+export function staticReviewShellGuard(command) {
+  if (typeof command !== 'string') return;
+  const normalized = command.replace(/\\\r?\n/g, ' ');
+  if (forbiddenStaticReviewShell.test(normalized)) return staticReviewDenied;
+}
+
 // The manager owns the live registry and mount fences. A context may host
 // multiple managers, and a restarted business process replaces its NativeHost.
 export function registerPromptWorkspace(manager) {
@@ -914,6 +935,12 @@ export class NativeHost {
       // A shared DSH preset can also publish role names. Do not load a
       // shadowed disk card or a card belonging to another assignment.
       if (execution.name === 'skill' && !skillAllowed(binding.policy, execution.arguments?.name)) return '这项技能不属于当前任务。';
+      if (binding.role === 'worker' && ['bash', 'pwsh'].includes(execution.name)
+        && binding.policy.skillContext?.roleSkill === 'sj-quality-reviewer') {
+        const command = execution.arguments?.command ?? execution.arguments?.script;
+        const denial = staticReviewShellGuard(command);
+        if (denial) return denial;
+      }
       if (this.capabilityHold?.frozen) return 'Worker capability application has frozen native tool invocations';
       return binding.role === 'orchestrator' ? original.noWait(execution, () => this.routed(agent)) : undefined;
     }));

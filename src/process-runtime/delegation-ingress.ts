@@ -410,12 +410,18 @@ export class InboundDelegations {
       && (!hasUndeliveredControl || failedLaunch) && failureStatus(ticket, reportReference(assignment!)!, {
         recovering: this.callbacks.recovering ?? (current => reviewRecovering(this.engine.pendingReview(current))),
       }, 'delegation') === 'current' ? report : undefined
+    const pendingReview = ticket && assignment && report?.state === 'waiting' && !hasUndeliveredControl
+      && liveTicket(ticket) && assignment.state !== 'ended' ? this.engine.pendingReview(ticket) : undefined
+    const stalledReview = pendingReview?.modelFailure && !reviewRecovering(pendingReview)
+      && !(this.callbacks.recovering?.(ticket!) ?? false) ? pendingReview.modelFailure : undefined
     const status = row.phase === 'stopped' || ticket?.ended?.outcome === 'stopped' ? 'stopped'
       : ticket?.ended?.outcome === 'completed' ? 'completed'
-      : row.phase === 'failed' || rejected || stalledReport?.state === 'failed' ? 'failed'
+      : row.phase === 'failed' || rejected || stalledReport?.state === 'failed' || !!stalledReview ? 'failed'
       : stalledReport?.state === 'blocked' || unanswered ? 'blocked' : ticket ? 'running' : 'pending'
     const summary = status === 'running' && report && (report.state === 'blocked' || report.state === 'failed')
       ? row.error
+      : stalledReview && status === 'failed'
+        ? `子部门任务路由复核失败（${'cause' in stalledReview && typeof stalledReview.cause === 'string' ? stalledReview.cause : stalledReview.code}），自动重试已耗尽，请核对并重试或继续处理：\n${report?.summary ?? ''}`
       : failedLaunch && status === 'failed'
         ? `Worker did not start. Review unconsumed inputs before continuing: ${JSON.stringify(report?.undeliveredAtFailure)}\n${report?.summary}`
         : report?.summary ?? row.error

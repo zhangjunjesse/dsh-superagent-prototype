@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { canRetry, ticketStage, type Assignment, type ReportState, type Ticket } from '../src/core/index.ts'
 import { AcceptanceSpecSchema, type CandidateBinding } from '../src/core/acceptance-spec.ts'
 import { bindCompletionPolicy, completionContext } from '../src/core/completion-policy.ts'
-import { checkObservedPull, checkPullDiff, diffIdentity, evaluateStage, historicalPullDiff, pullFilePaths, requireStageAcceptance, verifiedGateReceipt, type CandidateObservation } from '../src/core/stage.ts'
+import { checkObservedPull, checkPullDiff, diffIdentity, evaluateStage, historicalPullDiff, pullFilePaths, requireStageAcceptance, validateStageHandoffArtifacts, verifiedGateReceipt, type CandidateObservation } from '../src/core/stage.ts'
 import { fingerprint } from '../src/jarvis-gateway/contracts.ts'
 import { PullPreflightSchema } from '../src/process-runtime/pr-preflight.ts'
 
@@ -412,6 +412,179 @@ describe('ticketStage', () => {
       refresh()
       expect(() => requireStageAcceptance(value)).not.toThrow()
     })
+
+  it('surfaces missing verification file and schema field diagnostics during stage_handoff evaluation', () => {
+    const spec = AcceptanceSpecSchema.parse({ targetMilestone: 'pr_ready', forbiddenChanges: [], mandatoryIds: ['save'],
+      criteria: [{ id: 'save', description: '思考过程可折叠' }] })
+    const target = { repoId: 'sj', prNumber: 85, baseRef: 'main', authorInstanceId: 'dev',
+      qaInstanceId: 'qa', reviewInstanceId: 'quality', isSelfRepo: true }
+    const binding: CandidateBinding = { repoId: 'sj', baseRef: 'main', baseSha: '1'.repeat(40), headSha: '2'.repeat(40),
+      candidateTreeSha: '3'.repeat(40), acceptanceSpecDigest: spec.acceptanceSpecDigest }
+    const pull: CandidateObservation['pull'] = { ...binding, prNumber: 85, state: 'open', isDraft: false, mergeable: true,
+      requiredChecks: [], changedFiles: 1, renamedFiles: 0, changedFilePaths: ['jarvis/public/chat.js'], testsCommitted: true,
+      selfTestEvidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'dev/save' }] }
+    const buildTicket = (role: 'verifier' | 'reviewer', candidate: CandidateObservation) => {
+      const rev = { id: 'review', at: '', contextRef: 'ctx', evidenceRef: 'ev', stageContext: '', verificationRevision: 1 } as NonNullable<Assignment['resultReviews']>[number]
+      const current = reported('waiting', { acceptanceSpec: spec, resultReviews: [rev] })
+      const follow = { thread: 'github-pr:org/sj#85', own: false, repoId: 'sj', repository: 'org/sj', role, workRef: 'JW-1', parentWorkRef: 'JW-1' }
+      const value = ticket({
+        decisionId: 'leaf-dec',
+        mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'delegation',
+          delegation: { delegationId: 'd1', parentInstanceId: 'mgr', parentTicketId: 'p', parentAssignmentId: 'pa', parentDecisionId: 'pd', tools: ['read'] },
+          scope: { workRef: 'JW-1', pullRole: role } }, actor: { source: 'delegation', id: 'mgr' }, scope: '' },
+        acceptanceSpec: spec, assignments: [current], joinBarrier: [target], follows: [follow],
+        pullGrants: [{ ticketId: 't', decisionId: 'leaf-dec', repoId: 'sj', repository: 'org/sj', prNumber: 85,
+          thread: follow.thread, workRef: 'JW-1', parentWorkRef: 'JW-1', role }],
+      })
+      bindCompletionPolicy(value, true)
+      const ctx = completionContext(value)
+      value.completionEvidence = { context: ctx, facts: { handoffs: [{
+        repoId: 'sj', prNumber: 85, snapshotSha: binding.headSha, remoteHeadSha: binding.headSha,
+        snapshotRef: 'refs/heads/sj/JW-1/main', published: true, state: 'open', artifactRefs: ['verification/development.json'],
+      }], deliverables: [] } }
+      rev.verification = { context: ctx, revision: 1, queryDigest: fingerprint(ctx), observation: { candidates: [candidate] }, verifiedGateReceipts: [] }
+      return value
+    }
+
+    const baseCand: CandidateObservation = { target, pull, currentRemoteState: binding }
+    const missingQuality = evaluateStage(buildTicket('reviewer', baseCand))
+    expect(missingQuality?.status).toBe('failed')
+    expect(missingQuality?.message).toContain('verification/quality.json')
+
+    const missingQa = evaluateStage(buildTicket('verifier', baseCand))
+    expect(missingQa?.status).toBe('failed')
+    expect(missingQa?.message).toContain('verification/qa.json')
+
+    const badQuality = evaluateStage(buildTicket('reviewer', { ...baseCand,
+      review: { binding, instanceId: 'quality', verdict: 'passed', codeEvidence: '', permissionsEvidence: 'p', testIntegrityEvidence: 't' } }))
+    expect(badQuality?.status).toBe('failed')
+    expect(badQuality?.message).toContain('review.codeEvidence')
+
+    const validQuality = evaluateStage(buildTicket('reviewer', { ...baseCand,
+      review: { binding, instanceId: 'quality', verdict: 'passed', codeEvidence: 'q/c', permissionsEvidence: 'q/p', testIntegrityEvidence: 'q/t' } }))
+    expect(validQuality).toEqual({ status: 'approved', message: '已核对本阶段的交付记录。' })
+  })
+
+  it('validates stage_handoff artifacts synchronously at report time and returns pre-filled skeletons on missing files', () => {
+    const spec = AcceptanceSpecSchema.parse({ targetMilestone: 'pr_ready', forbiddenChanges: [], mandatoryIds: ['save'],
+      criteria: [{ id: 'save', description: '思考过程可折叠' }] })
+    const target = { repoId: 'sj', prNumber: 85, baseRef: 'main', authorInstanceId: 'dev',
+      qaInstanceId: 'qa', reviewInstanceId: 'quality', isSelfRepo: true }
+    const binding: CandidateBinding = { repoId: 'sj', baseRef: 'main', baseSha: '1'.repeat(40), headSha: '2'.repeat(40),
+      candidateTreeSha: '3'.repeat(40), acceptanceSpecDigest: spec.acceptanceSpecDigest }
+    const makeRoleTicket = (role: 'author' | 'verifier' | 'reviewer') => {
+      const follow = { thread: 'github-pr:org/sj#85', own: role === 'author', repoId: 'sj', repository: 'org/sj',
+        ...(role !== 'author' && { role, workRef: 'JW-1', parentWorkRef: 'JW-1' }) }
+      const value = ticket({
+        decisionId: 'leaf-dec',
+        mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'delegation',
+          delegation: { delegationId: 'd1', parentInstanceId: 'mgr', parentTicketId: 'p', parentAssignmentId: 'pa', parentDecisionId: 'pd', tools: ['read'] },
+          scope: { workRef: 'JW-1', pullRole: role } }, actor: { source: 'delegation', id: 'mgr' }, scope: '' },
+        acceptanceSpec: spec, joinBarrier: [target], follows: role === 'author' ? [] : [follow],
+        ...(role !== 'author' && { pullGrants: [{ ticketId: 't', decisionId: 'leaf-dec', repoId: 'sj', repository: 'org/sj',
+          prNumber: 85, thread: follow.thread, workRef: 'JW-1', parentWorkRef: 'JW-1', role }] }),
+      })
+      value.completionPolicy = { mode: 'stage_handoff', reportRequired: true, requiredPulls: role === 'author' ? [] : [{ repoId: 'sj', prNumber: 85 }], deliverables: [] }
+      return value
+    }
+
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'), [{ path: 'evidence/e2e.log' }], () => ({}))).toThrow(/verification\/qa\.json/)
+    let errText = ''
+    try { validateStageHandoffArtifacts(makeRoleTicket('reviewer'), [], () => ({})) }
+    catch (err) { errText = (err as Error).message }
+    expect(errText).toContain('verification/quality.json')
+    expect(errText).toContain('"instanceId": "quality"')
+    expect(errText).toContain(spec.acceptanceSpecDigest)
+
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'), [{ path: 'verification/qa.json' }], () => ({
+      prNumber: 85, binding: { ...binding, repository: 'org/sj' }, verdict: 'passed',
+    }))).toThrow(/binding/)
+
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'), [{ path: 'verification/qa.json' }], () => ({
+      prNumber: 85, binding, verdict: 'passed',
+    }))).toThrow(/顶层 verdict/)
+
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'), [{ path: 'verification/qa.json' }], () => ({
+      prNumber: 85, binding,
+      verdict: { instanceId: 'qa', binding, verdict: 'passed', suiteEvidence: 'qa/s', corePathEvidence: 'qa/c',
+        evidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'qa/save' }] },
+    }))).not.toThrow()
+
+    // Legitimate failed bug findings with unique refs are never blocked on mandatory passed coverage.
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'), [{ path: 'verification/qa.json' }], () => ({
+      prNumber: 85, binding,
+      verdict: { instanceId: 'qa', binding, verdict: 'failed', suiteEvidence: 'qa/s', corePathEvidence: 'qa/c',
+        evidence: [{ criterionId: 'save', verdict: 'failed', evidenceRef: 'qa/fail' }] },
+    }))).not.toThrow()
+
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('reviewer'), [{ path: 'verification/quality.json' }], () => ({
+      prNumber: 85, binding,
+      verdict: { instanceId: 'quality', binding, verdict: 'failed', reviewMode: 'static',
+        codeEvidence: 'qr/c', permissionsEvidence: 'qr/p', testIntegrityEvidence: 'qr/t' },
+    }))).not.toThrow()
+
+    // First PR submission from author works synchronously before claimPull adds follows.
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('author'), [{ path: 'verification/development.json' }], () => ({
+      prNumber: 85, binding,
+      selfTestEvidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'dev/save' }],
+      handoff: { snapshotSha: binding.headSha, snapshotRef: 'refs/heads/sj/JW-1/main', published: true, state: 'open',
+        artifactRefs: ['verification/development.json'] },
+    }), { repoId: 'sj', prNumber: 85, headSha: binding.headSha, baseRef: 'main', baseSha: binding.baseSha })).not.toThrow()
+
+    // Duplicate artifact paths and corrupt/duplicate array entries are rejected synchronously.
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'),
+      [{ path: 'verification/qa.json' }, { path: 'sub/verification/qa.json' }], () => ({}))).toThrow(/多个同名验证文件/)
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'),
+      [{ path: 'verification/qa.json' }], () => [{
+        prNumber: 85, binding,
+        verdict: { instanceId: 'qa', binding, verdict: 'passed', suiteEvidence: 'qa/s', corePathEvidence: 'qa/c',
+          evidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'qa/save' }] },
+      }, 'corrupt'])).toThrow(/JSON 对象/)
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'),
+      [{ path: 'verification/qa.json' }], () => [{
+        prNumber: 85, binding,
+        verdict: { instanceId: 'qa', binding, verdict: 'passed', suiteEvidence: 'qa/s', corePathEvidence: 'qa/c',
+          evidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'qa/save' }] },
+      }, { prNumber: 85, binding: { repoId: 'sj' }, verdict: 'passed' }])).toThrow(/重复记录/)
+
+    // Passed QA verdict cannot conceal failed dynamicEvidence.
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('verifier'),
+      [{ path: 'verification/qa.json' }], () => ({
+        prNumber: 85, binding,
+        verdict: { instanceId: 'qa', binding, verdict: 'passed', suiteEvidence: 'qa/s', corePathEvidence: 'qa/c',
+          evidence: [{ criterionId: 'save', verdict: 'passed', evidenceRef: 'qa/save' }],
+          dynamicEvidence: [{ requestId: 'req-1', caseId: 'case-1', verdict: 'failed', evidenceRef: 'qa/dyn' }] },
+      }))).toThrow(/dynamicEvidence/)
+
+    // Passed Quality verdict enforces full parity on forbiddenChangeEvidence (unexpected/duplicate/unchanged: false).
+    expect(() => validateStageHandoffArtifacts(makeRoleTicket('reviewer'),
+      [{ path: 'verification/quality.json' }], () => ({
+        prNumber: 85, binding,
+        verdict: { instanceId: 'quality', binding, verdict: 'passed', reviewMode: 'static',
+          codeEvidence: 'qr/c', permissionsEvidence: 'qr/p', testIntegrityEvidence: 'qr/t',
+          forbiddenChangeEvidence: [{ change: 'unexpected', unchanged: true, evidenceRef: 'qr/f' }] },
+      }))).toThrow(/forbiddenChangeEvidence/)
+    const scopedSpec = AcceptanceSpecSchema.parse({ targetMilestone: 'pr_ready', forbiddenChanges: ['no-db-edit'], mandatoryIds: ['save'],
+      criteria: [{ id: 'save', description: '思考过程可折叠' }] })
+    const scopedBinding: CandidateBinding = { ...binding, acceptanceSpecDigest: scopedSpec.acceptanceSpecDigest }
+    const scopedReviewer = makeRoleTicket('reviewer')
+    scopedReviewer.acceptanceSpec = scopedSpec
+    expect(() => validateStageHandoffArtifacts(scopedReviewer, [{ path: 'verification/quality.json' }], () => ({
+      prNumber: 85, binding: scopedBinding,
+      verdict: { instanceId: 'quality', binding: scopedBinding, verdict: 'passed', reviewMode: 'static',
+        codeEvidence: 'qr/c', permissionsEvidence: 'qr/p', testIntegrityEvidence: 'qr/t',
+        forbiddenChangeEvidence: [
+          { change: 'no-db-edit', unchanged: true, evidenceRef: 'qr/f1' },
+          { change: 'no-db-edit', unchanged: true, evidenceRef: 'qr/f2' },
+        ] },
+    }))).toThrow(/forbiddenChangeEvidence/)
+    expect(() => validateStageHandoffArtifacts(scopedReviewer, [{ path: 'verification/quality.json' }], () => ({
+      prNumber: 85, binding: scopedBinding,
+      verdict: { instanceId: 'quality', binding: scopedBinding, verdict: 'passed', reviewMode: 'static',
+        codeEvidence: 'qr/c', permissionsEvidence: 'qr/p', testIntegrityEvidence: 'qr/t',
+        forbiddenChangeEvidence: [{ change: 'no-db-edit', unchanged: false, evidenceRef: 'qr/f1' }] },
+    }))).toThrow(/forbiddenChangeEvidence/)
+  })
 })
 
 describe('canRetry', () => {

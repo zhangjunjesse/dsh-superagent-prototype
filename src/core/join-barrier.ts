@@ -118,22 +118,57 @@ function checkReproduction(review: QualityVerdict, qa: QaVerdict | undefined, us
 export class JoinBarrier {
   /** A child returns its own verified work to its parent. It cannot grant a
    * merge, and it need not wait for the other department to finish. */
-  canHandOff(input: JoinBarrierInput, role: 'verifier' | 'reviewer'): boolean {
-    if (role === 'reviewer') return !!input.review &&
-      !this.invalidEvidence({ ...input, qa: undefined }, new Set())
-    if (!input.qa) return false
+  handOffIssue(input: JoinBarrierInput, role: 'verifier' | 'reviewer'): JoinResult | undefined {
+    if (role === 'reviewer') {
+      if (!input.review) {
+        return {
+          status: 'failed',
+          message: '缺少本部门的结构化质量审核记录（请在本次提交的制品中包含 verification/quality.json，内含 prNumber、6 字段 binding 与 verdict 对象）。',
+        }
+      }
+      return this.invalidEvidence({ ...input, qa: undefined }, new Set())
+    }
+    if (!input.qa) {
+      return {
+        status: 'failed',
+        message: '缺少本部门的结构化独立测试记录（请在本次提交的制品中包含 verification/qa.json，内含 prNumber、6 字段 binding 与 verdict 对象）。',
+      }
+    }
     const used = new Set<string>()
-    if (!input.qa.dynamicEvidence?.length) return !this.invalidEvidence({ ...input, review: undefined }, used)
-    return !!input.review && !this.invalidEvidence(input, used) && !checkReproduction(input.review, input.qa, used)
+    if (!input.qa.dynamicEvidence?.length) return this.invalidEvidence({ ...input, review: undefined }, used)
+    if (!input.review) {
+      return {
+        status: 'failed',
+        message: '存在补测结果 dynamicEvidence 时，需要同时核对质量审核部的审核记录。',
+      }
+    }
+    return this.invalidEvidence(input, used) ?? checkReproduction(input.review, input.qa, used)
+  }
+
+  canHandOff(input: JoinBarrierInput, role: 'verifier' | 'reviewer'): boolean {
+    return !this.handOffIssue(input, role)
   }
 
   private invalidEvidence(input: JoinBarrierInput, used: Set<string>): JoinResult | undefined {
     const { qa, review, authorInstanceId, binding, spec } = input
     if (!current(input) || qa && !revalidateCandidate(qa.binding, binding) || review && !revalidateCandidate(review.binding, binding))
       return { status: 'stale', message: staleReason(input) }
-    if (!ref.safeParse(authorInstanceId).success || qa && !QaVerdictSchema.safeParse(qa).success
-      || review && !QualityVerdictSchema.safeParse(review).success)
-      return { status: 'failed', message: '缺少完整的独立测试或质量审核记录，请核对参与部门和证据。' }
+    const parsedQa = qa ? QaVerdictSchema.safeParse(qa) : undefined
+    const parsedReview = review ? QualityVerdictSchema.safeParse(review) : undefined
+    if (!ref.safeParse(authorInstanceId).success || (parsedQa && !parsedQa.success)
+      || (parsedReview && !parsedReview.success)) {
+      const details = [
+        ...(!ref.safeParse(authorInstanceId).success ? ['authorInstanceId'] : []),
+        ...(parsedQa && !parsedQa.success ? parsedQa.error.issues.map(i => `qa.${i.path.join('.') || '<root>'}:${i.message}`) : []),
+        ...(parsedReview && !parsedReview.success ? parsedReview.error.issues.map(i => `review.${i.path.join('.') || '<root>'}:${i.message}`) : []),
+      ].slice(0, 3)
+      return {
+        status: 'failed',
+        message: details.length
+          ? `缺少完整的独立测试或质量审核记录，请核对参与部门和证据（${details.join('；')}）。`
+          : '缺少完整的独立测试或质量审核记录，请核对参与部门和证据。',
+      }
+    }
     if (authorInstanceId === qa?.instanceId || authorInstanceId === review?.instanceId || qa && qa.instanceId === review?.instanceId)
       return { status: 'failed', message: '研发、独立测试和质量审核需要由不同部门完成。' }
     if (review) {

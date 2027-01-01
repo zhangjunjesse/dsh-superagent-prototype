@@ -171,3 +171,34 @@ describe('release authority', () => {
     }
   })
 })
+
+describe('handOffIssue diagnostics', () => {
+  it('reports missing verification files and Zod field paths consistently with canHandOff', () => {
+    const { input, qa, review } = fixture('pr_ready')
+    expect(joinBarrier.handOffIssue(input, 'verifier')).toBeUndefined()
+    expect(joinBarrier.handOffIssue(input, 'reviewer')).toBeUndefined()
+    expect(joinBarrier.canHandOff(input, 'verifier')).toBe(true)
+    expect(joinBarrier.canHandOff(input, 'reviewer')).toBe(true)
+
+    const missingQa = joinBarrier.handOffIssue({ ...input, qa: undefined }, 'verifier')
+    expect(missingQa).toMatchObject({ status: 'failed' })
+    expect(missingQa?.message).toContain('verification/qa.json')
+    expect(joinBarrier.canHandOff({ ...input, qa: undefined }, 'verifier')).toBe(false)
+
+    const missingReview = joinBarrier.handOffIssue({ ...input, review: undefined }, 'reviewer')
+    expect(missingReview).toMatchObject({ status: 'failed' })
+    expect(missingReview?.message).toContain('verification/quality.json')
+    expect(joinBarrier.canHandOff({ ...input, review: undefined }, 'reviewer')).toBe(false)
+
+    const badReview = joinBarrier.handOffIssue({ ...input, review: { ...review, codeEvidence: '' } }, 'reviewer')
+    expect(badReview).toMatchObject({ status: 'failed' })
+    expect(badReview?.message).toContain('review.codeEvidence')
+
+    const dynamicCases = [{ id: 'case-1', reason: '需要实测', action: '点击提交', expected: '正常保存' }]
+    const req = requestDynamicVerification({ ...review, dynamicCases })
+    const dynamicQa = { ...qa, dynamicEvidence: [{ requestId: req.requestId, caseId: 'case-1', verdict: 'passed' as const, evidenceRef: 'qa/dyn' }] }
+    expect(joinBarrier.handOffIssue({ ...input, qa: dynamicQa, review: undefined }, 'verifier')).toMatchObject({ status: 'failed' })
+    expect(joinBarrier.handOffIssue({ ...input, qa: dynamicQa, review: { ...review, dynamicCases } }, 'verifier')).toBeUndefined()
+    expect(joinBarrier.canHandOff({ ...input, qa: dynamicQa, review: { ...review, dynamicCases } }, 'verifier')).toBe(true)
+  })
+})

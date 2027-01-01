@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { latestAssignment, liveTicket, reportReference, waitsForPerson, type ResultReview, type Ticket } from './model.ts'
 import { matchesReviewReport } from './result-reviews.ts'
-import { AcceptanceSpecSchema, VerificationReferenceSchema, revalidateCandidate, verifyAcceptanceCoverage,
+import { AcceptanceEvidenceSchema, AcceptanceSpecSchema, CandidateBindingSchema, VerificationReferenceSchema, revalidateCandidate, verifyAcceptanceCoverage,
   type AcceptanceEvidence, type CandidateBinding, type CurrentRemoteState } from './acceptance-spec.ts'
 import { completionContext, completionPolicy, handoffRole, preservesAssignmentPolicy, reportOnly, stageContext, trackedPulls } from './completion-policy.ts'
 import { requestedMilestone } from './dispatch.ts'
@@ -11,7 +11,7 @@ import { fingerprint, UserContextSchema } from '../jarvis-gateway/contracts.ts'
 import { key } from './ids.ts'
 import type { AssetSnapshot, ProjectProfileInput } from '../app/project-profile.ts'
 import { artifactPath } from '../process-runtime/artifact-contract.ts'
-import { joinBarrier, requiresMergeConfirmation, type DynamicReviewRequest, type JoinBarrierInput, type JoinResult, type QaVerdict, type QualityVerdict, type ReleaseApproval } from './join-barrier.ts'
+import { QaVerdictSchema, QualityVerdictSchema, joinBarrier, requiresMergeConfirmation, type DynamicReviewRequest, type JoinBarrierInput, type JoinResult, type QaVerdict, type QualityVerdict, type ReleaseApproval } from './join-barrier.ts'
 import { hasRegressionTests, preflightPull, type PullPreflight } from '../process-runtime/pr-preflight.ts'
 
 /** Fixed by the project owner, independently of the branch and verdicts observed on GitHub. */
@@ -424,6 +424,7 @@ function assessStage(ticket: Ticket, operation?: ReleaseApproval['action'], sele
     const handoffs = ticket.completionEvidence?.facts.handoffs
     const tracked = trackedPulls(ticket)
     if (ticket.completionEvidence?.context !== record.context || !handoffs) return pending('还在核对交付的版本。')
+    let handoffIssue: ReturnType<typeof joinBarrier.handOffIssue>
     if (candidates.length !== ticket.completionPolicy.requiredPulls.length || !ticket.completionPolicy.requiredPulls.every(required => {
       const item = record.observation.candidates?.find(value => samePull(value.target, required))
       const saved = handoffs.find(value => samePull(value, required))
@@ -431,9 +432,13 @@ function assessStage(ticket: Ticket, operation?: ReleaseApproval['action'], sele
       const role = follow && handoffRole(ticket, required, follow)
       if (!item || !saved || !role || item.mergedCommit || item.merge || item.released) return false
       const input = candidateReview(ticket, item, 'merge')
-      return input.binding.headSha === saved.remoteHeadSha && revalidateCandidate(input.binding, item.currentRemoteState)
-        && (role === 'author' || joinBarrier.canHandOff(input, role))
-    })) return failed('交付版本与拉取请求不一致，或本部门的验证记录不完整。')
+      if (input.binding.headSha !== saved.remoteHeadSha || !revalidateCandidate(input.binding, item.currentRemoteState)) return false
+      const issue = role === 'author' ? undefined : joinBarrier.handOffIssue(input, role)
+      if (issue) { handoffIssue = issue; return false }
+      return true
+    })) return failed(handoffIssue
+      ? `交付版本与拉取请求不一致，或本部门的验证记录不完整：${handoffIssue.message}`
+      : '交付版本与拉取请求不一致，或本部门的验证记录不完整。')
     return { status: 'approved', message: '已核对本阶段的交付记录。' }
   }
   if (spec.targetMilestone === 'demo_only') {
@@ -609,4 +614,255 @@ export function recoveryPending(ticket: Ticket, owner?: { recovering?(ticket: Ti
   // Read-only older adapters cannot authenticate the context. Respect active reviews on matching reports.
   const review = assignment?.resultReviews?.at(-1)
   return !!assignment && !!review && matchesReviewReport(assignment, review) && reviewRecovering(review)
+}
+
+const nonEmptyRef = z.string().min(1).refine(value => value === value.trim() && !value.includes('\0') && value.isWellFormed())
+const hexSha = z.string().regex(/^(?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
+const devHandoffSchema = z.object({
+  prNumber: z.number().int().positive(),
+  binding: CandidateBindingSchema,
+  selfTestEvidence: z.array(AcceptanceEvidenceSchema).max(500),
+  handoff: z.object({
+    snapshotSha: hexSha,
+    snapshotRef: nonEmptyRef,
+    published: z.literal(true),
+    state: z.literal('open'),
+    artifactRefs: z.array(nonEmptyRef).min(1).refine(refs => new Set(refs).size === refs.length),
+  }),
+})
+const handoffArtifactFiles = {
+  author: 'verification/development.json',
+  verifier: 'verification/qa.json',
+  reviewer: 'verification/quality.json',
+} as const
+
+export interface PendingPullCoordinate {
+  repoId?: string
+  prNumber: number
+  headSha?: string
+  baseRef?: string
+  baseSha?: string
+}
+
+function handoffSkeleton(role: 'author' | 'verifier' | 'reviewer', spec: z.infer<typeof AcceptanceSpecSchema>,
+  repoId: string, prNumber: number, barrierTarget: VerificationTarget | undefined, pendingPull?: PendingPullCoordinate): string {
+  const binding = {
+    repoId,
+    baseRef: pendingPull?.baseRef ?? barrierTarget?.baseRef ?? 'main',
+    baseSha: pendingPull?.baseSha ?? '<40位基线SHA>',
+    headSha: pendingPull?.headSha ?? '<40位候选SHA>',
+    candidateTreeSha: '<40位合并树SHA>',
+    acceptanceSpecDigest: spec.acceptanceSpecDigest,
+  }
+  const sampleId = spec.mandatoryIds[0] ?? 'check-0'
+  if (role === 'author') {
+    return JSON.stringify({
+      prNumber, binding,
+      selfTestEvidence: spec.mandatoryIds.map(id => ({ criterionId: id, verdict: 'passed', evidenceRef: `dev/${prNumber}/${id}` })),
+      handoff: {
+        snapshotSha: binding.headSha,
+        snapshotRef: 'refs/heads/sj/<workRef>/<alias>',
+        published: true,
+        state: 'open',
+        artifactRefs: [handoffArtifactFiles.author],
+      },
+    }, null, 2)
+  }
+  if (role === 'verifier') {
+    return JSON.stringify({
+      prNumber, binding,
+      verdict: {
+        instanceId: barrierTarget?.qaInstanceId ?? '<本独立测试部门 instanceId>',
+        binding, verdict: 'passed',
+        suiteEvidence: `qa/${prNumber}/suite`,
+        corePathEvidence: `qa/${prNumber}/core-path`,
+        evidence: [{ criterionId: sampleId, verdict: 'passed', evidenceRef: `qa/${prNumber}/${sampleId}` }],
+      },
+    }, null, 2)
+  }
+  return JSON.stringify({
+    prNumber, binding,
+    verdict: {
+      instanceId: barrierTarget?.reviewInstanceId ?? '<本质量审核部门 instanceId>',
+      binding, verdict: 'passed', reviewMode: 'static',
+      codeEvidence: `quality/${prNumber}/code-review`,
+      permissionsEvidence: `quality/${prNumber}/permissions`,
+      testIntegrityEvidence: `quality/${prNumber}/test-integrity`,
+      ...(spec.forbiddenChanges.length ? {
+        forbiddenChangeEvidence: spec.forbiddenChanges.map((change, index) => ({
+          change, unchanged: true, evidenceRef: `quality/${prNumber}/forbidden-${index}`,
+        })),
+      } : {}),
+    },
+  }, null, 2)
+}
+
+function uniqueEvidenceRefs(refs: readonly (string | undefined)[]): boolean {
+  const seen = new Set<string>()
+  for (const item of refs) {
+    if (!item) continue
+    if (seen.has(item)) return false
+    seen.add(item)
+  }
+  return true
+}
+
+/** Fail closed synchronously at orchestrator_report(state="ready") before Router review begins.
+ * Reuses the exact same CandidateBinding/QaVerdict/QualityVerdict contracts as #stageProducers and joinBarrier. */
+export function validateStageHandoffArtifacts(
+  ticket: Ticket,
+  artifacts: readonly { path: string }[] | undefined,
+  readArtifactJson: (path: string) => unknown,
+  pendingPull?: PendingPullCoordinate,
+): void {
+  if (ticket.completionPolicy?.mode !== 'stage_handoff') return
+  const parsedSpec = AcceptanceSpecSchema.safeParse(ticket.acceptanceSpec)
+  if (!parsedSpec.success) return
+  const spec = parsedSpec.data
+  const tracked = trackedPulls(ticket)
+  const checks: { required: { repoId: string; prNumber: number }; role: 'author' | 'verifier' | 'reviewer' }[] = []
+  for (const required of ticket.completionPolicy.requiredPulls) {
+    const follow = tracked.find(item => samePull(item, required))?.follow
+    const role = (follow && handoffRole(ticket, required, follow))
+      ?? (pendingPull && pendingPull.prNumber === required.prNumber && (!pendingPull.repoId || pendingPull.repoId === required.repoId)
+        ? 'author' : undefined)
+    if (role) checks.push({ required, role })
+  }
+  if (pendingPull && !checks.some(c => c.required.prNumber === pendingPull.prNumber
+    && (!pendingPull.repoId || c.required.repoId === pendingPull.repoId))) {
+    const fallbackRepoId = pendingPull.repoId ?? ticket.joinBarrier?.find(t => t.prNumber === pendingPull.prNumber)?.repoId
+    if (fallbackRepoId) checks.push({ required: { repoId: fallbackRepoId, prNumber: pendingPull.prNumber }, role: 'author' })
+  }
+  if (!checks.length) return
+
+  for (const { required, role } of checks) {
+    const expectedFile = handoffArtifactFiles[role]
+    const barrierTarget = ticket.joinBarrier?.find(item => samePull(item, required))
+    const matches = (artifacts ?? []).filter(item => item.path === expectedFile || item.path.endsWith('/' + expectedFile))
+    if (matches.length === 0) {
+      const skeleton = handoffSkeleton(role, spec, required.repoId, required.prNumber, barrierTarget, pendingPull)
+      throw new Error(`提交阶段交接报告时缺少必需的验证文件 ${expectedFile}，请在 artifacts 中一并提交并按如下预填模板填写：\n${skeleton}`)
+    }
+    if (matches.length > 1) {
+      throw new Error(`提交了多个同名验证文件 ${expectedFile}（${matches.map(item => item.path).join('、')}），每个角色每次只能提交唯一一份。`)
+    }
+    const matched = matches[0]!
+    let raw: unknown
+    try { raw = readArtifactJson(matched.path) }
+    catch (error) {
+      throw new Error(`验证文件 ${matched.path} 读取或解析失败：${error instanceof Error ? error.message : String(error)}。`)
+    }
+    const entries = Array.isArray(raw) ? raw : [raw]
+    const objects: Record<string, unknown>[] = []
+    for (const item of entries) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`验证文件 ${matched.path} 中的每条记录都必须是 JSON 对象。`)
+      }
+      objects.push(item as Record<string, unknown>)
+    }
+    const matchedEntries = objects.filter(item => {
+      const candidateBinding = item.binding && typeof item.binding === 'object' && !Array.isArray(item.binding)
+        ? item.binding as { repoId?: unknown } : undefined
+      return item.prNumber === required.prNumber && candidateBinding?.repoId === required.repoId
+    })
+    if (matchedEntries.length === 0) {
+      throw new Error(`验证文件 ${matched.path} 中缺少匹配 repoId=${required.repoId}、prNumber=${required.prNumber} 的记录。`)
+    }
+    if (matchedEntries.length > 1) {
+      throw new Error(`验证文件 ${matched.path} 中存在多条匹配 repoId=${required.repoId}、prNumber=${required.prNumber} 的重复记录。`)
+    }
+    const entry = matchedEntries[0]!
+    const parsedBinding = CandidateBindingSchema.safeParse(entry.binding)
+    if (!parsedBinding.success) {
+      const details = parsedBinding.error.issues.map(i => `binding.${i.path.join('.') || '<root>'}: ${i.message}`).slice(0, 3).join('；')
+      throw new Error(`验证文件 ${matched.path} 的 binding 必须是精确 6 字段 CandidateBinding（repoId/baseRef/baseSha/headSha/candidateTreeSha/acceptanceSpecDigest）：${details}。`)
+    }
+    const binding = parsedBinding.data
+    if (binding.acceptanceSpecDigest !== spec.acceptanceSpecDigest) {
+      throw new Error(`验证文件 ${matched.path} 的 binding.acceptanceSpecDigest（${binding.acceptanceSpecDigest}）与当前验收要求不一致（${spec.acceptanceSpecDigest}）。`)
+    }
+    if (barrierTarget && binding.baseRef !== barrierTarget.baseRef) {
+      throw new Error(`验证文件 ${matched.path} 的 binding.baseRef 必须为 ${barrierTarget.baseRef}。`)
+    }
+    if (pendingPull && pendingPull.prNumber === required.prNumber && (!pendingPull.repoId || pendingPull.repoId === required.repoId)) {
+      if (pendingPull.headSha && binding.headSha !== pendingPull.headSha)
+        throw new Error(`验证文件 ${matched.path} 的 binding.headSha 必须为当前 PR 提交 ${pendingPull.headSha}。`)
+      if (pendingPull.baseRef && binding.baseRef !== pendingPull.baseRef)
+        throw new Error(`验证文件 ${matched.path} 的 binding.baseRef 必须为 ${pendingPull.baseRef}。`)
+      if (pendingPull.baseSha && binding.baseSha !== pendingPull.baseSha)
+        throw new Error(`验证文件 ${matched.path} 的 binding.baseSha 必须为 ${pendingPull.baseSha}。`)
+    }
+
+    if (role === 'author') {
+      const parsedDev = devHandoffSchema.safeParse(entry)
+      if (!parsedDev.success) {
+        const details = parsedDev.error.issues.map(i => `${i.path.join('.') || '<root>'}: ${i.message}`).slice(0, 3).join('；')
+        throw new Error(`验证文件 ${matched.path} 格式无效（${details}）。`)
+      }
+      if (parsedDev.data.handoff.snapshotSha !== binding.headSha) {
+        throw new Error(`验证文件 ${matched.path} 的 handoff.snapshotSha 必须严格等于 binding.headSha（${binding.headSha}）。`)
+      }
+      if (!verifyAcceptanceCoverage(spec, parsedDev.data.selfTestEvidence)) {
+        throw new Error(`验证文件 ${matched.path} 的 selfTestEvidence 未完整覆盖全部必验项（mandatoryIds）或存在重复 evidenceRef。`)
+      }
+      continue
+    }
+
+    const rawVerdict = entry.verdict
+    if (!rawVerdict || typeof rawVerdict !== 'object' || Array.isArray(rawVerdict)) {
+      throw new Error(`验证文件 ${matched.path} 的顶层 verdict 必须为包含 instanceId、binding 与 verdict("passed"|"failed") 的对象，不能直接写字符串。`)
+    }
+    const expectedOrg = role === 'verifier' ? barrierTarget?.qaInstanceId : barrierTarget?.reviewInstanceId
+    if (expectedOrg && (rawVerdict as { instanceId?: unknown }).instanceId !== expectedOrg) {
+      throw new Error(`验证文件 ${matched.path} 的 verdict.instanceId 必须为当前部门 ${expectedOrg}。`)
+    }
+    if (!isDeepStrictEqual((rawVerdict as { binding?: unknown }).binding, entry.binding)) {
+      throw new Error(`验证文件 ${matched.path} 的 verdict.binding 必须与外层 binding 完全一致。`)
+    }
+
+    if (role === 'verifier') {
+      const parsedQa = QaVerdictSchema.safeParse(rawVerdict)
+      if (!parsedQa.success) {
+        const details = parsedQa.error.issues.map(i => `verdict.${i.path.join('.') || '<root>'}: ${i.message}`).slice(0, 3).join('；')
+        throw new Error(`验证文件 ${matched.path} 的 verdict 结构无效（${details}）。`)
+      }
+      const qa = parsedQa.data
+      if (!qa.corePathEvidence && !qa.userJourneyEvidence) {
+        throw new Error(`验证文件 ${matched.path} 必须至少提供 corePathEvidence 或 userJourneyEvidence 之一。`)
+      }
+      if (!uniqueEvidenceRefs([qa.suiteEvidence, qa.corePathEvidence, qa.userJourneyEvidence,
+        ...qa.evidence.map(item => item.evidenceRef), ...(qa.dynamicEvidence?.map(item => item.evidenceRef) ?? [])])) {
+        throw new Error(`验证文件 ${matched.path} 的 suiteEvidence、corePathEvidence/userJourneyEvidence 与各项 evidenceRef 必须互不重复。`)
+      }
+      if (qa.verdict === 'passed' && qa.dynamicEvidence?.some(item => item.verdict !== 'passed')) {
+        throw new Error(`验证文件 ${matched.path} 为通过（passed）时，verdict.dynamicEvidence 中不能包含未通过项。`)
+      }
+      if (qa.verdict === 'passed' && !verifyAcceptanceCoverage(spec, qa.evidence)) {
+        throw new Error(`验证文件 ${matched.path} 为通过（passed）时，verdict.evidence 必须覆盖全部必验项且 evidenceRef 互不重复。`)
+      }
+      continue
+    }
+
+    const parsedQuality = QualityVerdictSchema.safeParse(rawVerdict)
+    if (!parsedQuality.success) {
+      const details = parsedQuality.error.issues.map(i => `verdict.${i.path.join('.') || '<root>'}: ${i.message}`).slice(0, 3).join('；')
+      throw new Error(`验证文件 ${matched.path} 的 verdict 结构无效（${details}）。`)
+    }
+    const review = parsedQuality.data
+    if (!uniqueEvidenceRefs([review.codeEvidence, review.permissionsEvidence, review.testIntegrityEvidence,
+      ...(review.forbiddenChangeEvidence?.map(item => item.evidenceRef) ?? [])])) {
+      throw new Error(`验证文件 ${matched.path} 的 codeEvidence、permissionsEvidence、testIntegrityEvidence 与 forbiddenChangeEvidence[].evidenceRef 必须互不重复。`)
+    }
+    if (review.verdict === 'passed') {
+      const remainingForbidden = new Set(spec.forbiddenChanges)
+      for (const item of review.forbiddenChangeEvidence ?? []) {
+        if (!remainingForbidden.delete(item.change) || !item.unchanged) {
+          throw new Error(`验证文件 ${matched.path} 为通过（passed）时，verdict.forbiddenChangeEvidence 必须与禁止改动项一一对应且全部为 unchanged: true（${item.change}）。`)
+        }
+      }
+      if (remainingForbidden.size > 0) {
+        throw new Error(`验证文件 ${matched.path} 为通过（passed）时，verdict.forbiddenChangeEvidence 缺少禁止改动项的确认记录：${[...remainingForbidden].join('、')}。`)
+      }
+    }
+  }
 }

@@ -2,6 +2,27 @@
 
 每项记录现象、根因、影响、复现方法、修复、长期防线、负责人、复验版本及结论。优先消除架构根因，其次用类型或状态限制、自动检查、回归测试，最后才补文字提醒。保留修复前反例和修复后结果。仅写规则、只改提示词或仅重试通过不得关闭。
 
+## 2027-01-01 · 阶段验证记录结构、路由工具与质审越界及子部门超时挂死根因修复（PR #86）
+
+- **现象与影响**：PR #84 上线后推进 `m-7045a15f253a`（`JW-082e0f4101ac`），总耗时达 ~70 分钟且测试验收部最终挂死不动：
+  1. 三个叶部门全部在首次交接时被拒：研发部返工 3 轮（耗掉后 8.1 分钟）；质量审核部因写入 `verification/quality-review.json` 被静默跳过而在 `185412` 报 `交付版本与拉取请求不一致，或本部门的验证记录不完整。`；测试验收部因顶层写 `"verdict": "passed"` 且 `binding` 多出 `repository`/`headRef` 在 `184890`/`186000` 连续两次报 `验证部门或候选版本与记录不一致。`。若任务仓库不是 `SuperJarvis` 本身，外部仓库的 Worker 无法反查 `src/`，将 100% 永久卡死。
+  2. 测试验收部 Router 持 `bash` 连续盲查 `hub.sqlite` 与发布产物 99 次，耗尽两轮看门狗预算并报 `TIMEOUT`（`186965`）。
+  3. 质量审核部违背纯静态审查定位，重复执行克隆构建、260 项回归与浏览器测验（15 分钟、127 次工具调用），与测试验收部高度重叠。
+  4. 测试验收部 Router 复核 `TIMEOUT` 耗尽重试且无 `retryAt` 后，[delegation-ingress.ts](src/process-runtime/delegation-ingress.ts) 对 `report.state === 'waiting'` 的工单仍向外汇报 `status: 'running'`，导致上级研发管理部与集团中枢无限干等。
+- **根因**：
+  1. [manager.mjs](jarvis/process-runtime/manager.mjs) `#stageProducers` 强依赖 `verification/(development|qa|quality|demo|completion).json` 与嵌套 `{ prNumber, binding, verdict }` 结构，而 [git-and-testing.md](skills/sj-roles/sj-developer/references/git-and-testing.md)、[e2e-verification.md](skills/sj-roles/sj-qa-verifier/references/e2e-verification.md) 与 [static-diff-audit.md](skills/sj-roles/sj-quality-reviewer/references/static-diff-audit.md) 完全未给出固定路径、嵌套结构与 6 字段约束；同时 [join-barrier.ts](src/core/join-barrier.ts)、[stage.ts](src/core/stage.ts) 与 `#stageProducers` 未透传具体文件名和字段错误。
+  2. [sessions.ts](src/app/sessions.ts) 给域内（scoped）部门 Router 开放了 `bash`/`pwsh`/`job_*` 工具，使 Router 遇到核对报错时绕过退回 Worker 而自行长期盲查。
+  3. 质量审核部参考文档未明文禁止独立构建与全量复测，仅写“默认不运行”。
+  4. `InboundDelegations.snapshot` 未检查 `report.state === 'waiting'` 下已耗尽 `modelFailure` 重试（`!reviewRecovering`）的终态卡死情况。
+- **修复与防线**：
+  - 在三份角色技能参考文档补齐 `verification/{development,qa,quality}.json` 路径、嵌套结构及严格 6 字段 `binding` 规范，并在 [static-diff-audit.md](skills/sj-roles/sj-quality-reviewer/references/static-diff-audit.md) 明确禁止质量审核部自行克隆构建、重跑全量测试或启动浏览器。
+  - **支柱 1（同步提交门禁 + 预填模板）**：在 [stage.ts](src/core/stage.ts) 新增 `validateStageHandoffArtifacts`（复用同一组 `CandidateBindingSchema`、`QaVerdictSchema`、`QualityVerdictSchema` 与 `verifyAcceptanceCoverage`，并保持与 `#stageProducers`/`JoinBarrier` 在重复文件/数组项与 `forbiddenChanges` 校验上的一致性），并接入 [executor.ts](src/app/tools/executor.ts) `orchestrator_report(state: "ready")` 执行边界；缺文件或格式/绑定错误时直接在 Worker 当前轮同步拦截并给出预填真值模板（`repoId`/`prNumber`/`baseRef`/`acceptanceSpecDigest`/`instanceId`），同时放行合法的 `verdict: "failed"` 缺陷报告。
+  - **支柱 2（质量审核硬运行守卫与研发自测收敛）**：按用户确认的分工收敛，在 [sj-developer/SKILL.md](skills/sj-roles/sj-developer/SKILL.md) 与 [git-and-testing.md](skills/sj-roles/sj-developer/references/git-and-testing.md) 明确研发部聚焦改动范围内的定向单元/回归测试及 `typecheck`/`build`，完整仓库套件与真实浏览器端到端验证统一由 `sj-qa-verifier` 执行；在 [native-host.mjs](jarvis/process-runtime/native-host.mjs) 新增并导出按命令位置匹配的 `staticReviewShellGuard`，在 `scope.tools.guard` 中对 `sj-quality-reviewer` 放行只读 `git diff`/`show`/`log` 与文本查看命令（不误伤文件名中含工具名的 `cat`/`git diff`/`grep`），同步拦截 `pnpm`/`npm`/测试器/`git clone|archive|worktree`/浏览器启动，消除三遍重复重构建与重测试。
+  - 在 [join-barrier.ts](src/core/join-barrier.ts) 新增 `handOffIssue`（`canHandOff` 复用）及 Zod 字段级提示，在 [stage.ts](src/core/stage.ts) 与 [manager.mjs](jarvis/process-runtime/manager.mjs) 透传缺失文件名、平铺 `verdict`、错误 `instanceId` 与多余 `binding` 字段名，维持全部 fail-closed 拦截。
+  - 在 [sessions.ts](src/app/sessions.ts) 收紧域内 Router（`request` 与 `router/`）工具集为 `['skill', 'read', 'read_image']`，保留独立 legacy `masterId` 兼容性。
+  - 在 [delegation-ingress.ts](src/process-runtime/delegation-ingress.ts) 对已耗尽 `modelFailure` 重试（`!reviewRecovering && !callbacks.recovering`）的子部门待复核工单向外上浮 `status: 'failed'` 及明确摘要，使上级委派轮询即时感知并触发补派。
+  - 在 [model-surface.spec.ts](tests/model-surface.spec.ts)、[v2-role-skills.spec.ts](tests/v2-role-skills.spec.ts)、[v2-join-barrier.spec.ts](tests/v2-join-barrier.spec.ts)、[stage.spec.ts](tests/stage.spec.ts)、[v2-dynamic-prompts.spec.ts](tests/v2-dynamic-prompts.spec.ts)、[process-delegation.spec.ts](tests/process-delegation.spec.ts)、[native-host.test.mjs](jarvis/process-runtime/native-host.test.mjs) 与 [v2-multiprocess-bootstrap.test.mjs](jarvis/v2-multiprocess-bootstrap.test.mjs) 补齐对应单测、工具守卫测试与真实多进程 IPC 回归验证。
+
 ## 2027-01-01 · 初始单目标委派丢失路由目标导致管理部接单被拒（PR #84）
 
 - **现象与影响**：PR #83 热升级到 `4318` 后重跑 `m-7045a15f253a`（`JW-29ee4d5d8f9b`），`superjarvis-研发管理部` 在执行 `orchestrator_route accept` 时连续三次被拒绝并报 `无法确认这份资料与本次工作的关系。`，导致集团中枢一直卡在 `Waiting for child admission.`。

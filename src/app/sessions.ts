@@ -1448,7 +1448,8 @@ export class Sessions {
       ...(request && { routerRequestSeq: request.routerRequestSeq, routerRequestId: request.requestId,
         routerNativeRequestId: request.nativeRequestId, attribution: request.attribution }),
       ...(stopCandidate && { routerStopCandidate: true }),
-      allowedTools: master ? ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
+      allowedTools: request ? ['skill', 'read', 'read_image']
+        : master ? ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
         : WORK_TOOLS.filter(name => (!ceiling || ceiling.includes(name)) && (!designOnly || designTools.has(name))) }
   }
   private promptContext(id: string, version: PromptVersion, worker?: Ticket, selectedSkills?: readonly string[]): PromptContext {
@@ -1863,7 +1864,9 @@ export class Sessions {
     if (master) {
       // Windows presets inherit pwsh instead of bash; DSH rejects restrictions naming absent tools.
       const parent = scopeParentOf(agent)
-      const allow = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'].filter(name => agent.ctx.tools.get(name, parent))
+      const allow = (agent.id.startsWith('router/')
+        ? ['skill', 'read', 'read_image']
+        : ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']).filter(name => agent.ctx.tools.get(name, parent))
       binding.disposers.push(agent.ctx.tools.restrict({ allow }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
