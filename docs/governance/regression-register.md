@@ -2,6 +2,14 @@
 
 每项记录现象、根因、影响、复现方法、修复、长期防线、负责人、复验版本及结论。优先消除架构根因，其次用类型或状态限制、自动检查、回归测试，最后才补文字提醒。保留修复前反例和修复后结果。仅写规则、只改提示词或仅重试通过不得关闭。
 
+## 2027-01-01 · 过期复核接力队列头阻塞导致后续复核永久卡死根因修复（PR #88）
+
+- **现象与影响**：PR #87 热升级上线 `4318` 后，`unit-mwr8iikx-ckz0f` 已无报错地生成了最新复核 `5e20d1f5afc1`（`seq: 2`），但旧版遗留在 `effect` 表中的已取代复核 `f0f19490c0aa`（`seq: 1`）每 60 秒在 `authorizeRouter` 上抛出 `核对结果已经变化，请重新查看。`，因 `Effects('relay')` 采用 `ordered: true` 按 `ORDER BY seq LIMIT 1` 严格阻塞执行，导致后续所有新复核被永久卡死。
+- **根因**：[sessions.ts](src/app/sessions.ts) 中 `Sessions.relay()` 入队新 `result_review` 时未取消同工单指派上已作废的旧 `review` 及对应重试队列表项；同时 `routerEnvelope()` 仍用 `resultReviews.find(...)` 接收已不是 `.at(-1)`（或已决策/已结束）的历史 `review_id`，使得过期的有序 `relay` 既不会被提前取消，也不会在重试时被安全丢弃。
+- **修复与防线**：
+  - 在 [sessions.ts](src/app/sessions.ts) `Sessions.relay()` 入队 `result_review` 时自动取消同指派上旧 `review.id` 及其关联重试 `relay`；在 `routerEnvelope()` 对已不是当前最新未决策非部门 WAIT 态的 `review`（包括持久化恢复的 `saved.kind === 'review'`）直接返回 `null` 使 `prompt` 幂等跳过，同时严格保留“当前最新未决策 `latestReview` 若仅因短暂传输/上下文变化不匹配仍进入 `authorizeRouter` 抛错重试”的不变式。
+  - 在 [v2-scoped-router.spec.ts](tests/v2-scoped-router.spec.ts) 新增回归测试，验证历史遗留过期 `review` 自动丢弃以放行 `seq: 2`、`sessions.relay()` 主动取消同单旧复核与重试项，以及当前最新复核短暂不匹配仍保持重试。
+
 ## 2027-01-01 · 停止态子部门离线查询补齐 `remote`/`producerLineages` 与 `stalledReview` 对齐（PR #87）
 
 - **现象与影响**：PR #86 热升级上线 `4318` 后，`unit-mwu5afwl-f7seb` 成功上浮 `TIMEOUT` 失败，但 `unit-mwr8iikx-ckz0f` 并行组内已完成审核的 `unit-sj-quality-20261127` 因空闲休眠进入停止态，离线查询其工单结果时在 [manager.mjs](jarvis/process-runtime/manager.mjs) `stoppedResults` 上抛出 `Error: this.delegated.remote is not a function`，导致并行组 `reviewContext` 混入报错，管理部复核通知 `relay:f0f19490c0aa...` 卡在 `核对结果已经变化，请重新查看。` 无法投递。

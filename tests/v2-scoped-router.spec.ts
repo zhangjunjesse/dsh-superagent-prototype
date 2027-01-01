@@ -870,3 +870,89 @@ it('checks the actual workspace reservation, slot preparation and external ledge
     expect(() => applications.assertUnrelated(changed)).not.toThrow()
   } finally { hub.close() }
 })
+
+it('cancels and drops superseded review relays instead of head-of-line blocking newer ordered review relays', async () => {
+  const { runtime, native, submit } = gatewayCandidate()
+  try {
+    await runtime.ready
+    const turn = await submit()
+    await routeOriginal(turn)
+    const app = runtime['original'].runtime
+    const [ticket] = app.store.tickets.list()
+    const assignment = ticket!.assignments[0]!
+    const reviewCard = (reviewId: string, summary: string) => JSON.stringify({
+      kind: 'result_review',
+      ticket_id: ticket!.id,
+      assignment_id: assignment.id,
+      review_id: reviewId,
+      evidence_ref: `ev-${reviewId}`,
+      summary,
+      read: `ticket/${ticket!.id}/review/${reviewId}`,
+    })
+
+    // 1. Persisted superseded seq:1 review relay is dropped cleanly, unblocking seq:2.
+    const oldReview = {
+      id: 'rev-superseded', evidenceRef: 'ev-old', contextRef: 'stale-ctx',
+      summary: 'superseded summary', at: new Date().toISOString(),
+    }
+    const freshReview = {
+      id: 'rev-fresh', evidenceRef: 'ev-fresh',
+      contextRef: app.engine['reviews'].context(ticket!, assignment),
+      summary: 'fresh summary', at: new Date().toISOString(),
+    }
+    app.store.atomic(() => {
+      assignment.resultReviews = [oldReview, freshReview]
+      assignment.report = { state: 'waiting', summary: 'fresh summary', at: freshReview.at }
+      app.store.tickets.save(ticket!)
+      app.effects.enqueue('relay', oldReview.id, { text: reviewCard(oldReview.id, oldReview.summary) })
+      app.effects.enqueue('relay', freshReview.id, { text: reviewCard(freshReview.id, freshReview.summary) })
+    })
+    await vi.waitFor(() => {
+      expect(app.effects.pending('relay', oldReview.id)).toBe(false)
+      expect(native.deliveries.some(item => item.text.includes('rev-fresh'))).toBe(true)
+    }, { timeout: 5000 })
+    expect(native.deliveries.some(item => item.text.includes('rev-superseded'))).toBe(false)
+
+    // 2. Calling sessions.relay() on a newer review immediately cancels queued prior review & retry rows.
+    const settings = app.store.settings()
+    app.store.saveSettings(settings.paused ? settings : { ...settings, paused: true })
+    const revPrior = {
+      id: 'rev-prior', evidenceRef: 'ev-prior', contextRef: 'prior-ctx',
+      summary: 'prior summary', at: new Date().toISOString(),
+      modelFailure: {
+        code: 'PROVIDER' as const, cause: 'TIMEOUT' as const, model: 'test', turn: 1,
+        reportRef: 'ref-1', attempt: 1, routerRequestSeq: 99, at: new Date().toISOString(),
+      },
+    }
+    const revNewest = {
+      id: 'rev-newest', evidenceRef: 'ev-newest', contextRef: 'mismatch-ctx',
+      summary: 'newest summary', at: new Date().toISOString(),
+    }
+    const priorRetryKey = retryRelay(revPrior.id, revPrior.modelFailure.turn, undefined, revPrior.modelFailure.routerRequestSeq)
+    app.store.atomic(() => {
+      assignment.resultReviews = [revPrior, revNewest]
+      assignment.report = { state: 'waiting', summary: 'newest summary', at: revNewest.at }
+      app.store.tickets.save(ticket!)
+      app.effects.enqueue('relay', revPrior.id, { text: reviewCard(revPrior.id, revPrior.summary) })
+      app.effects.enqueue('relay', priorRetryKey, {
+        text: reviewCard(revPrior.id, revPrior.summary),
+        retry: {
+          kind: 'review', id: revPrior.id, turn: 1, ticketId: ticket!.id,
+          assignmentId: assignment.id, routerRequestSeq: 99,
+        },
+      })
+      app.sessions.relay(revNewest.id, reviewCard(revNewest.id, revNewest.summary))
+    })
+    expect(app.effects.pending('relay', revPrior.id)).toBe(false)
+    expect(app.effects.pending('relay', priorRetryKey)).toBe(false)
+    expect(app.effects.pending('relay', revNewest.id)).toBe(true)
+
+    // 3. Current undecided review with transient contextRef mismatch stays retryable (not dropped).
+    app.store.saveSettings({ ...app.store.settings(), paused: false })
+    expect(app.sessions['routerEnvelope'](revNewest.id, reviewCard(revNewest.id, revNewest.summary))).toBeTruthy()
+    await expect(app.sessions.prompt(app.masterId, revNewest.id, reviewCard(revNewest.id, revNewest.summary), 'steer'))
+      .rejects.toThrow('核对结果已经变化，请重新查看。')
+  } finally {
+    await runtime.close()
+  }
+}, 15_000)
