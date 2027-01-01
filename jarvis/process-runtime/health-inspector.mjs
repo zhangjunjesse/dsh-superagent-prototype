@@ -442,7 +442,10 @@ export class HealthInspector {
           if (scope.orgRepoPolicy.orgId !== undefined && scope.orgRepoPolicy.orgId !== orgId) return false;
           chain.push(scope.orgRepoPolicy);
         }
-        return evaluateRepoPermission({ ...scope, orgRepoPolicy: policy, parentChainGrant: chain }).allowed;
+        const permit = Object.hasOwn(scope, 'activeOperationPermit') ? scope.activeOperationPermit : options.revisions;
+        const current = Object.hasOwn(scope, 'current') ? scope.current : options.revisions;
+        return evaluateRepoPermission({ ...scope, current, activeOperationPermit: permit,
+          orgRepoPolicy: policy, parentChainGrant: chain }).allowed;
       }, () => problem, { orgId, repoId: scope?.repoId });
     }
     return output.result();

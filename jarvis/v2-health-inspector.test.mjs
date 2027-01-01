@@ -302,12 +302,40 @@ test('a missing custom skill is rejected on selection while metadata-only edits 
   await checkSkillStages({ ...options, capabilityCatalog, node: config }, ['role-skills']);
 });
 
-test('dispatch distinguishes an unauthorized department from a missing or unverified account for each repository', async t => {
+function readDispatchFixture(t) {
   const repoRegistry = registryFixture(t), workerTools = ['read'];
   const source = { config: { instanceId: 'root', workerTools, delegationTargets: [{ instanceId: 'dev', tools: workerTools }] } };
   const target = { phase: 'running', peer: { closed: false }, config: { instanceId: 'dev', allowedParents: ['root'], workerTools } };
   const request = { targetInstanceId: 'dev', path: ['root'], tools: workerTools };
   const inspector = new HealthInspector({ source, target, request, repoRegistry, nodes: [node(), node('dev', 'root')] });
+  return { inspector, repoRegistry };
+}
+
+test('dispatch uses top-level revisions only for missing per-repository permit fields', async t => {
+  const { inspector } = readDispatchFixture(t);
+  const revisions = { executionEpoch: 1, capabilityRevision: 2, topologyRevision: 3, repoGrantRevision: 4, notPausedOrStopped: true };
+  const scope = { orgId: 'dev', projectId: 'project', repoId: 'web', workRef: 'work', action: 'read',
+    userOriginGrant: 'read-verify', birthRepoGrant: 'read-verify' };
+  const dispatch = (options, overrides) => inspector.checkDispatch({ workRef: 'work', requiresRepository: true,
+    ...options, repoRequests: [{ ...scope, ...overrides }] });
+  assert.equal((await dispatch({ revisions })).ok, true);
+  assert.equal((await dispatch({ revisions }, { current: revisions })).ok, true);
+  assert.equal((await dispatch({ revisions }, { activeOperationPermit: revisions })).ok, true);
+  assert.deepEqual(failures(await dispatch()), ['repo-grant']);
+  assert.deepEqual(failures(await dispatch({ revisions: { ...revisions, notPausedOrStopped: false } })), ['repo-grant']);
+  for (const overrides of [
+    { activeOperationPermit: null }, { activeOperationPermit: undefined }, { current: null },
+    { activeOperationPermit: { ...revisions, executionEpoch: 0 } },
+    { current: { ...revisions, repoGrantRevision: 5 } },
+    { activeOperationPermit: { ...revisions, notPausedOrStopped: false } },
+    { current: { ...revisions, notPausedOrStopped: false } }, { notPausedOrStopped: false },
+  ]) {
+    assert.deepEqual(failures(await dispatch({ revisions }, overrides)), ['repo-grant'], JSON.stringify(overrides));
+  }
+});
+
+test('dispatch distinguishes an unauthorized department from a missing or unverified account for each repository', async t => {
+  const { inspector, repoRegistry } = readDispatchFixture(t);
   const current = { executionEpoch: 1, capabilityRevision: 2, topologyRevision: 3, repoGrantRevision: 4 };
   const scope = { orgId: 'dev', projectId: 'project', repoId: 'web', workRef: 'work', action: 'read', required: true,
     current, activeOperationPermit: { ...current, notPausedOrStopped: true } };
