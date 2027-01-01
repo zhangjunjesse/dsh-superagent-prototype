@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { REWORK_REASONS, UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ResultReviewDecision, type ResultRework, type Ticket }
+import { REWORK_REASONS, UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ResultReviewDecision, type ResultRework, type Ticket, type Trigger }
   from '../../core/index.ts'
 import { pendingStatusRequest } from '../../core/tickets.ts'
 import { AcceptanceSpecInputSchema } from '../../core/acceptance-spec.ts'
@@ -88,7 +88,7 @@ const RouteItemSchema = z.object({
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
-  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
+  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. Required when the trigger has an external human reply channel; optional for internal delegations. Do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
   target_instance_id: z.string().nullish().describe('accept only: a direct child instance from this candidate\'s execution_targets; omit for this instance\'s Worker. Each child applies its own original task admission and inherited permission limits.'),
@@ -112,8 +112,9 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
   target_instance_id: { check: ChildTargetSchema, reads: ['accept'], needs: [] },
 }
+const needsAcknowledgement = (trigger?: Trigger) => !trigger || Boolean(trigger.channel && trigger.human)
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
-function invalid(item: RouteItem): string | undefined {
+function invalid(item: RouteItem, trigger?: Trigger): string | undefined {
   if (item.acceptanceSpec && item.kind !== 'accept') return '只能在新建任务时填写验收要求。'
   if (item.acceptanceSpec && !AcceptanceSpecInputSchema.safeParse(item.acceptanceSpec).success)
     return '请核对验收项、必验编号、禁止修改的内容和交付目标。'
@@ -128,7 +129,9 @@ function invalid(item: RouteItem): string | undefined {
     const value = item[field]
     if (!reads.includes(item.kind)) continue
     if (value === undefined || value === null || field !== 'target_instance_id' && value.trim() === '') {
-      if (needs.includes(item.kind)) return `${item.kind} needs ${field}`
+      if (needs.includes(item.kind) && (field !== 'acknowledgement' || needsAcknowledgement(trigger))) {
+        return `${item.kind} needs ${field}`
+      }
       continue
     }
     const checked = check.safeParse(value)
@@ -221,10 +224,11 @@ function route(host: MainToolsHost, item: RouteItem, commit: ReturnType<typeof r
       if (target && !host.selectTarget) return { refused: 'This application has no delegated execution targets' }
       const decision = host.store.atomic(() => {
         const acceptance = dispatchAcceptance(item.acceptanceSpec, host.store.triggers.get(item.trigger_id)?.dispatch?.acceptanceSpec)
+        const acknowledgement = item.acknowledgement?.trim()
         // The authenticated host adapter derives the complete material
         // contract from the task. Model text never supplies evidence.
         const run = () => host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-          acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note, ...acceptance })
+          ...(acknowledgement ? { acknowledgement } : {}), name: item.worktree_name!, ...note, ...acceptance })
         const accepted = commit(() => host.selectTarget ? host.selectTarget(item.trigger_id, target, run, undefined, inspected) : run(), saved => {
           const ticket = saved.ticketId && host.store.tickets.get(saved.ticketId)
           const first = ticket ? ticket.assignments[0] : undefined
@@ -281,7 +285,7 @@ function routeTool(host: MainToolsHost, sessionId: string): Tool {
       for (const [index, item] of decisions.entries()) {
         signal.throwIfAborted()
         const head = { trigger_id: item.trigger_id, kind: item.kind }
-        const problem = invalid(item)
+        const problem = invalid(item, host.store.triggers.get(item.trigger_id))
         if (problem) { results.push({ ...head, refused: problem }); continue }
         try {
           const prior = !scoped && item.kind === 'stop' ? undefined : decided.get(item.trigger_id)

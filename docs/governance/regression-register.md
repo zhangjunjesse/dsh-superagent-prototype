@@ -1006,3 +1006,11 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 - [健康检查回归](../../jarvis/v2-health-inspector.test.mjs)覆盖缺失、显式空值、版本错配和暂停。[两跳回归](../../jarvis/workspace-hub/slot-mount-and-isolation.test.mjs)用同一原单、真实版本和逐仓请求检查集团到管理部、管理部到研发部两跳。两级分别核对检出提交、允许读取和拒绝推送。两条新增测试在原版均失败，修复后在两个 Node 版本均通过。
 - 本地验证为 L3。另用三个真实业务进程、受控模型和本地 Git 验证两跳及结果返回。在任一跳检查后改变权限版本，接收部门均未创建工单。三份独立复审未发现可复现的新增问题。未部署到 4318，未验证远端 GitHub。
 - 两版类型检查及构建通过。指定六套测试在 Node v24.24.0 通过 274/281，在 v22.23.5 通过 270/281，无跳过。基线复现了全部失败。两版各有 7 项无法监听本机端口。Node 22 未发出测试需要的子进程追踪事件，另有 3 项代理检查失败，且沙箱禁止运行 `/bin/ps`，1 项工作区清理失败。需在允许本机监听与进程查询的环境复验，并单独核对 Node 22 的追踪兼容性。
+
+## 2027-01-01 · 内部组织委派受理强制要求 `acknowledgement` 导致子部门首次派单被拒
+
+- **现象与实单定位**：在线 `4318` 将新任务 `sj-logs-token` 从 `root` 委派至 `unit-mwr8iikx-ckz0f` 时，`unit-mwr8iikx-ckz0f` 路由调用 `orchestrator_route`（`kind: 'accept'`）未传 `acknowledgement`，被 [main.ts](../../src/app/tools/main.ts) 的 `invalid()` 直接拒绝（`refused: "accept needs acknowledgement"`），而 [replies.ts](../../src/core/replies.ts#L43-L45) 的 `acknowledgeAccepted()` 本就不会对无外部人工回复通道（`!trigger.channel || !trigger.human`）的内部委派发送确认回复；且模型看到拒绝后误判“原指令禁止重试”而中止建单。
+- **永久防线**：
+  1. [main.ts](../../src/app/tools/main.ts) 与 `Replies.acknowledgeAccepted` 对齐定义 `needsAcknowledgement(trigger) = !trigger || Boolean(trigger.channel && trigger.human)`：仅当触发源拥有外部人工回复通道时强制要求 `acknowledgement`，内部委派留空或 `null` 时可直接建单且传给 `engine.decide()` 时省略 `acknowledgement`；若内部委派主动填写非空 `acknowledgement`，仍沿用 `AcknowledgementSchema` 字数上限校验。
+  2. 更新 `RouteItemSchema.acknowledgement` 字段描述，明确外部人工通道必填、内部委派可选。
+- **行为回归与验证**：在 [tools.spec.ts](../../tests/tools.spec.ts) 新增行为回归覆盖三类场景：外部人工触发源缺少 `acknowledgement` 仍返回 `accept needs acknowledgement`；真实内部 `delegation` 触发源（`human: false`、无 `channel`）超长 `acknowledgement` 仍被 `AcknowledgementSchema` 拒绝；真实内部 `delegation` 触发源省略 `acknowledgement` 可正常建单且 `outbox` 零入队。执行 `git diff --check && pnpm typecheck && pnpm build`、`pnpm exec vitest run --maxWorkers=2 tests/tools.spec.ts tests/process-delegation.spec.ts tests/v2-scoped-router.spec.ts` 与 `node --test jarvis/plain-language-copy.test.mjs` 验证。

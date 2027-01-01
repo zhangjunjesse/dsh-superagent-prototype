@@ -1,4 +1,7 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { reportRelay, resultRelay } from '../src/app/notices.ts'
 import { routerCanReply } from '../src/app/tools/main.ts'
@@ -7,11 +10,13 @@ import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
+import { createProcessRuntime } from '../src/process-runtime/runtime.ts'
 import { delegatedSummary, localLinks, reviewView } from '../src/process-runtime/delegation-history.ts'
 import { triggerMessage } from '../src/executor/dsh.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { controlledNative } from './fixtures/native-ports.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -641,6 +646,95 @@ it('refuses alone an item that lacks a field its kind needs or breaks a field\'s
   ])
   expect(h.runtime.store.tickets.list()).toEqual([])
 })
+
+it('requires acknowledgement only for triggers with an external human channel while validating optional acknowledgements', async () => {
+  const humanTrigger = feishu('90', '@bot 需要外部回复确认')
+  h.runtime.receive(humanTrigger)
+  await h.runtime.idle()
+  const deniedHuman = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+    { kind: 'accept', trigger_id: humanTrigger.id, title: 'Human request', worktree_name: 'human-ack-check' },
+  ] }) as { results: Record<string, unknown>[] }
+  expect(deniedHuman.results).toEqual([
+    { trigger_id: humanTrigger.id, kind: 'accept', refused: 'accept needs acknowledgement' },
+  ])
+
+  const rootDir = mkdtempSync(join(tmpdir(), 'tools-delegation-ack-'))
+  const workspace = join(rootDir, 'workspace')
+  mkdirSync(workspace)
+  const native = controlledNative()
+  const runtime = createProcessRuntime({
+    instanceId: 'child',
+    organizationName: '研发管理部',
+    brainName: '研发管理负责人',
+    stateDir: join(rootDir, 'state'),
+    workspace,
+    model: { provider: 'fixture', model: 'fixture' },
+    workerTools: ['read'],
+    maxWorkers: 1,
+    allowedParents: ['parent'],
+  }, {
+    async run(request) {
+      await runtime.tool({
+        sessionKey: request.sessionKey,
+        role: request.role,
+        requestId: request.requestId,
+        name: 'delegation_prepare',
+        args: { summary: 'Review delegated requirement.' },
+      })
+      return { status: 'complete', text: 'prepared' }
+    },
+    async cancel() {},
+  }, { native: native.native })
+
+  try {
+    await runtime.delegation({
+      sourceInstanceId: 'parent',
+      request: {
+        targetInstanceId: 'child',
+        delegationId: 'delegation-optional-ack',
+        commandId: 'submit-once',
+        operation: 'submit',
+        parentTicketId: 'parent-ticket',
+        parentAssignmentId: 'parent-assignment',
+        parentDecisionId: 'parent-decision',
+        path: ['parent'],
+        tools: ['read'],
+        text: 'Inspect internal delegation acceptance without external acknowledgement.',
+      },
+    })
+    const turn = await vi.waitFor(() => {
+      const candidate = native.deliveries.find(item => item.text.startsWith('{') && JSON.parse(item.text).kind === 'candidate')
+      if (!candidate) throw new Error('Waiting for delegation candidate')
+      return candidate
+    }, { timeout: 5000 })
+    const triggerId = JSON.parse(turn.text).trigger_id as string
+    const app = runtime['original'].runtime
+    expect(app.store.triggers.get(triggerId)).toMatchObject({ source: 'delegation', human: false })
+    expect(app.store.triggers.get(triggerId)?.channel).toBeUndefined()
+
+    const oversized = await turn.tool('orchestrator_route', { decisions: [
+      { kind: 'accept', trigger_id: triggerId, title: 'Delegated work', worktree_name: 'delegated-work', acknowledgement: words(IM_WORDS + 1) },
+    ] }) as { results: Record<string, unknown>[] }
+    expect(oversized.results).toEqual([
+      { trigger_id: triggerId, kind: 'accept', refused: expect.stringMatching(/^acknowledgement: /) },
+    ])
+    expect(app.store.tickets.list()).toEqual([])
+
+    const accepted = await turn.tool('orchestrator_route', { decisions: [
+      { kind: 'accept', trigger_id: triggerId, title: 'Delegated work', worktree_name: 'delegated-work' },
+    ] }) as { results: Record<string, unknown>[] }
+    expect(accepted.results).toEqual([
+      expect.objectContaining({ trigger_id: triggerId, kind: 'accept', decision: 'accept', ticket: expect.objectContaining({ title: 'Delegated work' }) }),
+    ])
+    expect(app.store.tickets.list()).toHaveLength(1)
+    expect(app.store.receipts.waiting()).toEqual([])
+    expect(app.store.db.prepare('SELECT count(*) AS count FROM outbox').get()).toEqual({ count: 0 })
+    expect(native.errors).toEqual([])
+  } finally {
+    await runtime.close()
+    rmSync(rootDir, { recursive: true, force: true })
+  }
+}, 15_000)
 
 it('reports the exact name constraint before routing and accepts only one corrected ticket', async () => {
   const trigger = feishu('12', '@bot 核验版本')
