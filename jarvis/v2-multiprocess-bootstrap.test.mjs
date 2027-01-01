@@ -63,13 +63,12 @@ async function businessOwner() {
         .projectProfile?.projectId;
     },
     'probe.record': ticket => owner.runtime.store.tickets.save(ticket),
-    'probe.publishDemo': ({ ticket, proof }) => {
+    'probe.publishDemo': ({ ticket, proof, path = 'verification/demo.json' }) => {
       const files = owner.runtime.taskFiles, directory = join(owner.runtime.config.workspace, 'tasks', ticket.id);
       mkdirSync(directory, { recursive: true });
       ticket.execution = { directory };
       owner.runtime.store.tickets.save(ticket);
       mkdirSync(join(directory, 'verification'), { recursive: true });
-      const path = 'verification/demo.json';
       writeFileSync(join(directory, path), JSON.stringify(proof));
       files.register(ticket.id, [{ path }]);
       return process.pid;
@@ -645,7 +644,7 @@ async function publishedPolicy(t, manager, hub, call, daily, source) {
       await assert.rejects(call('observe', { ...query, targets: [{ ...expected[0], ...change }] }), /工作报告或验收要求已经变化/);
     }
     await t.test('late PR discovery accepts both IPC query shapes and rechecks each permission after network reads',
-      sub => publishedObservations(sub, hub, call, { request, author, ticket, query, expected, operations }));
+      sub => publishedObservations(sub, hub, call, { manager, request, author, ticket, query, expected, operations }));
     await t.test('R4-12 resolves original matter tags and the project shared by independently granted mounts',
       () => projectPolicy(manager, daily, gateway, ledger, hub, call, source));
   } finally { ledger.close(); }
@@ -653,7 +652,7 @@ async function publishedPolicy(t, manager, hub, call, daily, source) {
 
 // Only the keychain and GitHub HTTP boundary are offline. Both stage queries
 // pass through the actual child IPC, repository grants, and SQLite owners.
-async function publishedObservations(t, hub, call, { request, author, ticket, query, expected, operations }) {
+async function publishedObservations(t, hub, call, { manager, request, author, ticket, query, expected, operations }) {
   const repository = 'example/code', credentialId = 'acct', accountId = 31, repositoryId = 32;
   const headSha = 'a'.repeat(40), baseSha = 'b'.repeat(40), revision = 'c'.repeat(40), tree = 'd'.repeat(40);
   const repo = { id: repositoryId, full_name: repository };
@@ -703,6 +702,78 @@ async function publishedObservations(t, hub, call, { request, author, ticket, qu
   await call('record', { ...ticket, joinBarrier: expected });
   await assert.rejects(observe(undefined), /工作报告或验收要求已经变化/);
   await assert.rejects(observe([{ ...expected[0], prNumber: 84 }]), /工作报告或验收要求已经变化/);
+
+  await t.test('stageProducers rejects flat verdicts and extra binding keys with file diagnostics while accepting nested qa/quality records', async () => {
+    const devBinding = { repoId, baseRef: 'main', baseSha, headSha, candidateTreeSha: tree, acceptanceSpecDigest: request.acceptanceSpecDigest };
+    const devArtifact = { prNumber: 83, binding: devBinding,
+      selfTestEvidence: [{ criterionId: 'test', verdict: 'passed', evidenceRef: 'dev/test' }] };
+    const qaProducer = { instanceId: 'qa', ticketId: 'qa-stage-ticket', assignmentId: 'qa-stage-run' };
+    const qrProducer = { instanceId: 'quality', ticketId: 'qr-stage-ticket', assignmentId: 'qr-stage-run' };
+    const verifyReview = { id: 'review', at: new Date().toISOString(), contextRef: 'ctx', evidenceRef: 'ev', summary: 'ready', verificationRevision: 1 };
+    const verifyTicket = { ...ticket, joinBarrier: expected, assignments: [{
+      ...ticket.assignments[0], report: { state: 'waiting', summary: 'ready', at: verifyReview.at }, resultReviews: [verifyReview],
+    }] };
+    await call('record', verifyTicket);
+    const devTicket = { id: author.ticketId, decisionId: 'dev-decision', acceptanceSpec: query.acceptanceSpec,
+      origin: { triggerId: 'delegation:dev' }, mandate: { basis: { via: 'delegation',
+        delegation: { parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId,
+          parentDecisionId: query.decisionId, tools: ['read'] } } },
+      assignments: [{ id: author.assignmentId, state: 'ended', acceptanceSpec: query.acceptanceSpec, report: { state: 'ready' } }] };
+    await manager.instance('dev').peer.call('probe.publishDemo', { ticket: devTicket, proof: devArtifact, path: 'verification/development.json' }, 15000);
+    hub.finalizeReportedArtifacts({ ...author, stateDir: manager.instance('dev').config.stateDir, workRef: request.workRef });
+
+    const leafTicket = ({ instanceId, ticketId, assignmentId }, extra = {}) => ({
+      id: ticketId, decisionId: instanceId + '-dec', acceptanceSpec: query.acceptanceSpec,
+      origin: { triggerId: 'delegation:' + instanceId }, mandate: { basis: { via: 'delegation',
+        delegation: { parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId,
+          parentDecisionId: query.decisionId, tools: ['read'] } } },
+      assignments: [{ id: assignmentId, state: 'ended', acceptanceSpec: query.acceptanceSpec, report: { state: 'ready' }, ...extra }],
+    });
+    const publishRole = async (producer, path, proof) => {
+      const peer = manager.instance(producer.instanceId).peer;
+      hub.bindMaterialWork({ ...producer, workRef: request.workRef });
+      await peer.call('probe.publishDemo', { ticket: leafTicket(producer), proof, path }, 15000);
+      hub.finalizeReportedArtifacts({ ...producer, stateDir: manager.instance(producer.instanceId).config.stateDir, workRef: request.workRef });
+    };
+    const stageQuery = { phase: 'verification', ticketId: verifyTicket.id, assignmentId: verifyTicket.assignments[0].id,
+      decisionId: verifyTicket.decisionId, reviewId: verifyReview.id, evidenceRef: verifyReview.evidenceRef,
+      revision: verifyReview.verificationRevision, acceptanceSpec: query.acceptanceSpec, targets: expected,
+      producers: [author, qaProducer, qrProducer] };
+
+    const validQa = { prNumber: 83, binding: devBinding,
+      verdict: { instanceId: 'qa', binding: devBinding, verdict: 'passed', suiteEvidence: 'qa/suite',
+        corePathEvidence: 'qa/core', evidence: [{ criterionId: 'test', verdict: 'passed', evidenceRef: 'qa/test' }] } };
+    const initialQr = { prNumber: 83, binding: devBinding,
+      verdict: { instanceId: 'quality', binding: devBinding, verdict: 'passed', reviewMode: 'static',
+        codeEvidence: 'qr/code-init', permissionsEvidence: 'qr/perm-init', testIntegrityEvidence: 'qr/test-init' } };
+    const validQr = { prNumber: 83, binding: devBinding,
+      verdict: { instanceId: 'quality', binding: devBinding, verdict: 'passed', reviewMode: 'static',
+        codeEvidence: 'qr/code', permissionsEvidence: 'qr/perm', testIntegrityEvidence: 'qr/test' } };
+    await publishRole(qrProducer, 'verification/quality.json', initialQr);
+
+    await publishRole(qaProducer, 'verification/qa.json', { prNumber: 83, binding: devBinding, verdict: 'passed' });
+    await assert.rejects(call('observe', stageQuery), /verification\/qa\.json.*顶层 verdict 必须为包含 instanceId/);
+
+    await publishRole(qaProducer, 'verification/qa.json', { prNumber: 83, binding: { ...devBinding, repository: 'example/code' },
+      verdict: { instanceId: 'qa', binding: { ...devBinding, repository: 'example/code' }, verdict: 'passed', suiteEvidence: 'qa/s',
+        corePathEvidence: 'qa/c', evidence: [{ criterionId: 'test', verdict: 'passed', evidenceRef: 'qa/t' }] } });
+    await assert.rejects(call('observe', stageQuery), /verification\/qa\.json.*存在多余字段：repository/);
+
+    await publishRole(qaProducer, 'verification/qa.json', { prNumber: 83, binding: devBinding,
+      verdict: { instanceId: 'wrong-qa', binding: devBinding, verdict: 'passed', suiteEvidence: 'qa/s',
+        corePathEvidence: 'qa/c', evidence: [{ criterionId: 'test', verdict: 'passed', evidenceRef: 'qa/t' }] } });
+    await assert.rejects(call('observe', stageQuery), /verification\/qa\.json.*verdict\.instanceId 必须为当前部门 qa/);
+
+    await publishRole(qaProducer, 'verification/qa.json', validQa);
+    await publishRole(qrProducer, 'verification/quality.json', { prNumber: 83, binding: devBinding, verdict: 'passed' });
+    await assert.rejects(call('observe', stageQuery), /verification\/quality\.json.*顶层 verdict 必须为包含 instanceId/);
+
+    await publishRole(qrProducer, 'verification/quality.json', validQr);
+    const verified = await call('observe', stageQuery);
+    assert.equal(verified.observation.candidates[0].qa.verdict, 'passed');
+    assert.equal(verified.observation.candidates[0].review.verdict, 'passed');
+    await call('record', { ...ticket, joinBarrier: expected });
+  });
 
   const build = { projectId: projectKey, repoId, baseSha, headSha, environment: 'production',
     files: [{ path: 'main.css', source: files[0].filename, sha256: 'e'.repeat(64) }] };

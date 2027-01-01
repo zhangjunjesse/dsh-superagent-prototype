@@ -1537,3 +1537,53 @@ test('Router job output inspection advertises bounded waits and refuses a long w
   assert.equal((await f.execute('job_output', { wait: true, timeout_ms: 5001 })).isError, true);
   assert.equal((await f.execute('job_output', { wait: false })).isError, false);
 });
+
+test('staticReviewShellGuard blocks builds, test runners, clones and browsers for quality reviewers', { skip: !available }, async t => {
+  const { staticReviewShellGuard } = await import('./native-host.mjs');
+  for (const allowed of [
+    'git diff --name-status HEAD~1 HEAD',
+    'git -C repo show 96eeb1b:jarvis/public/chat.js',
+    'git -C repo show HEAD:src/chrome/helper.ts',
+    'git log -n 5 --oneline',
+    'git rev-parse HEAD && ls -la evidence',
+    'cat verification/development.json | jq .binding',
+    'cat pnpm-lock.yaml',
+    'git diff -- vitest.config.ts',
+    'grep -rn "playwright" tests/',
+  ]) {
+    assert.equal(staticReviewShellGuard(allowed), undefined, allowed);
+  }
+  for (const blocked of [
+    'pnpm build',
+    'pnpm test',
+    'env pnpm test',
+    'npm ci',
+    'pnpm exec vitest run tests/stage.spec.ts',
+    'node --test jarvis/plain-language-copy.test.mjs',
+    'node --no-warnings --test tests/',
+    '/usr/local/bin/node -e "import(\'node:test\')"',
+    'node candidate-run/probe.mjs',
+    'Start-Process -FilePath node -ArgumentList "--test"',
+    'git clone repo isolated',
+    'git clone https://example.com/repo.git',
+    'git -C repo clone https://example.com/repo.git',
+    'git \\\n clone repo',
+    'git -C repo archive --format=tar HEAD | tar -x -C copy',
+    'git archive HEAD',
+    'npx playwright test',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless',
+  ]) {
+    assert.match(staticReviewShellGuard(blocked) ?? '', /仅执行只读静态差异审查/, blocked);
+  }
+
+  const f = await nativeFixture(t, {
+    role: 'worker',
+    local: [],
+    allowedTools: ['bash'],
+    inherited: ['bash'],
+  });
+  f.setPolicy({ skillContext: { roleSkill: 'sj-quality-reviewer', repoRole: 'read-verify' } });
+  await f.ensure();
+  assert.equal((await f.execute('bash', { command: 'pnpm build' })).isError, true);
+  assert.equal((await f.execute('bash', { command: 'git diff --stat' })).isError, false);
+});

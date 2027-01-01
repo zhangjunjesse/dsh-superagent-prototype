@@ -3072,26 +3072,34 @@ export class ProcessManager {
         throw new Error('无法核对这份验证记录的来源和验收要求。');
       // Only structured fields in the producing owner's committed snapshot or
       // its immutable, authorized report bundle count. Never parse free text.
-      const add = (kind, data, ref) => {
+      const add = (kind, data, ref, sourceLabel) => {
         for (const value of Array.isArray(data) ? data : [data]) {
-          if (!value || typeof value !== 'object') throw new Error('验证记录格式不正确。');
+          if (!value || typeof value !== 'object')
+            throw new Error(`验证记录格式不正确（${sourceLabel}）：必须为 JSON 对象或对象数组。`);
           if (kind === 'qa' || kind === 'quality') {
             const verdict = value.verdict;
-            if (verdict?.instanceId !== instanceId || !isDeepStrictEqual(verdict.binding, value.binding))
-              throw new Error('验证部门或候选版本与记录不一致。');
+            if (!verdict || typeof verdict !== 'object' || Array.isArray(verdict))
+              throw new Error(`验证部门或候选版本与记录不一致（${sourceLabel}）：顶层 verdict 必须为包含 instanceId、binding 与 verdict("passed"|"failed") 的对象，不能直接写字符串。`);
+            if (verdict.instanceId !== instanceId)
+              throw new Error(`验证部门或候选版本与记录不一致（${sourceLabel}）：verdict.instanceId 必须为当前部门 ${instanceId}。`);
+            const allowedKeys = ['repoId', 'baseRef', 'baseSha', 'headSha', 'candidateTreeSha', 'acceptanceSpecDigest'];
+            const extraKeys = value.binding && typeof value.binding === 'object' && !Array.isArray(value.binding)
+              ? Object.keys(value.binding).filter(k => !allowedKeys.includes(k)) : [];
+            if (extraKeys.length || !isDeepStrictEqual(verdict.binding, value.binding))
+              throw new Error(`验证部门或候选版本与记录不一致（${sourceLabel}）：binding 与 verdict.binding 必须完全一致且仅含 ${allowedKeys.join('/')} 6 个字段${extraKeys.length ? `（存在多余字段：${extraKeys.join(', ')}）` : ''}。`);
           }
           records.push({ binding, [kind]: { ...value, ...(kind === 'qa' && ref && { reportRef: ref }) } });
         }
       };
       const structured = assignment.stageEvidence ?? assignment.report?.stageEvidence;
       for (const kind of ['development', 'qa', 'quality', 'demo', 'completion'])
-        if (structured?.[kind]) add(kind, structured[kind]);
+        if (structured?.[kind]) add(kind, structured[kind], undefined, `stageEvidence.${kind}`);
       for (const artifact of hub?.verificationOutputs?.(binding) ?? []) {
         const { path, sha256 } = artifact.version;
         const match = /^(?:.*\/)?verification\/(development|qa|quality|demo|completion)\.json$/.exec(path);
         if (!match) continue;
         this.#grantReceiver(hub, owner.binding);
-        add(match[1], this.#readEvidence(owner.binding, artifact), sha256);
+        add(match[1], this.#readEvidence(owner.binding, artifact), sha256, path);
       }
     }
     return records;

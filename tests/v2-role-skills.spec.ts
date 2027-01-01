@@ -51,9 +51,12 @@ describe('packaged roles and project runbooks', () => {
 
   it.each([
     ['sj-coordinator', ['AcceptanceSpec', 'topologyRevision', '高风险', '独立测试部 ∥ 质量审核部', '用户明确确认', '合并', '生产发布']],
-    ['sj-developer', ['branch-write', 'test/', 'git ls-tree', '完整仓库套件', 'HostRepoBroker', 'sj/<workRef>/<alias>', 'PR', '禁止上传', '.git.tar', 'node_modules']],
-    ['sj-qa-verifier', ['read-verify', 'AcceptanceSpec', 'codeCoordinates', 'headSha', 'git rev-parse HEAD', '完整套件', 'E2E', 'corePathEvidence']],
-    ['sj-quality-reviewer', ['read-verify', 'git diff', '安全', '测试', 'npm ci', 'Playwright', 'requestDynamicVerification', '独立测试部']],
+    ['sj-developer', ['branch-write', 'test/', 'git ls-tree', '定向', '回归', 'HostRepoBroker', 'sj/<workRef>/<alias>', 'PR', '禁止上传', '.git.tar', 'node_modules',
+      'verification/development.json', 'selfTestEvidence', 'handoff', 'snapshotSha']],
+    ['sj-qa-verifier', ['read-verify', 'AcceptanceSpec', 'codeCoordinates', 'headSha', 'git rev-parse HEAD', '完整套件', 'E2E', 'corePathEvidence',
+      'verification/qa.json', 'suiteEvidence', 'verdict.instanceId', 'verdict.binding']],
+    ['sj-quality-reviewer', ['read-verify', 'git diff', '安全', '测试', 'npm ci', 'Playwright', 'requestDynamicVerification', '独立测试部',
+      'verification/quality.json', 'codeEvidence', 'permissionsEvidence', 'testIntegrityEvidence', 'verdict.instanceId', 'verdict.binding']],
     ['sj-release-ops', ['release-merge', 'verifiedGateReceipt', '用户', '确认', '回退']],
   ] as const)('preserves the independent responsibilities of %s', (name, expected) => {
     const text = contents(name)

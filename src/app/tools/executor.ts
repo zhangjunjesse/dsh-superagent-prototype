@@ -1,9 +1,12 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
+import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { isDeepStrictEqual } from 'node:util'
 import { latestAssignment, liveTicket, type Assignment, type EngineForExecutor, type Repositories, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { validateWorkerReport } from '../../core/assignments.ts'
 import { PullRegistry, ticketPullIdentity } from '../../core/pull-registry.ts'
+import { validateStageHandoffArtifacts } from '../../core/stage.ts'
 import { WorkerHelpSchema, workerHelpSnapshot, workerHelpPending } from '../../core/worker-help.ts'
 import { DecisionRecordSchema, type DecisionInput } from '../worker-decisions.ts'
 import { IM_WORDS } from '../../infra/text.ts'
@@ -266,6 +269,28 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (host.engine.statusSuperseded(latest)) return skipped
         const refusal = pull && claimPull(github, ticketId, pull, true)
         if (refusal) throw new Error(refusal)
+        if (ready && !args.human_action && host.reportArtifacts && latest.execution?.directory) {
+          const rawExecDir = latest.execution.directory
+          let execDir: string | undefined
+          const pullBase = pull?.base as { ref?: string; sha?: string } | undefined
+          const pendingPull = pull ? {
+            ...(pull.repoId && { repoId: pull.repoId }),
+            prNumber: pull.number,
+            headSha: pull.head.sha,
+            ...(typeof pullBase?.ref === 'string' && { baseRef: pullBase.ref }),
+            ...(typeof pullBase?.sha === 'string' && { baseSha: pullBase.sha }),
+          } : undefined
+          validateStageHandoffArtifacts(latest, artifacts, filePath => {
+            execDir ??= realpathSync(rawExecDir)
+            const target = realpathSync(resolve(execDir, filePath))
+            const rel = relative(execDir, target)
+            if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('文件路径超出工单目录范围。')
+            const stat = statSync(target)
+            if (!stat.isFile()) throw new Error('目标不是普通文件。')
+            if (stat.size > 1024 * 1024) throw new Error('验证文件超过 1 MiB 上限。')
+            return JSON.parse(readFileSync(target, 'utf8'))
+          }, pendingPull)
+        }
         // Running original tests must never hold the SQLite write transaction.
         const research = args.state === 'ready' || artifacts?.length
           ? host.prepareResearch?.(current, artifacts ?? [], args.state === 'ready' && !args.missing_department

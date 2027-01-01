@@ -25,8 +25,9 @@ function configuration(id: string): ProcessRuntimeConfig {
       : { allowedParents: ['parent'] }) }
 }
 type Context = { runtime: ProcessRuntime; call(name: string, args: unknown): Promise<any> }
-function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentWorker?: (request: ProcessRun, context: Context) => Promise<void>; beforeReview?: () => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider;
+function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentWorker?: (request: ProcessRun, context: Context) => Promise<void>; beforeReview?: () => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean | (() => boolean); dropAck?: boolean; materials?: TaskMaterialProvider;
   acceptedReview?: (turn: NativeTurn, native: ReturnType<typeof controlledNative>) => Promise<void>
+  onChildReview?: (turn: NativeTurn, native: ReturnType<typeof controlledNative>) => boolean | Promise<boolean>
   materialGrants?: ProcessHost['materialGrants']; blockedRouter?: (turn: NativeTurn) => Promise<void> } = {}) {
   const configs = { parent: configuration('parent'), child: configuration('child') }
   if (options.holdPreparation) configs.child.deterministicPreparation = false
@@ -86,8 +87,12 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
       if (turn.policy.role === 'orchestrator' && !['candidate', 'result_review'].includes(input.kind) || turn.policy.role === 'worker' && !input.ticket_id && !input.trigger_id) return
       const request = processRunOf({ ...turn, text }, turn.policy); calls.push({ instance: id, request })
       if (turn.policy.role === 'orchestrator') {
+        if (id === 'child' && input.kind === 'result_review' && options.onChildReview && await options.onChildReview(turn, native)) {
+          return
+        }
         if (id === 'parent' && input.kind === 'result_review') {
-          if (options.deferReview) return
+          const deferred = typeof options.deferReview === 'function' ? options.deferReview() : options.deferReview
+          if (deferred) return
           // The host's journal can deliver turn/start after the first prompt has already bound.
           if (options.acceptedReview) native.emit({ kind: 'event', sessionId: turn.sessionId,
             event: { type: 'turn/start', seq: SessionSeq(1), time: Date.now(), data: { turn: 1 } } })
@@ -1243,4 +1248,68 @@ it('emits routerStopCandidate strictly for scoped Router stop candidates via Ses
     expect(policy.attribution?.ticketId).toBe(ticketId)
   }
   expect(held.nativePolicies.child.every(policy => policy.routerStopCandidate === undefined)).toBe(true)
+}, 15000)
+
+it('surfaces child exhausted result_review failure instead of keeping parent waiting forever', async () => {
+  let deferParent = false
+  const reviews: { turn: NativeTurn; native: ReturnType<typeof controlledNative> }[] = []
+  const h = pair({
+    deferReview: () => deferParent,
+    onChildReview: (turn, native) => { reviews.push({ turn, native }); return true },
+  })
+
+  await h.nodes.parent.gatewayRequest({
+    operation: 'submit',
+    input: {
+      operation: 'new',
+      request: { quote: 'Inspect child router exhaustion.', summary: 'Inspect child router exhaustion.' },
+    },
+    origin: {
+      conversationId: 'conv-stalled-review',
+      userMessageId: 'u-stalled-review',
+      text: 'Inspect child router exhaustion.',
+      at: new Date().toISOString(),
+      source: 'user',
+      userContext: {
+        requirements: {
+          matterId: 'stalled-review',
+          scope: '核对子部门复核',
+          requirementsRevision: '1'.repeat(64),
+          acceptanceCriteria: '核对文件',
+          requiredChecks: ['检查记录'],
+          targetMilestone: '方案设计',
+        },
+      },
+    },
+  })
+  await vi.waitFor(() => expect(reviews).toHaveLength(1), { timeout: 5000 })
+  const req = h.transport.find(item => item.operation === 'submit')!
+  const queryEnvelope = { sourceInstanceId: 'parent', request: { ...req, operation: 'query' as const, commandId: key(req.delegationId, 'query'), text: undefined } }
+
+  let nextSeq = 10
+  const emitTimeout = ({ turn, native }: { turn: NativeTurn; native: ReturnType<typeof controlledNative> }) => {
+    const time = Date.now()
+    for (const event of [
+      { type: 'turn/start' as const, seq: SessionSeq(nextSeq++), time, data: { turn: 1 } },
+      { type: 'user/message' as const, seq: SessionSeq(nextSeq++), time, surfaceOp: 'append' as const,
+        data: { id: messageId(turn.requestId), role: 'user' as const, source: { kind: 'dsh-superagent' as const, form: 'relay' as const },
+          content: [{ type: 'text' as const, text: turn.text }] } },
+      { type: 'turn/end' as const, seq: SessionSeq(nextSeq++), time,
+        data: { turn: 1, reason: { kind: 'error' as const, error: { code: 'TIMEOUT' as const, message: 'watchdog expired' } } } },
+    ]) native.emit({ kind: 'event', sessionId: turn.sessionId, event })
+  }
+
+  // First TIMEOUT while still recoverable keeps child delegation status running.
+  emitTimeout(reviews[0]!)
+  await vi.waitFor(() => expect(reviews).toHaveLength(2), { timeout: 5000 })
+  expect((await h.nodes.child.lifecycleDelegation(queryEnvelope)).status).toBe('running')
+
+  // Exhaust second TIMEOUT on scoped Router (retryAt undefined -> reviewRecovering false).
+  deferParent = true
+  emitTimeout(reviews[1]!)
+  await vi.waitFor(async () => {
+    const snap = await h.nodes.child.lifecycleDelegation(queryEnvelope)
+    expect(snap.status).toBe('failed')
+    expect(snap.summary).toContain('子部门任务路由复核失败（TIMEOUT）')
+  }, { timeout: 5000 })
 }, 15000)

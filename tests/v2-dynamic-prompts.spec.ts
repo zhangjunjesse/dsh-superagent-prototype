@@ -935,6 +935,10 @@ it('binds native cards to the admitted work and records one Engine decision afte
     expect(original.sessionId).toBe('router/root/' + workRef + '/e1')
     expect(original.policy).toMatchObject({ role: 'orchestrator', routerRequestSeq: card.routerRequestSeq,
       attribution: { instanceId: 'root', role: 'router', workRef } })
+    expect(original.policy.allowedTools).toEqual(['skill', 'read', 'read_image'])
+    expect(original.policy.allowedTools).not.toContain('bash')
+    expect(original.policy.allowedTools).not.toContain('pwsh')
+    expect(original.policy.allowedTools).not.toContain('job_output')
     expect(card.attribution).toEqual(expect.objectContaining({ instanceId: 'root', workRef }))
     expect(card.workStateBrief.workRef).toBe(workRef)
     expect(original.policy.prompt).not.toContain(original.requestId)
