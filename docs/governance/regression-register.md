@@ -2,6 +2,15 @@
 
 每项记录现象、根因、影响、复现方法、修复、长期防线、负责人、复验版本及结论。优先消除架构根因，其次用类型或状态限制、自动检查、回归测试，最后才补文字提醒。保留修复前反例和修复后结果。仅写规则、只改提示词或仅重试通过不得关闭。
 
+## 2027-01-01 · 初始单目标委派丢失路由目标导致管理部接单被拒（PR #84）
+
+- **现象与影响**：PR #83 热升级到 `4318` 后重跑 `m-7045a15f253a`（`JW-29ee4d5d8f9b`），`superjarvis-研发管理部` 在执行 `orchestrator_route accept` 时连续三次被拒绝并报 `无法确认这份资料与本次工作的关系。`，导致集团中枢一直卡在 `Waiting for child admission.`。
+- **根因**：PR #83 在 [manager.mjs](jarvis/process-runtime/manager.mjs) 的 `ticketPolicy` 中仅读取 `parentAssignment.executionTargets` 与 `parentAssignment.executionTarget` 校验下级接单资格。按 [model.ts](src/core/model.ts) 的领域定义，首轮单目标路由在 `assignments[0]` 上不写 `executionTarget`，而是把选中下级存在父组织数据库 `kv` 表的 `process-delegation:route:<triggerId>` 与 `process-delegation:out:*` 中，导致全部首轮单目标下级接单时 `parentTargets` 为空数组而被误拒。本地旧测试构造父工单时手工填了 `executionTarget` 和 `executionTargets`，未覆盖真实引擎首轮无该字段的路径。
+- **修复与防线**：
+  - 在 [manager.mjs](jarvis/process-runtime/manager.mjs) 新增 `#assignmentTargets(ownerId, ticket, assignment)`，优先读取显式 `executionTargets` / `executionTarget`，仅在首轮无后续任务的触发派工上回读父组织只读库中的 `process-delegation:route:` 与有效 `process-delegation:out:*` 记录，禁止把首轮路由漏传给续办轮次，并在 `ticketPolicy` 与 `#ticketPolicy` 两处统一复用。
+  - 在 [v2-multiprocess-bootstrap.test.mjs](jarvis/v2-multiprocess-bootstrap.test.mjs) 增加真实多进程 IPC 回归测试，覆盖无 `executionTarget` 的首轮路由通过 `route` 与 `out` 放行受委派部门、拦截未委派同级部门，以及续办轮次不继承首轮路由目标。
+- **验证**：Host Node v24.24.0 + 规范 `TMPDIR` 下运行 `git diff --check`、`node --test jarvis/plain-language-copy.test.mjs`、`node --test --test-timeout=90000 jarvis/v2-multiprocess-bootstrap.test.mjs` 全部通过；随后合入 PR #84 并热升级 `4318` 实单重跑验证。
+
 ## 2027-01-01 · 三层组织 pr_ready 协调器闭环、祖先血缘保留与独立核验拉取授权（PR #83）
 
 - **现象与影响**：`JW-df028258c038`（事项 `m-7045a15f253a`，目标「提交待审 PR」）在研发部门打开 PR #82 后，上层三层协调器持续停留在 `PREFLIGHT_BLOCKED` 循环，无法继续交给独立测试部与质量审核部，也无法在验证通过后结束当前工单。

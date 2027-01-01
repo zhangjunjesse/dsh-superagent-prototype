@@ -599,6 +599,42 @@ async function publishedPolicy(t, manager, hub, call, daily, source) {
       hub.repoRegistry.setOrgRepoPolicy({ projectId: projectKey, orgId: 'dept-1', repoAccessRole: 'none' });
     }
     await call('record', ticket);
+    // Initial single-target trigger-bound routes omit executionTarget on assignments[0]
+    // and store the target in parent KV (process-delegation:route:* or process-delegation:out:*).
+    const rootDb = new DatabaseSync(join(manager.instance('root').config.stateDir, 'orchestrator.sqlite'));
+    const routeKey = 'process-delegation:route:' + request.originTriggerId;
+    const outKey = 'process-delegation:out:test-init-route';
+    try {
+      rootDb.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)').run(routeKey, JSON.stringify({ target: 'second' }));
+      assert.deepEqual(await manager.instance('second').peer.call('probe.policy',
+        { ...request, instanceId: 'second', ticketId: 'second-init-ticket', assignmentId: 'second-init-run', decisionId: 'second-init-dec',
+          parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId, parentDecisionId: ticket.decisionId }, 10000),
+        { completionPolicy: { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] } });
+      await assert.rejects(manager.instance('qa').peer.call('probe.policy',
+        { ...request, instanceId: 'qa', ticketId: 'qa-init-unauth', assignmentId: 'qa-init-run', decisionId: 'qa-init-dec',
+          parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId, parentDecisionId: ticket.decisionId }, 10000),
+        /无法确认这份资料与本次工作的关系/);
+      rootDb.prepare('DELETE FROM kv WHERE key = ?').run(routeKey);
+      rootDb.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)').run(outKey, JSON.stringify({
+        request: { parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId, parentDecisionId: ticket.decisionId, targetInstanceId: 'second' },
+        commands: {},
+      }));
+      assert.deepEqual(await manager.instance('second').peer.call('probe.policy',
+        { ...request, instanceId: 'second', ticketId: 'second-init-ticket-2', assignmentId: 'second-init-run-2', decisionId: 'second-init-dec-2',
+          parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: request.assignmentId, parentDecisionId: ticket.decisionId }, 10000),
+        { completionPolicy: { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] } });
+      rootDb.prepare('DELETE FROM kv WHERE key = ?').run(outKey);
+      rootDb.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)').run(routeKey, JSON.stringify({ target: 'second' }));
+      await call('record', { ...ticket, assignments: [ticket.assignments[0], { id: 'cont-run', state: 'running', continuation: { reviewId: 'r1', instructions: 'local' } }] });
+      await assert.rejects(manager.instance('second').peer.call('probe.policy',
+        { ...request, instanceId: 'second', ticketId: 'second-cont-ticket', assignmentId: 'second-cont-run', decisionId: 'second-cont-dec',
+          parentInstanceId: 'root', parentTicketId: request.ticketId, parentAssignmentId: 'cont-run', parentDecisionId: ticket.decisionId }, 10000),
+        /无法确认这份资料与本次工作的关系/);
+    } finally {
+      rootDb.prepare('DELETE FROM kv WHERE key IN (?, ?)').run(routeKey, outKey);
+      rootDb.close();
+      await call('record', ticket);
+    }
     // The original coordinator has no pinned targets yet. Discovery must
     // actually request the published PR, and a missing birth grant must
     // still stop the host before it contacts a remote repository.

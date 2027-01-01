@@ -2171,6 +2171,41 @@ export class ProcessManager {
     } finally { db.close(); }
   }
 
+  #assignmentTargets(ownerId, ticket, assignment) {
+    if (!assignment) return [];
+    if (assignment.executionTargets?.length) return assignment.executionTargets.filter(t => t && t !== 'local');
+    if (assignment.executionTarget) return assignment.executionTarget !== 'local' ? [assignment.executionTarget] : [];
+    if (assignment.continuation || (ticket?.assignments?.length && ticket.assignments[0]?.id !== assignment.id)
+      || !ticket?.origin?.triggerId) return [];
+    const { stateDir } = this.instance(ownerId).config;
+    const dbPath = join(stateDir, 'orchestrator.sqlite');
+    if (!existsSync(dbPath)) return [];
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db.prepare('SELECT value FROM kv WHERE key=?').get('process-delegation:route:' + ticket.origin.triggerId);
+      if (row?.value) {
+        const route = JSON.parse(row.value);
+        if (typeof route === 'string') return route && route !== 'local' ? [route] : [];
+        if (Array.isArray(route?.targets) && route.targets.length)
+          return route.targets.filter(t => typeof t === 'string' && t && t !== 'local');
+        if (typeof route?.target === 'string' && route.target && route.target !== 'local') return [route.target];
+      }
+      const outRows = db.prepare(
+        `SELECT value FROM kv WHERE lower(key) GLOB 'process-delegation:out:*'
+         AND json_extract(value,'$.request.parentTicketId')=? AND json_extract(value,'$.request.parentAssignmentId')=?`
+      ).all(ticket.id, assignment.id);
+      const targets = [];
+      for (const outRow of outRows) {
+        const record = JSON.parse(outRow.value);
+        if (!record.supply && !record.stopped && record.request?.parentDecisionId === ticket.decisionId
+          && typeof record.request?.targetInstanceId === 'string'
+          && record.request.targetInstanceId && record.request.targetInstanceId !== 'local')
+          targets.push(record.request.targetInstanceId);
+      }
+      return [...new Set(targets)];
+    } finally { db.close(); }
+  }
+
   #grantReceiver(hub, binding, writable = false) {
     if (!hub?.issueBoundMaterialGrants || !hub.materialWorkRef(binding)) return;
     const authority = this.#consumerAuthority(hub, { ...binding, receiver: binding.instanceId });
@@ -2277,7 +2312,7 @@ export class ProcessManager {
         try { parentTicket = this.#ownerTicket(parentInstanceId, parentTicketId); } catch { throw denied(); }
         if (parentDecisionId && parentTicket.decisionId !== parentDecisionId) throw denied();
         parentAssignment = parentTicket.assignments.find(a => a.id === parentAssignmentId);
-        const parentTargets = parentAssignment?.executionTargets ?? (parentAssignment?.executionTarget ? [parentAssignment.executionTarget] : []);
+        const parentTargets = this.#assignmentTargets(parentInstanceId, parentTicket, parentAssignment);
         if (!parentAssignment || parentAssignment.state === 'ended' || !parentTargets.includes(instanceId)
           || this.#workForStage(hub, parentTicket, parentInstanceId, parentAssignmentId) !== workRef) throw denied();
       }
@@ -2508,7 +2543,9 @@ export class ProcessManager {
     const cfg = this.instances.get(instanceId)?.config;
     const isCoordOrReleaser = !!cfg && (hasRole(cfg, 'sj-coordinator') || hasRole(cfg, 'sj-release-ops') || (cfg.delegationTargets?.length ?? 0) > 0);
     const assigned = (ticket && latestAssignment(ticket)) ?? parentAssignment;
-    const selected = assigned?.executionTargets ?? (assigned?.executionTarget ? [assigned.executionTarget] : []);
+    const assignedOwner = ticket ? instanceId : scope.parentInstanceId;
+    const assignedTicket = ticket ?? scope.parentTicket;
+    const selected = assignedOwner && assignedTicket && assigned ? this.#assignmentTargets(assignedOwner, assignedTicket, assigned) : [];
     const joinBarrier = [], pullGrants = [];
     const resolvedDecisionId = ticket?.decisionId ?? decisionId;
     for (const { target, repo } of this.#publishedPulls(hub, scope)) {
