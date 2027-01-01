@@ -1,4 +1,5 @@
 import { OperationPermits } from './operation-permits.mjs';
+import { releaseAuthorization, transientRepositoryRead } from './release-sync.mjs';
 import { HealthInspector } from './health-inspector.mjs';
 import { cachedManagementSnapshot } from '../dsh/original-management.mjs';
 import { LaunchLock, StopFences } from './operation-changes.mjs';
@@ -2640,23 +2641,43 @@ export class ProcessManager {
 
   // Only committed owner settings may change the default repository policy.
   // A requested Worker configuration can remain pending for a long time.
-  async syncRepoRegistry() {
-    if (this.closing || this.executionHeld || !this.workspaceRuntime?.syncRepoRegistry) return;
-    const owners = [...this.instances.values()].map(({ config }) => ({
-      instanceId: config.instanceId, stateDir: config.stateDir, parent: config.allowedParents[0],
-      workerTools: [...config.workerTools],
-    }));
-    const hub = this.workspaceRuntime.workspaceHub;
-    const refresh = () => this.workspaceRuntime.syncRepoRegistry(owners);
-    const policySnapshot = () => hub?.repoRegistry && hub.db.prepare(`
-      SELECT projectId,orgId,updatedAt,repoAccessRole,boundRepoIdsJson,protectedBranchesJson,constraintsJson
-      FROM org_repo_policies ORDER BY orgId,projectId`).all();
-    const before = policySnapshot();
-    try { await (hub?.refreshRepositoryOwners ? hub.refreshRepositoryOwners(refresh) : refresh()); }
-    finally {
-      if (this.launchLock && before && hub.db.isOpen && !isDeepStrictEqual(before, policySnapshot()))
-        this.bumpRevision('repoGrantRevision');
-    }
+  syncRepoRegistry(isAuthorized = releaseAuthorization()) {
+    // A deferred attempt must use current owners and the same policy checks.
+    const sync = async () => {
+      if (this.closing || this.executionHeld || !this.workspaceRuntime?.syncRepoRegistry) return;
+      const hub = this.workspaceRuntime.workspaceHub;
+      // Startup will refresh the current owners after the freeze clears.
+      // Don't open the policy tables while that work is still deferred.
+      if (hub && !isAuthorized && this.workspaceRuntime.writeFreezeReason?.()) return;
+      const policySnapshot = () => hub?.repoRegistry && hub.db.prepare(`
+        SELECT projectId,orgId,updatedAt,repoAccessRole,boundRepoIdsJson,protectedBranchesJson,constraintsJson
+        FROM org_repo_policies ORDER BY orgId,projectId`).all();
+      let before, result, started = false;
+      try {
+        const owners = [...this.instances.values()].map(({ config }) => ({
+          instanceId: config.instanceId, stateDir: config.stateDir, parent: config.allowedParents[0],
+          workerTools: [...config.workerTools],
+        }));
+        before = policySnapshot();
+        const refresh = () => {
+          // The runtime can write synchronously before returning its promise.
+          started = true;
+          return this.workspaceRuntime.syncRepoRegistry(owners, isAuthorized, sync);
+        };
+        result = await (hub?.refreshRepositoryOwners ? hub.refreshRepositoryOwners(refresh) : refresh());
+        return result;
+      } catch (error) {
+        if (!isAuthorized || started || !transientRepositoryRead(error)) throw error;
+        return { retryAfterRelease: sync, readError: error };
+      } finally {
+        // A deferred write cannot change the revision. Another read here
+        // could fail and replace the runtime's retry with that exception.
+        if (started && !result?.retryAfterRelease && this.launchLock && before && hub.db.isOpen &&
+            !isDeepStrictEqual(before, policySnapshot()))
+          this.bumpRevision('repoGrantRevision');
+      }
+    };
+    return sync();
   }
 
   async #openRepoService(orgId) {
@@ -3880,8 +3901,15 @@ export class ProcessManager {
       githubReady.resolve();
       item.error = error.message;
       if (item.startup?.state !== 'cancelling') this.finishStartup(item, 'failed');
-      try { await this.stopInstance(item, { preserveDepartmentWaits: true, suspendInFlight: true }); } catch (cleanup) { error.message += `; Cleanup pending: ${cleanup.message}`; }
-      item.phase = 'failed'; this.record(); throw error;
+      let failure = error;
+      try {
+        await this.stopInstance(item, { preserveDepartmentWaits: true, suspendInFlight: true });
+      } catch (cleanup) {
+        // The caller's error identity denotes a cancelled delegation only.
+        failure = new Error(`${error.message}; Cleanup pending: ${cleanup.message}`, { cause: cleanup });
+        if (error.code !== undefined) failure.code = error.code;
+      }
+      item.phase = 'failed'; this.record(); throw failure;
     }
   }
   scheduleBusinessIdle(item) {

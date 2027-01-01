@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { redact, redactText } from '../operation-logs/redact.mjs';
+import { assignmentFilter, redact, redactLogText, sensitiveName } from '../operation-logs/redact.mjs';
 import { vault } from '../vault.mjs';
 import { classifyPluginLogLevel } from './model-discovery.mjs';
 export { isModelListSuccess, classifyPluginLogLevel } from './model-discovery.mjs';
@@ -19,51 +19,36 @@ const mask = '[REDACTED]';
 const file = fileURLToPath(import.meta.url);
 const gh = /(?:gh[pousr]_|github_pat_)[\w.-]+/gi;
 const urlUser = /(\b[a-z][a-z\d+.-]*:\/\/)[^\s/?#"'<>]+@/gi;
-const auth = /\b(?:Basic|Bearer)[ \t]+[^\s"'<>;,}\]]+/gi;
 const botHook = /(https?:\/\/(?:open\.)?(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/)[^\s?&#"']+/gi;
 const urlParam = /([?&#])([^=&\s#"']+)=([^&#\s"'<>]*)/g;
 const sensitiveParam = /^(?:key|api[_-]?key|signature|sig|x-amz-(?:credential|signature)|auth|password|passwd|pwd)$/i;
-const privateName = /(?:(?:feishu|lark)[_.-]?)?(?:app[_.-]?(?:secret|ticket)|encrypt[_.-]?key|verification[_.-]?token|(?:tenant|app|user)[_.-]?access[_.-]?token|token|secret)|dsh-auth-[\w-]+|x-jarvis-csrf|authorization|proxy-authorization|cookie|set-cookie/;
-const privateKey = new RegExp('^(?:' + privateName.source + ')$', 'i');
-const fieldStart = '(\\b(?:' + privateName.source + ')["\']?\\s*[:=]\\s*)';
-const field = new RegExp(fieldStart +
-  /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\[REDACTED\]|[^\s,;&}\]]+)/.source, 'gi');
-const openValue = new RegExp(fieldStart + /("(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)$/.source, 'i');
-const emptyValue = new RegExp(fieldStart + /(?:(?:Basic|Bearer)\s*)?$/.source, 'i');
-
 export function redactServerLog(input) {
-  // Remove terminal escapes before matching secrets split by color codes.
-  // Process embedded stringified JSON as well as plain plugin messages.
-  const plain = stripVTControlCharacters(String(input ?? ''));
-  if (/^\s*[\[{]/.test(plain)) {
-    try {
-      const data = JSON.parse(plain);
-      return JSON.stringify(redact(data), (key, value) => {
-        if (privateKey.test(key)) return '<REDACTED>';
-        return typeof value === 'string' ? scrub(value) : value;
-      });
-    } catch { /* An incomplete JSON fragment can still contain a credential. */ }
-  }
-  return scrub(plain);
+  return redactRecord(input, assignmentFilter({ markPending: true }));
 }
 
-function scrub(plain) {
-  const text = /\\["'](?:[^"\\]{0,128})\\["']\s*:/.test(plain) ? plain.replace(/\\(["'])/g, '$1') : plain;
-  const clean = text
+function redactRecord(input, values) {
+  // Remove terminal escapes before matching secrets split by color codes.
+  const plain = stripVTControlCharacters(String(input ?? ''));
+  if (!values.active && /^\s*[\[{]/.test(plain)) {
+    try {
+      const data = JSON.parse(plain, (_key, value) => typeof value === 'string' ? scrub(value) : value);
+      return JSON.stringify(redact(data), (key, value) => sensitiveName(key) ? '<REDACTED>' : value);
+    } catch { /* An incomplete JSON fragment can still contain a credential. */ }
+  }
+  return scrub(plain, values);
+}
+
+function scrub(plain, values = assignmentFilter({ markPending: true })) {
+  const clean = redactLogText(plain, values)
     .replace(urlUser, '$1' + mask + '@')
     .replace(botHook, '$1' + mask)
     .replace(urlParam, (all, separator, name) => {
       let key = name;
       try { key = decodeURIComponent(name); } catch { /* Keep malformed names for the general filter. */ }
-      return privateKey.test(key) || sensitiveParam.test(key) ? separator + name + '=' + mask : all;
+      return sensitiveName(key) || sensitiveParam.test(key) ? separator + name + '=' + mask : all;
     })
-    .replace(gh, mask)
-    .replace(auth, mask)
-    .replace(field, (_all, prefix, value) => {
-      const quote = /^["']/.test(value) ? value[0] : '';
-      return prefix + quote + mask + quote;
-    });
-  return redactText(clean).replaceAll(mask, '<REDACTED>').replace(/(?:<REDACTED>)+/g, '<REDACTED>')
+    .replace(gh, mask);
+  return clean.replaceAll('[REDACTED AUTHORIZATION]', mask).replaceAll(mask, '<REDACTED>').replace(/(?:<REDACTED>)+/g, '<REDACTED>')
     .replace(/^(dsh web: http:\/\/127\.0\.0\.1:\d{1,5}\/)\?token=<REDACTED>$/gm, '$1');
 }
 
@@ -71,10 +56,11 @@ function scrub(plain) {
 // a secret can span writes separated by an arbitrary delay or a UTF-8 split.
 function records(emit) {
   const decoder = new StringDecoder('utf8');
+  const values = assignmentFilter({ markPending: true });
   // A broken writer must not grow the service heap indefinitely. A value
   // larger than this cannot safely be split into independently redacted rows.
   const limit = 8 * 1024 * 1024;
-  let tail = '', oversized = false, continued = false, quote = '';
+  let tail = '', oversized = false, continued = false;
   function append(value) {
     if (oversized) return;
     if (tail.length + value.length > limit) { tail = ''; oversized = true; }
@@ -85,16 +71,9 @@ function records(emit) {
       oversized = false;
       return emit('<REDACTED> 日志行过长，已隐藏内容以保护凭据。' + ending, '', true);
     }
-    let clean;
-    if (quote) {
-      clean = '<REDACTED>';
-      if (value.replace(/\\./g, '').includes(quote)) quote = '';
-    } else {
-      const open = openValue.exec(value);
-      if (open) quote = open[2][0];
-      clean = continued || open ? '<REDACTED>' : redactServerLog(value);
-    }
-    continued = emptyValue.test(value) || (clean.includes('REDACTED') && /[\\\x60]\s*$/.test(value));
+    const safe = redactRecord(value, values);
+    const clean = continued ? '<REDACTED>' : safe;
+    continued = !values.active && clean.includes('REDACTED') && /[\\\x60]\s*$/.test(value);
     return emit(clean + ending, value, clean !== value);
   }
   function write(chunk, encoding) {

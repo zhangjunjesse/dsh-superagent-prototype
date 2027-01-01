@@ -1,6 +1,9 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { UserError } from '../config.mjs';
+import { releaseAuthorization, withReleaseAuthorization } from '../process-runtime/release-sync.mjs';
+import { redactServerLog as redactTokens } from './server-log-filter.mjs';
 
 // The local launcher uses top-level await. The service is loaded on demand
 // and a test store can be supplied even without the launcher or store files.
@@ -179,14 +182,21 @@ export class SelfUpdateService {
     this.workspaceHub = workspaceHub;
     this.system = system;
     this.startedAt = startedAt ?? new Date(Date.now() - process.uptime() * 1000).toISOString();
+    // Startup checks run before onVerificationReleased registers its callbacks.
+    this.releaseWatch = { superseded: false };
     this.available = false;
     if (!storeApi && (!homePath || !existsSync(join(homePath, 'launch.json')))) return;
     this.store = storeApi ?? defaultStore;
     if (!this.store) throw loadError;
     const paths = this.store.resolveSelfUpdatePaths?.(homePath);
     if (paths?.transactionFile && paths.stateFile) {
-      this.transactionRecord = fileFlag(paths.transactionFile, tx => ({ id: transactionId(tx), phase: tx.phase }));
-      this.resultRecord = fileFlag(paths.stateFile, state => ({ recovery: recoveryRequired(state), txId: state.lastResult?.txId }));
+      this.transactionRecord = fileFlag(paths.transactionFile, tx => ({
+        id: transactionId(tx), phase: tx.phase, action: tx.action, previousTransaction: { id: transactionId(tx.previousTransaction) },
+      }));
+      this.resultRecord = fileFlag(paths.stateFile, state => ({
+        recovery: recoveryRequired(state), txId: state.lastResult?.txId, status: state.lastResult?.status,
+        recoveredTxId: state.recoveredTxId, resultKey: state.lastResult?.resultId ?? state.lastResult?.id,
+      }));
       this.restoreJournalFile = paths.restoreJournalFile;
     }
     this.runningReleaseId = this.store.detectRunningRelease(homePath, packageRoot)?.releaseId;
@@ -216,25 +226,106 @@ export class SelfUpdateService {
       !this.releasePending && !frozenPhases.has(summary.activePhase));
   }
 
-  verificationRecord({ summaryOnly = false } = {}) {
+  supersedeRelease(watch) {
+    watch.superseded = true;
+    // A startup waiting for the freeze to clear must still resume. Only
+    // the deferred repository sync belongs to the superseded transaction.
+    if (this.releaseComplete) {
+      clearTimeout(this.verificationTimer);
+      this.verificationTimer = undefined;
+      this.releaseWatch = undefined;
+    }
+  }
+
+  observeTransaction(tx) {
+    const watch = this.releaseWatch;
+    if (!watch || watch.superseded) return;
+    const id = transactionId(tx);
+    const expected = watch.confirmed ?? watch.origin;
+    // A failed lookup leaves the summary ID pinned. Neither a return to
+    // the original transaction nor a different check can prove that link.
+    if (watch.pendingSummaryId && id !== watch.pendingSummaryId) return this.supersedeRelease(watch);
+    if (expected && id && id !== expected.id) {
+      if (!watch.confirmed && expected.action === 'recover' && id === expected.previousId) return;
+      // recoverInterruptedUpdate starts the host before it publishes the
+      // check. Only a linked check can take over that initial recovery freeze.
+      if (!watch.handover && !watch.confirmed && watch.awaitingRecovery && tx.phase === 'releasing' &&
+          tx.action === 'recover' && transactionId(tx.previousTransaction) === expected.id) {
+        watch.pendingSummaryId = undefined;
+        watch.origin = watch.handover = { id, action: tx.action, previousId: expected.id };
+        return;
+      }
+      return this.supersedeRelease(watch);
+    }
+    if (watch.confirmed) return;
+    watch.origin ??= { id };
+    if (!tx) return;
+    watch.origin.action ??= tx.action;
+    watch.origin.previousId ??= transactionId(tx.previousTransaction);
+    if (frozenPhases.has(tx.phase)) watch.handover = watch.origin;
+  }
+
+  readSummary() {
+    const view = this.store.readSelfUpdateSummary?.(this.homePath, { packageRoot: this.packageRoot });
+    if (view?.transaction) this.observeTransaction(view.transaction);
+    if (view?.activeTxId) {
+      const watch = this.releaseWatch;
+      const expected = watch?.confirmed ?? watch?.origin;
+      if (watch?.awaitingRecovery && !watch.handover && view.activePhase === 'releasing' &&
+          expected && view.activeTxId !== expected.id) {
+        // Record the candidate before the fallible read, including when a
+        // previous read failed and another summary arrived in the meantime.
+        if (watch.pendingSummaryId && watch.pendingSummaryId !== view.activeTxId) {
+          this.supersedeRelease(watch);
+          return view;
+        }
+        watch.pendingSummaryId = view.activeTxId;
+        if (this.transactionRecord) this.observeTransaction(this.transactionRecord());
+        else this.readState();
+      } else {
+        this.observeTransaction({ id: view.activeTxId, phase: view.activePhase });
+      }
+    }
+    return view;
+  }
+
+  verificationRecord(options) {
+    const record = this.readVerificationRecord(options);
+    // A held startup can precede publication of the recovery check for
+    // any inactive phase. An unreadable result holds writes just as well.
+    if (this.releaseWatch && record.recovery && !frozenPhases.has(record.phase))
+      this.releaseWatch.awaitingRecovery = true;
+    return record;
+  }
+
+  readVerificationRecord({ summaryOnly = false } = {}) {
+    let transaction;
     try {
       if (this.transactionRecord) {
-        const tx = this.transactionRecord(), result = this.resultRecord();
+        const tx = this.transactionRecord();
+        this.observeTransaction(tx);
+        transaction = { phase: tx?.phase, id: transactionId(tx), action: tx?.action, previousId: transactionId(tx?.previousTransaction) };
+        const result = this.resultRecord();
         // Dismissing the visible result must never clear a recovery requirement.
-        return { phase: tx?.phase, id: tx?.id, resultId: result?.txId,
+        return { ...transaction,
+          resultId: result?.txId, resultKey: result?.resultKey, resultStatus: result?.status, recoveredTxId: result?.recoveredTxId,
           recovery: !!(result?.recovery || this.restoreJournalFile && statSync(this.restoreJournalFile, { throwIfNoEntry: false })) };
       }
       if (!this.available) return {};
       if (summaryOnly) {
-        const view = this.store.readSelfUpdateSummary?.(this.homePath, { packageRoot: this.packageRoot });
+        const view = this.readSummary();
         if (view?.available && typeof view.needsRecovery === 'boolean')
-          return { phase: view.activePhase, recovery: recoveryRequired(view) };
+          return { phase: view.activePhase, resultStatus: view.lastResult?.status, recovery: recoveryRequired(view) };
       }
       const state = this.readState();
-      return { phase: state.transaction?.phase, id: transactionId(state.transaction), recovery: recoveryRequired(state) };
-    } catch {
-      // Retry on the next admission. An unreadable record cannot prove safety.
-      return { recovery: true };
+      return { phase: state.transaction?.phase, id: transactionId(state.transaction), action: state.transaction?.action,
+        previousId: transactionId(state.transaction?.previousTransaction), recoveredTxId: state.recoveredTxId,
+        resultId: state.lastResult?.txId, resultKey: state.lastResult?.resultId ?? state.lastResult?.id,
+        resultStatus: state.lastResult?.status, recovery: recoveryRequired(state) };
+    } catch (error) {
+      // A result read failure freezes writes but cannot undo a transaction we already saw.
+      console.error('[self-update] 无法读取更新记录。', redactTokens(error?.message ?? error));
+      return { ...transaction, recovery: true, unreadable: true };
     }
   }
 
@@ -252,7 +343,11 @@ export class SelfUpdateService {
   // External callers remain frozen until the watchdog commits the result.
   recordedFreezeReason({ initializing = false } = {}) {
     const record = this.verificationRecord();
+    // Latch a successor even if the original transaction reappears before
+    // the runtime's final authorization check.
+    const authorized = releaseAuthorization(this)?.(record);
     if (record.recovery || this.releaseFailed) return recovery;
+    if (authorized === false) return verifying;
     if (initializing && record.phase === 'releasing') return null;
     return frozenPhases.has(record.phase) ? verifying : null;
   }
@@ -269,45 +364,98 @@ export class SelfUpdateService {
   onVerificationReleased(resume, ready, afterRelease) {
     if (this.closed || this.releasePending || this.releasing) return;
     this.releasePending = true;
-    let sawTransaction = false;
+    const watch = this.releaseWatch;
+    const poll = callback => {
+      if (this.closed) return;
+      this.verificationTimer = setTimeout(callback, 250);
+      this.verificationTimer.unref();
+    };
     const settleRecord = () => {
       let record = this.verificationRecord();
-      if (frozenPhases.has(record.phase)) sawTransaction = true;
       // The worker commits the result before the final transaction write.
       // Let the store reconcile that crash window even without a browser.
-      if (!record.recovery && record.id && record.resultId === record.id && frozenPhases.has(record.phase)) {
+      // A recovery replaces its temporary transaction with the original one.
+      // The result names the original via recoveredTxId, not lastResult.txId.
+      const recovered = record.action === 'recover' && record.phase === 'releasing' &&
+        record.resultStatus === 'recovered' && (record.recoveredTxId == null || record.recoveredTxId === record.previousId);
+      if (!record.recovery && record.id && (record.resultId === record.id || recovered) && frozenPhases.has(record.phase)) {
         this.summary();
         record = this.verificationRecord();
       }
       return record;
     };
-    const notifyReleased = () => {
-      if (this.closed || typeof afterRelease !== 'function') return;
+    let pending = afterRelease, readFailures = 0;
+    const matchesRelease = record => {
+      const { handover, confirmed } = watch;
+      if (!handover) {
+        if (!record.id && !record.phase) return true;
+        if (record.phase === 'failed') return !record.recovery && record.id &&
+          record.resultStatus === 'recovered' && record.recoveredTxId === record.id;
+      }
+      // A successful recovery puts the previous failed transaction back.
+      if (handover?.action === 'recover') return record.resultStatus === 'recovered' &&
+        record.id === handover.previousId && (record.recoveredTxId == null || record.recoveredTxId === record.id);
+      return (handover ?? confirmed).id === record.id && ['completed', 'rolled_back'].includes(record.phase);
+    };
+    // Pin the committed result across preflight retries. A queued or failed
+    // successor may allow ordinary writes but cannot authorize this one.
+    const isAuthorized = (record = this.verificationRecord()) => {
+      if (record.unreadable) return false;
+      if (this.releaseWatch !== watch || this.closed || this.releaseFailed || this.releasePending) return false;
+      if (!isDeepStrictEqual(record, watch.confirmed)) watch.superseded = true;
+      return !watch.superseded;
+    };
+    const warn = error => {
+      const message = '升级后仓库同步失败：' + redactTokens(error?.message ?? error);
+      const logger = this.runtime?.ctx?.logger;
+      if (logger?.warn) logger.warn(message);
+      else console.error('[self-update]', message);
+    };
+    const notifyReleased = async () => {
+      this.verificationTimer = undefined;
+      try { await syncReleased(); }
+      finally { if (!this.verificationTimer) this.releaseWatch = undefined; }
+    };
+    const syncReleased = async () => {
+      if (this.closed || watch.superseded || typeof pending !== 'function') return;
       const record = settleRecord();
-      if (this.releaseFailed || record.recovery || this.needsRecovery()) {
-        this.verificationTimer = undefined;
+      if (watch.superseded) return;
+      if (record.unreadable) return poll(notifyReleased);
+      const { handover, confirmed } = watch;
+      if (this.releaseFailed || record.recovery || (confirmed && !isAuthorized(record))) return;
+      if (frozenPhases.has(record.phase)) {
+        if (handover && handover.id === record.id) poll(notifyReleased);
         return;
       }
-      if (!frozenPhases.has(record.phase) && !this.isWriteFrozen()) {
-        this.verificationTimer = undefined;
-        if (record.phase && !['completed', 'rolled_back'].includes(record.phase)) return;
-        Promise.resolve().then(() => afterRelease()).catch(error => {
-          this.runtime?.ctx?.logger?.warn?.('升级后仓库同步失败：' + (error?.message ?? error));
-        });
+      if (!matchesRelease(record)) return;
+      watch.confirmed ??= record;
+      if (!isAuthorized()) {
+        if (!watch.superseded) poll(notifyReleased);
         return;
       }
-      this.verificationTimer = setTimeout(notifyReleased, 250);
-      this.verificationTimer.unref();
+      try {
+        const result = await withReleaseAuthorization(this, isAuthorized, pending);
+        pending = result?.retryAfterRelease;
+        if (result?.readError) {
+          warn(result.readError);
+          if (++readFailures >= 3) return;
+        }
+      } catch (error) {
+        warn(error);
+        return;
+      }
+      if (!watch.superseded && typeof pending === 'function') poll(notifyReleased);
     };
     const check = () => {
       if (this.closed) return;
       const record = settleRecord();
-      if (record.recovery || sawTransaction && !record.phase ||
+      if (record.recovery || watch.handover && !record.phase ||
           frozenPhases.has(record.phase) && record.phase !== 'releasing') {
-        this.verificationTimer = setTimeout(check, 250);
-        this.verificationTimer.unref();
-        return;
+        return poll(check);
       }
+      // A plain boot may retain a recovered transaction. Pin the full result
+      // before resuming so it cannot adopt another update while starting up.
+      if (!watch.handover) watch.confirmed = record;
       this.verificationTimer = undefined;
       this.releasing = Promise.resolve().then(async () => {
         let released = false;
@@ -319,10 +467,13 @@ export class SelfUpdateService {
           this.releaseComplete = true;
           this.releasePending = false;
           released = true;
-        } catch {
+        } catch (error) {
           this.releaseFailed = true;
+          this.releaseWatch = undefined;
           this.releasePending = false;
-          this.runtime?.ctx?.logger?.warn?.('升级后未能恢复所有任务，已暂停修改数据，请检查服务日志。');
+          const detail = redactTokens(error?.stack ?? error?.message ?? error);
+          console.error('[self-update] release verification failed:', detail);
+          this.runtime?.ctx?.logger?.warn?.('升级后未能恢复所有任务，已暂停修改数据，请检查服务日志。' + detail);
         }
         if (released) notifyReleased();
       });
@@ -333,7 +484,7 @@ export class SelfUpdateService {
   summary() {
     if (!this.available) return { available: false };
     try {
-      const view = this.store.readSelfUpdateSummary(this.homePath, { packageRoot: this.packageRoot });
+      const view = this.readSummary();
       const needsRecovery = this.releaseFailed || recoveryRequired(view) ||
         (this.transactionRecord || typeof view.needsRecovery !== 'boolean') && this.needsRecovery();
       return { ...view, currentReleaseId: this.releaseId(), needsRecovery: !!needsRecovery };
@@ -382,7 +533,9 @@ export class SelfUpdateService {
   }
 
   readState() {
-    return this.store.readSelfUpdateState(this.homePath, { packageRoot: this.packageRoot });
+    const state = this.store.readSelfUpdateState(this.homePath, { packageRoot: this.packageRoot });
+    this.observeTransaction(state.transaction);
+    return state;
   }
 
   async status() {
@@ -571,6 +724,7 @@ export class SelfUpdateService {
   }
 
   close() {
+    this.releaseWatch = undefined;
     this.closed = true;
     clearTimeout(this.verificationTimer);
     this.verificationTimer = undefined;

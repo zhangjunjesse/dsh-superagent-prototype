@@ -351,29 +351,42 @@ export async function verifyService(home, release, started, expectRoot, deps = {
     if (!Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) throw new Error('服务启动后意外退出。');
   };
   let reason, lastBlockerReason, timedOutLast = false, firstHealthyAt, healthySamples = 0, expectsReady = false, soakTimeouts = 0;
-  const owner = readJson(join(home, 'runtime.json'));
+  // Once a launch has an identity, a later sample cannot downgrade it to
+  // a legacy PID-only response, even while runtime.json is being replaced.
+  const runtimeFile = join(home, 'runtime.json');
+  let owner = readJson(runtimeFile);
+  let startedAt = started.startedAt ?? owner?.startedAt;
+  let requiresTime = startedAt != null || owner?.localShutdown === 1;
   do {
     checkPid();
     const { ok, health, transientTimeout } = await get('api/health') ?? {};
-    if (health?.verificationState === 'failed' || health?.needsRecovery === true) {
-      throw new Error('服务未能恢复正常运行，请检查启动日志。');
-    }
-    // Older releases omit this field. Once a managed service reports a
-    // pending handover, only an explicit ready can finish operator recovery.
-    if (managedRecovery && health?.verificationState !== undefined) expectsReady = true;
     reason = '服务没有正常响应';
     let pageTimedOut = false;
-    if (ok && health?.ready === true) {
+    const ready = ok && health?.ready === true;
+    const runtime = readJson(runtimeFile);
+    if (runtime?.pid === pid) {
+      owner ??= runtime;
+      startedAt ??= runtime.startedAt;
+      requiresTime ||= runtime.localShutdown === 1 || startedAt != null;
+    }
+    // A 503 may describe a failed handover. Check its owner just as strictly
+    // as a healthy sample before attributing that failure to this process.
+    if (ready || health?.pid !== undefined || health?.releaseId !== undefined) {
       if (health.releaseId !== release.releaseId && (!release.isLegacyBaseline || health.releaseId != null)) {
         throw new Error('服务报告的版本与所选版本不一致。');
       }
-      const runtime = readJson(join(home, 'runtime.json'));
-      if (health.pid !== pid || (runtime && runtime.pid !== pid) ||
-          (owner && (runtime?.pid !== owner.pid || runtime.startedAt !== owner.startedAt)) ||
-          (started.startedAt && health.startedAt !== started.startedAt) ||
-          (runtime?.localShutdown === 1 && (!runtime.startedAt || health.startedAt !== runtime.startedAt))) {
+      if (health.pid !== pid || (runtime && runtime.pid !== pid) || (owner && (owner.pid !== pid || !runtime)) ||
+          (requiresTime && (!startedAt || health.startedAt !== startedAt || (runtime && runtime.startedAt !== startedAt)))) {
         throw new Error('无法确认正在运行的服务身份。');
       }
+      if (health.verificationState === 'failed' || health.needsRecovery === true) {
+        throw new Error('服务未能恢复正常运行，请检查启动日志。');
+      }
+      // Older releases omit this field. Once a managed service reports a
+      // pending handover, only an explicit ready can finish operator recovery.
+      if (managedRecovery && health.verificationState !== undefined) expectsReady = true;
+    }
+    if (ready) {
       if ((expectsReady || (releasing && health.verificationState !== undefined)) && health.verificationState !== 'ready') {
         reason = '服务还没有恢复正常运行';
       } else {
@@ -442,16 +455,18 @@ export async function verifyService(home, release, started, expectRoot, deps = {
   throw new Error(`验证超时，${finalReason}。`);
 }
 
-async function terminateCandidate(child, ops) {
+export async function terminateCandidate(child, {
+  isPidAlive = defaultIsPidAlive, delay: sleep = delay, candidateGraceMs = 30_000,
+} = {}) {
   // Only the exact ChildProcess handed to us by startService may receive a
   // signal. runtime.json need not exist yet, and may name a different owner.
   if (!child?.pid) return;
-  const alive = () => child.exitCode == null && child.signalCode == null && ops.isPidAlive(child.pid);
-  for (const [signal, grace] of [['SIGTERM', ops.candidateGraceMs], ['SIGKILL', 3000]]) {
+  const alive = () => child.exitCode == null && child.signalCode == null && isPidAlive(child.pid);
+  for (const [signal, grace] of [['SIGTERM', candidateGraceMs], ['SIGKILL', 3000]]) {
     if (!alive()) return;
     try { child.kill(signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     const deadline = Date.now() + grace;
-    while (alive() && Date.now() < deadline) await ops.delay(50);
+    while (alive() && Date.now() < deadline) await sleep(50);
   }
   if (alive()) throw new Error('无法确认新服务已退出，已停止恢复数据。');
 }

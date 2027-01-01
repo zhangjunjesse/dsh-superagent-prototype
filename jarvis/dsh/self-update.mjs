@@ -8,6 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
@@ -24,7 +25,7 @@ export const SELF_UPDATE_DIR_NAME = 'self-update';
 export const UPDATER_PROTECTED_FILES = Object.freeze([
   'jarvis/dsh/dependency-store.mjs', 'jarvis/dsh/server-log-filter.mjs',
   'jarvis/dsh/model-discovery.mjs', 'jarvis/operation-logs/redact.mjs', 'jarvis/vault.mjs',
-  'jarvis/process-runtime/delegation-activity.mjs',
+  'jarvis/process-runtime/delegation-activity.mjs', 'jarvis/process-runtime/release-sync.mjs',
   'jarvis/dsh/self-update.mjs', 'jarvis/dsh/self-update-stage.mjs', 'jarvis/dsh/self-update-worker.mjs',
   'jarvis/dsh/self-update-service.mjs', 'jarvis/dsh/macos-control.mjs', 'jarvis/dsh/launch-local.mjs',
   'jarvis/dsh/setup-local.mjs', 'jarvis/dsh/local-shutdown.mjs', 'scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs',
@@ -488,7 +489,7 @@ function checkRelease(homePath, release) {
   } else {
     localPath(homePath, release.snapshotPath);
     verifySnapshotIntegrity(release.snapshotPath, release.integritySha256);
-    verifyDependencyLease(resolveSelfUpdatePaths(homePath).rootDir, release);
+    return verifyDependencyLease(resolveSelfUpdatePaths(homePath).rootDir, release);
   }
 }
 
@@ -1058,7 +1059,10 @@ export function acquireStorageLocks(homePath, paths = resolveRuntimePaths(homePa
   }
   const signal = new Int32Array(new SharedArrayBuffer(4));
   const owner = new Worker(new URL(import.meta.url), {
-    workerData: { storageLockModule: import.meta.url, stores, signal }, execArgv: [],
+    workerData: { storageLockModule: import.meta.url, stores, signal },
+    // Each lock worker loads SQLite independently and shares the CLI's stderr.
+    execArgv: process.versions.node.startsWith('22.') && process.argv.includes('--json')
+      ? ['--disable-warning=ExperimentalWarning'] : [],
   });
   owner.unref();
   owner.on('error', () => Atomics.store(signal, 0, -1));
@@ -1410,14 +1414,15 @@ function copyHubDatabase(layout, temp, files, release) {
 }
 
 export function createPrecisionBackup(homePath, backupId, {
-  fromReleaseId, paths = resolveRuntimePaths(homePath), isPidAlive, trackedPids,
+  fromReleaseId, paths = resolveRuntimePaths(homePath), isPidAlive, trackedPids, savedWorkspaces = [],
 } = {}) {
   const current = resolveRuntimePaths(homePath);
   if (current.externalHubDir && !paths.externalHubDir) paths = { ...paths, externalHubDir: current.externalHubDir };
   if (!sameRuntimePaths(paths, current) || paths.externalHubDir !== current.externalHubDir)
     throw writerError('备份前数据目录已改变，请重新核对启动配置。');
   const { profile } = paths;
-  const workspaceDirs = workspaceDirectories(paths);
+  const configured = workspaceDirectories(paths);
+  const workspaceDirs = [...new Set([...configured, ...savedWorkspaces])];
   const layout = backupLayout(homePath, paths, workspaceDirs);
   const destination = localPath(homePath, join(SELF_UPDATE_DIR_NAME, 'backups', requireId(backupId)));
   if (stat(destination)) throw problem(409, '这个备份已经存在，请使用新的编号。');
@@ -1450,7 +1455,7 @@ export function createPrecisionBackup(homePath, backupId, {
     release.check();
     const copied = resolveRuntimePaths(homePath, temp);
     if (!sameRuntimePaths(paths, copied) || paths.externalHubDir !== copied.externalHubDir) throw new Error('备份时启动配置已改变。');
-    if (JSON.stringify(workspaceDirs) !== JSON.stringify(workspaceDirectories(paths))) {
+    if (JSON.stringify(configured) !== JSON.stringify(workspaceDirectories(paths))) {
       throw writerError('备份时组织的工作目录已改变，请检查后重新备份。');
     }
     const saved = new Set(files.map(entry => entry.path));
@@ -2292,6 +2297,16 @@ function directories(dir, manifestName, dateField) {
     }).filter(Boolean).sort((a, b) => b.time - a.time || b.id.localeCompare(a.id));
 }
 
+// A failed state rename can leave a verified backup under a pending ID.
+// Protect every unpublished copy until a verified replacement is recorded.
+function pendingRepairBackups(recovery) {
+  const retained = recovery?.retainedRepairBackupIds ?? [];
+  if (!Array.isArray(retained)) throw writerError('恢复记录中的备份编号不正确。');
+  const ids = new Set(retained.map(requireId));
+  if (recovery?.pendingRepairBackupId) ids.add(requireId(recovery.pendingRepairBackupId));
+  return [...ids];
+}
+
 export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBackups = 5 } = {}) {
   if (![keepReleases, keepBackups].every(n => Number.isSafeInteger(n) && n >= 0)) throw problem(400, '保留数量必须是非负整数。');
   return withMetadata(homePath, paths => {
@@ -2310,14 +2325,16 @@ export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBac
     }
     const releases = directories(localPath(homePath, paths.releasesDir), 'release-manifest.json', 'stagedAt');
     // A new backup can already be visible before the worker publishes its ID.
-    const backups = tx?.phase === 'backing_up' ? [] :
+    const backups = tx?.phase === 'backing_up' || (state.recovery?.repairReleaseId && lockHeld(paths.lockFile)) ? [] :
       directories(localPath(homePath, paths.backupsDir), 'backup-manifest.json', 'createdAt');
     const protectedIds = new Set([
       state.currentReleaseId, state.previousReleaseId, state.current?.releaseId, state.previous?.releaseId,
+      state.recovery?.repairReleaseId,
       ...validStaged.map(item => item.releaseId),
     ]);
     if (unsettled && tx) protectedIds.add(tx.targetReleaseId).add(tx.fromReleaseId);
     const protectedBackups = new Set([readJson(paths.restoreJournalFile)?.backupId, state.recovery?.backupId,
+      state.recovery?.repairBackupId, ...pendingRepairBackups(state.recovery),
       state.previous?.backupId, state.current?.backupId, tx?.backupId, tx?.restoreBackupId]);
     for (const target of targets) protectedIds.add(basename(dirname(target)));
     for (const release of releases.slice(0, keepReleases)) protectedIds.add(release.id);
@@ -2345,22 +2362,66 @@ export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBac
   });
 }
 
+function checkedRepairRelease(home, paths, state, from, id) {
+  const repair = state.staged.find(item => item?.releaseId === id);
+  if (!repair) throw problem(404, '找不到已检查的修复版本。');
+  if (!isStagedReleaseActive(repair, from) || repair.stagedFromReleaseId !== from.releaseId ||
+      repair.isLegacyBaseline || repair.snapshotPath !== join(paths.releasesDir, id, 'snapshot')) throw expiredRelease();
+  const { checks } = repair;
+  // Staging may skip the live check before the first organization is saved.
+  // Recheck that condition against the configured root before switching.
+  const compatible = checks?.liveCompatibility === true ||
+    (checks?.liveCompatibility === 'skipped' && !stat(join(resolveRuntimePaths(home).rootDir, 'system-config.json')));
+  // Only a legacy installation can lack an updater to exercise in staging.
+  const required = ['typecheck', 'build', 'plainLanguage', 'packageHealth', 'smoke'];
+  if (!compatible || !required.every(key => checks[key] === true) ||
+      (checks.runningUpdater !== true && !(from.isLegacyBaseline === true && checks.runningUpdater === 'skipped')) ||
+      repair.requiresUpdaterBootstrap ||
+      ![true, 'passed', 'skipped', 'unavailable'].includes(checks.chrome)) {
+    throw problem(409, '修复版本尚未通过全部检查，请重新准备。');
+  }
+  // Only the original release can predate the dependency store. The launcher
+  // reads the adjacent manifest, so verify it against the staged identity too.
+  if (!repair.dependencyKey) throw problem(409, '修复版本缺少依赖记录，请重新准备。');
+  const manifest = readJson(localPath(home, join(dirname(repair.snapshotPath), 'release-manifest.json')));
+  const inconsistent = () => problem(409, '修复版本的清单和已登记的信息不一致，请重新准备。');
+  if (!manifest || manifest.staging || manifest.isLegacyBaseline ||
+      ['releaseId', 'stagedFromReleaseId', 'snapshotPath', 'integritySha256', 'dependencyKey', 'dependencyDigest',
+        'requiresUpdaterBootstrap'].some(key => manifest[key] !== repair[key]) ||
+      !isDeepStrictEqual(manifest.dependencyIdentity, repair.dependencyIdentity) ||
+      !isDeepStrictEqual(manifest.checks, checks)) throw inconsistent();
+  // The lease reader can infer missing fields for older releases. A repair
+  // must explicitly record the full identity verified against the lease.
+  const identity = checkRelease(home, repair);
+  if (!isDeepStrictEqual(identity, repair.dependencyIdentity)) throw inconsistent();
+  return repair;
+}
+
 // Reconcile the two filesystem names and the data before attempting a boot.
 // The old transaction remains as evidence. A committed state rename wins over
 // an interrupted terminal transaction rename, even if the worker has gone.
 export async function recoverInterruptedUpdate(homePath, deps = {}) {
   const home = resolve(homePath);
   const paths = resolveSelfUpdatePaths(home);
-  const { restorableExpectedChildren, verifyService, wantsRoot } = await import('./self-update-worker.mjs');
+  const { restorableExpectedChildren, terminateCandidate, verifyService, wantsRoot } = await import('./self-update-worker.mjs');
   const { inspectState: inspect = inspectState, startService: start = startService,
-    stopService: stop = stopService, isPidAlive = defaultIsPidAlive, keepCurrentData = false } = deps;
+    stopService: stop = stopService, isPidAlive = defaultIsPidAlive, keepCurrentData = false, repairReleaseId,
+    atomicSwitchReleaseLink: switchLinks = atomicSwitchReleaseLink } = deps;
   if (typeof keepCurrentData !== 'boolean') throw problem(400, '恢复参数不正确。');
+  if (repairReleaseId !== undefined) {
+    requireId(repairReleaseId);
+    if (!keepCurrentData) throw problem(400, '使用修复版本时请同时指定 --keep-current-data。');
+  }
   const { tx, state, unlock } = withMetadata(home, files => {
     const tx = reconcile(files);
     if (active(tx)) throw problem(409, '更新程序仍在运行，请等待它退出后再恢复。');
     return { tx, state: loadState(files), unlock: takeLock(files) };
   });
-  let releaseLauncher, recoveryCheck, recovering = false;
+  let releaseLauncher, recoveryCheck, cleanup, recovering = false;
+  const cleanupFailures = [];
+  const noteCleanupFailure = (step, error) => {
+    cleanupFailures.push(new Error(step + redactTokens(error?.message ?? error)));
+  };
   const lockId = randomUUID();
   const assertOwner = () => {
     if (readJson(join(home, 'launcher.lock'))?.lockId !== lockId) throw writerError('启动服务的程序已改变，请重新核对状态。');
@@ -2376,7 +2437,9 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     if (!tx && !state.currentReleaseId && !stat(paths.restoreJournalFile) && !state.needsRecovery) {
       throw problem(409, '没有需要恢复的更新记录。');
     }
-    recovering = true;
+    // A rejected keep-data request (including a repeat after success) must
+    // not turn a confirmed service back into one that requires recovery.
+    recovering = !keepCurrentData;
     const journal = readJson(paths.restoreJournalFile);
     if (stat(paths.restoreJournalFile) && (!journal?.backupId || journal.status !== 'restoring')) {
       throw writerError('恢复记录不完整，请先检查备份。');
@@ -2417,16 +2480,22 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     } else if (undo && !backupId) throw writerError('找不到中断前的数据备份，无法确认恢复。');
     const dataRestored = !!backupId && !journal &&
       (tx?.restoredBackupId === backupId || (prior?.backupId === backupId && prior.dataRestored === true));
+    const txResultCode = tx?.result && (!tx.result.txId || tx.result.txId === tx.id) ? tx.result.code : undefined;
+    const stateCode = tx?.id && state.lastResult?.txId === tx.id ? state.lastResult.code : undefined;
+    // A failed recovery replaces lastResult. Retain the original evidence
+    // only for the same transaction, confirmed release and backup.
+    const failureCode = txResultCode ?? tx?.code ?? stateCode ??
+      (tx?.id && backupId && prior?.backupId === backupId ? prior.failureCode : undefined);
     if (keepCurrentData) {
-      const txResultCode = tx?.result && (!tx.result.txId || tx.result.txId === tx.id) ? tx.result.code : undefined;
-      const stateCode = state.lastResult?.txId && tx?.id && state.lastResult.txId === tx.id ? state.lastResult.code : undefined;
-      const failureCode = txResultCode ?? tx?.code ?? stateCode;
       if (!interrupted || !undo || tx?.action !== 'apply' || failureCode !== 'SELF_UPDATE_NEWER_RECORDS' ||
           stat(paths.restoreJournalFile) || dataRestored) {
         throw problem(409, '仅当更新因备份后存在新记录而暂停且未开始覆盖恢复时，才允许保留当前数据恢复。');
       }
     }
-    let needsRestart = !release.isLegacyBaseline &&
+    const repair = repairReleaseId && checkedRepairRelease(home, paths, state, release, repairReleaseId);
+    const target = repair ?? release;
+    recovering = true;
+    let needsRestart = !!repair || !release.isLegacyBaseline &&
       (state.needsRecovery === true || state.lastResult?.needsRecovery === true ||
         (interrupted && tx.result?.needsRecovery === true));
     let preHealth = null;
@@ -2444,7 +2513,12 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       } catch { /* Fall through to inspectState / verifyService. */ }
       finally { await res?.body?.cancel?.().catch(() => {}); }
     }
+    const retainedRepairBackupIds = pendingRepairBackups(prior).filter(id => stat(localPath(home, join(paths.backupsDir, id))));
     const recovery = { releaseId, txId: tx?.id, backupId, dataRestored, startedAt: now(), trackedPids: prior?.trackedPids ?? [],
+      ...(failureCode === 'SELF_UPDATE_NEWER_RECORDS' && { failureCode }),
+      ...(prior?.repairBackupId && { repairBackupId: prior.repairBackupId }),
+      ...(retainedRepairBackupIds.length && { retainedRepairBackupIds }),
+      ...(repair && { repairReleaseId }),
       workspaceDirs: [...new Set([...(journal?.workspaceDirs ?? []), ...(prior?.workspaceDirs ?? []),
         ...(interrupted && tx.workspaceDirs || [])])] };
     record({ needsRecovery: true, recovery });
@@ -2460,9 +2534,9 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       ...workspaceDirectories(runtimePaths)])];
     record({ recovery });
     const links = [paths.currentLink, packageLink(home, runtimePaths.profile)];
-    const matches = () => links.every(link => stat(link)?.isSymbolicLink() && existsSync(link) &&
-      realpathSync(link) === realpathSync(release.snapshotPath));
-    const split = !matches();
+    const matches = selected => links.every(link => stat(link)?.isSymbolicLink() && existsSync(link) &&
+      realpathSync(link) === realpathSync(selected.snapshotPath));
+    const split = !matches(release);
     let owner;
     try { owner = await inspect(home); }
     catch (error) {
@@ -2482,11 +2556,15 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     const additionalPids = changed ? collectRuntimeWriterPids(home, current, deps) : [];
     if (owner.status === 'running' && !release.isLegacyBaseline && !split && !(backupId && !dataRestored) && !needsRestart
         && Number.isSafeInteger(owner.pid) && owner.pid > 0 && preHealth?.pid === owner.pid
+        && preHealth.releaseId === releaseId && (!owner.startedAt || preHealth.startedAt === owner.startedAt)
         && (preHealth?.verificationState === 'failed' || preHealth?.needsRecovery === true)) {
       needsRestart = true;
     }
     if (owner.status === 'running' && (split || (backupId && !dataRestored) || needsRestart)) {
-      if (!owner.pid || readJson(join(home, 'runtime.json'))?.pid !== owner.pid) throw writerError('无法确认正在运行的服务身份。');
+      const runtime = readJson(join(home, 'runtime.json'));
+      if (!owner.pid || runtime?.pid !== owner.pid || (owner.startedAt && owner.startedAt !== runtime.startedAt)) {
+        throw writerError('无法确认正在运行的服务身份。');
+      }
       trackedPids = mergeRuntimeWriters(trackedPids, collectRuntimeWriterPids(home, runtimePaths, deps));
       recovery.trackedPids = mergeRuntimeWriters(trackedPids, additionalPids);
       record({ recovery });
@@ -2494,6 +2572,46 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       if (!['stopped', 'already-stopped'].includes(stopped?.status)) throw writerError('没有确认服务已退出。');
       owner = { status: 'stopped' };
     }
+    let spawnedChild, spawnedAt, repairSwitch = false;
+    const activate = selected => switchLinks(home, selected.snapshotPath, { profile: runtimePaths.profile });
+    cleanup = async () => {
+      if (!spawnedChild && !repairSwitch) return;
+      if (spawnedChild) {
+        // Pre-shutdown evidence is useful even if the manager rewrites its
+        // records. A read failure must not skip shutdown or the final check.
+        try {
+          recovery.trackedPids = mergeRuntimeWriters(recovery.trackedPids, collectRuntimeWriterPids(home, runtimePaths, deps));
+        } catch (error) { noteCleanupFailure('停止服务前，', error); }
+        try { record({ needsRecovery: true, recovery }); }
+        catch (error) { noteCleanupFailure('无法记录恢复进度。', error); }
+        let runtime;
+        try { runtime = readJson(join(home, 'runtime.json')); }
+        catch (error) { noteCleanupFailure('无法读取服务记录。', error); }
+        const registered = runtime?.pid === spawnedChild.pid;
+        if (registered && spawnedAt && spawnedAt !== runtime.startedAt) {
+          throw writerError('服务进程已改变，无法确认原服务是否已退出。');
+        }
+        if (registered && spawnedChild.exitCode == null && spawnedChild.signalCode == null) {
+          try {
+            const stopped = await stop(home, { graceMs: 30_000, restarting: true });
+            if (!['stopped', 'already-stopped'].includes(stopped?.status)) throw writerError('没有确认服务已退出。');
+          } catch (error) { noteCleanupFailure('未能正常停止服务。', error); }
+        }
+        // A failed launch may not have published runtime.json. Signal only
+        // the child we started, then require independent proof of shutdown.
+        try { await terminateCandidate(spawnedChild, deps); }
+        catch (error) { noteCleanupFailure('未能停止新服务。', error); }
+      }
+      // A different owner may have appeared even if start() never spawned.
+      await waitForRuntimeWriters(home, { ...deps, paths: runtimePaths, trackedPids: recovery.trackedPids,
+        savedWorkspaces: recovery.workspaceDirs, terminateChildren: !!spawnedChild && !!undo });
+      if (repairSwitch && !matches(release)) {
+        assertOwner();
+        checkRelease(home, release);
+        await activate(release);
+        if (!matches(release)) throw writerError('未能切回原版本，请检查安装目录。');
+      }
+    };
     let checkedRestore = false;
     if (owner.status === 'stopped') {
       if (changed) {
@@ -2503,10 +2621,29 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
         savedWorkspaces: recovery.workspaceDirs, terminateChildren: !!undo });
       assertOwner();
       const options = { paths: runtimePaths, isPidAlive, trackedPids, savedWorkspaces: recovery.workspaceDirs };
-      if (split) {
-        const switchRelease = () => atomicSwitchReleaseLink(home, release.snapshotPath, { profile: runtimePaths.profile });
-        if (backupId && !dataRestored && !keepCurrentData) switchWithBackupCheck(home, backupId, options, switchRelease);
-        else switchRelease();
+      if (repair) {
+        // A prune after a crash must retain both copies until the verified
+        // replacement is published in one state rename.
+        const repairBackupId = 'backup-' + randomUUID();
+        record({ recovery: { ...recovery, pendingRepairBackupId: repairBackupId } });
+        await (deps.createPrecisionBackup ?? createPrecisionBackup)(home, repairBackupId, { ...options, fromReleaseId: releaseId });
+        const saved = verifyPrecisionBackup(home, repairBackupId);
+        const hub = runtimePaths.workspaceHubDir ?? runtimePaths.sharedHubDir;
+        if (saved.fromReleaseId !== releaseId || !sameRuntimePaths(saved.runtimePaths, runtimePaths) ||
+            (hub && saved.workspaceHub?.present !== !!stat(join(hub, 'hub.sqlite'))) ||
+            stat(paths.restoreJournalFile)) throw writerError('修复前的备份与当前数据目录不一致。');
+        record({ recovery: { ...recovery, repairBackupId, retainedRepairBackupIds: undefined } });
+        recovery.repairBackupId = repairBackupId;
+        delete recovery.retainedRepairBackupIds;
+        const staged = checkedRepairRelease(home, paths, loadState(paths), release, repairReleaseId);
+        if (staged.integritySha256 !== repair.integritySha256) throw expiredRelease();
+        assertOwner();
+        assertWritersStopped(home, runtimePaths, isPidAlive, trackedPids, recovery.workspaceDirs);
+        repairSwitch = true;
+        await activate(repair);
+      } else if (split) {
+        if (backupId && !dataRestored && !keepCurrentData) await switchWithBackupCheck(home, backupId, options, () => activate(release));
+        else await activate(release);
       }
       if (backupId && !dataRestored && !keepCurrentData) {
         restorePrecisionBackup(home, backupId, options);
@@ -2515,7 +2652,7 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
         record({ recovery });
       }
     }
-    if (!matches() || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) throw writerError('恢复后的版本或数据目录不一致。');
+    if (!matches(target) || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) throw writerError('恢复后的版本或数据目录不一致。');
     if (!checkedRestore) {
       const layout = backupLayout(home, runtimePaths, recovery.workspaceDirs, backup || {});
       checkDatabases(layout, layout.list());
@@ -2528,18 +2665,22 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
         nodePath: deps.nodePath ?? resolveNode24Executable(home), launcherLockId: lockId,
         onSpawn(child) {
           if (!Number.isSafeInteger(child.pid) || child.pid <= 0) throw writerError('无法确认恢复服务的进程编号。');
+          spawnedChild = child;
           recovery.trackedPids = [{ pid: child.pid, role: 'host', instanceId: null, startedAt: null }];
           record({ recovery });
         },
       });
-      if (owner?.status === 'already-running') throw writerError('服务被其他程序启动，请重新检查运行状态。');
-      if (!release.isLegacyBaseline) {
+      if (owner?.status === 'already-running' || spawnedChild && owner?.pid !== spawnedChild.pid) {
+        throw writerError('服务被其他程序启动，请重新检查运行状态。');
+      }
+      if (spawnedChild) spawnedAt = owner.startedAt ?? readJson(join(home, 'runtime.json'))?.startedAt;
+      if (!target.isLegacyBaseline) {
         // The service reads the raw failure flags and cannot resume its held
         // writers while either is set. Freeze external writes with the phase
         // first. The recovery record remains visible until verification wins.
         withMetadata(home, files => {
           recoveryCheck = saveTx(files, { id: randomUUID(), action: 'recover', phase: 'releasing',
-            workerPid: process.pid, targetReleaseId: releaseId, previousTransaction: tx });
+            workerPid: process.pid, targetReleaseId: target.releaseId, previousTransaction: tx });
           const current = loadState(files);
           delete current.needsRecovery;
           if (current.lastResult?.needsRecovery) delete current.lastResult.needsRecovery;
@@ -2551,24 +2692,40 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
       // the temporary failure flag set by this inspection.
       record({ needsRecovery: undefined });
     }
-    await verifyService(home, release, owner, expectRoot, { ...deps, paths: runtimePaths, expectedChildren });
+    await verifyService(home, target, owner, expectRoot, { ...deps, paths: runtimePaths, expectedChildren });
     assertOwner();
-    if (!matches() || stat(paths.restoreJournalFile) || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) {
+    if (!matches(target) || stat(paths.restoreJournalFile) || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) {
       throw writerError('恢复期间版本或数据记录发生变化，请重新核对。');
     }
     const id = randomUUID();
-    const result = { id, resultId: id, status: 'recovered', action: 'recover', activeReleaseId: releaseId,
-      restoredReleaseId: releaseId, backupId, ...(keepCurrentData && { keptCurrentData: true }),
+    const result = { id, resultId: id, status: 'recovered', action: 'recover', activeReleaseId: target.releaseId,
+      restoredReleaseId: releaseId, ...(repair && { repairedReleaseId: repairReleaseId }),
+      backupId: repair ? recovery.repairBackupId : backupId, ...(keepCurrentData && { keptCurrentData: true }),
       needsRecovery: false, finishedAt: now(), dismissed: false };
     clearDrainProbe(home);
-    record({ currentReleaseId: releaseId, current: release, recoveredTxId: tx?.id, needsRecovery: false,
+    const confirmed = repair ? { ...repair, appliedAt: result.finishedAt } : release;
+    record({ currentReleaseId: target.releaseId, current: confirmed, recoveredTxId: tx?.id, needsRecovery: false,
+      ...(repair && { previousReleaseId: releaseId, previous: { ...release, backupId: result.backupId }, staged: [],
+        history: [...state.history, { ...confirmed, ...result }] }),
       recovery: null, lastResult: result });
     return result;
   } catch (error) {
+    try { await cleanup?.(); }
+    catch (failure) { noteCleanupFailure('恢复清理未完成。', failure); }
+    // Scrub each diagnostic in isolation. Re-parsing the joined message as
+    // one header could remove a subsequent stop or rollback failure.
+    let message = redactTokens(error?.message ?? error);
+    if (cleanupFailures.length) {
+      const cause = new Error(message);
+      if (error?.stack) cause.stack = redactTokens(error.stack);
+      const failures = [cause, ...cleanupFailures];
+      message = failures.map(failure => failure.message).join(' ');
+      error = new AggregateError(failures, message, { cause });
+    }
     if (recovering) {
       const id = randomUUID();
       record({ needsRecovery: true, lastResult: { id, resultId: id, status: 'failed', action: 'recover', failedPhase: 'recovering',
-        activeReleaseId: null, needsRecovery: true, error: redactTokens(error.message), finishedAt: now(), dismissed: false } });
+        activeReleaseId: null, needsRecovery: true, error: message, finishedAt: now(), dismissed: false } });
     }
     throw error;
   } finally {
