@@ -2273,7 +2273,12 @@ export class OriginalProcess {
   /** Called by the existing process reconciliation owner; there is no additional background task or service. */
   async reconcileDepartments(): Promise<void> {
     if (!this.departments.active().length || !this.delegationReady()) return
-    await this.refreshDelegationCatalog()
+    try { await this.refreshDelegationCatalog() }
+    catch (error) {
+      if (this.draining || this.closing || this.runtime.lifetime.aborted) return
+      throw error
+    }
+    if (!this.delegationReady()) return
     this.departments.reconcile(ticket => this.departmentTargets(ticket))
   }
   close(): Promise<void> { return this.closing ??= this.shutdown() }

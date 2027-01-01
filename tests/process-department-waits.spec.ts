@@ -3,12 +3,14 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { messageId } from '../src/app/delivery.ts'
 import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
-import type { Capability } from '../src/process-runtime/delegation-contract.ts'
+import type { Capability, DelegationCatalog } from '../src/process-runtime/delegation-contract.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
 
 async function afterDecision(native: ReturnType<typeof controlledNative>, turn: NativeTurn) {
@@ -34,7 +36,7 @@ function configuration(id: string): ProcessRuntimeConfig {
 const requirement = { responsibility: 'Independently measure and certify the repaired marker', required_tools: ['read', 'write'],
   instructions: 'Measure the repaired marker. Retain its exact version and record the observed validation result.' }
 
-it('holds the original newly accepted task once without launching a local Worker or occupying the user conversation', async () => {
+async function waitingOrganization() {
   let node: ProcessRuntime, route: unknown, workers = 0
   const native = controlledNative(async turn => {
     if (turn.policy.role === 'worker') { workers++; return }
@@ -61,6 +63,11 @@ it('holds the original newly accepted task once without launching a local Worker
   expect(ticket.assignments[0]?.resultReviews).toHaveLength(1)
   expect(ticket.assignments[0]?.resultReviews?.[0]?.decision).toBeUndefined()
   expect(workers).toBe(0)
+  return { node, native, host }
+}
+
+it('holds the original newly accepted task once without launching a local Worker or occupying the user conversation', async () => {
+  const { node, native } = await waitingOrganization()
   await vi.waitFor(async () => expect((await node.feedback()).items.filter(event => event.kind === 'message')).toHaveLength(1), { timeout: 3000 })
   const waiting = (await node.feedback()).items.filter(event => event.kind === 'message')
   expect(waiting).toHaveLength(1)
@@ -72,6 +79,67 @@ it('holds the original newly accepted task once without launching a local Worker
   expect((await node.feedback()).items.filter(event => event.kind === 'message')).toHaveLength(1)
   expect(native.errors).toEqual([])
 }, 10000)
+
+async function waitingWithCatalog() {
+  const { node, native, host } = await waitingOrganization()
+  const poll = () => node.gatewayRequest({ operation: 'query', input: { operation: 'search' } })
+  await poll() // Commit the initial empty readiness cycle and finish any earlier tick.
+  const { departmentWaits } = await node.state({ readOnly: true })
+  expect(departmentWaits).toHaveLength(1)
+  const readiness = () => {
+    const db = new DatabaseSync(join(node.config.stateDir, 'orchestrator.sqlite'), { readOnly: true })
+    try {
+      const row = db.prepare('SELECT value FROM kv WHERE key = ?').get('process-department:readiness:' + departmentWaits[0]!.id)
+      return JSON.parse(String(row?.value))
+    } finally { db.close() }
+  }
+  return { node, native, host, poll, departmentWaits, readiness }
+}
+
+it.each(['rejected', 'ready'])('preserves the active wait on shutdown with a late %s catalog response', async outcome => {
+  const { node, native, host, poll, departmentWaits, readiness } = await waitingWithCatalog()
+  const config = structuredClone(node.config), restartHost = { ...host }
+  const before = readiness()
+  expect(before.targets).toEqual([])
+  const started = Promise.withResolvers<void>(), response = Promise.withResolvers<DelegationCatalog>()
+  host.delegationCatalog = () => { started.resolve(); return response.promise }
+  const polling = poll()
+  await started.promise
+  const closing = node.close({ preserveDepartmentWaits: true, suspendInFlight: true })
+  const results = Promise.allSettled([closing, polling])
+  await setImmediate() // Allow shutdown to reach the pending tick while the RPC is still blocked.
+  if (outcome === 'rejected') response.reject(new Error('Delegation source generation is no longer active'))
+  else response.resolve({ targets: [{ instanceId: 'certifier', organizationName: 'Certification',
+    description: requirement.responsibility, tools: ['read', 'write'] }], readyInstanceIds: ['certifier'] })
+  expect(await results).toMatchObject([{ status: 'fulfilled' }, { status: 'fulfilled' }])
+  // A new offer changes the readiness cycle even if the original wait row survives.
+  expect(readiness()).toEqual(before)
+  expect(native.errors).toEqual([])
+  const reopened = createProcessRuntime(config, restartHost, { native: controlledNative().native })
+  owners.push(reopened)
+  expect((await reopened.state({ readOnly: true })).departmentWaits).toEqual(departmentWaits)
+}, 10000)
+
+it('propagates catalog errors outside shutdown', async () => {
+  const { host, poll } = await waitingWithCatalog()
+  const error = new Error('Delegation source generation is no longer active')
+  host.delegationCatalog = async () => { throw error }
+  await expect(poll()).rejects.toBe(error)
+})
+
+it('finishes shutdown even when an earlier part of the in-flight tick rejects', async () => {
+  const { node, poll } = await waitingWithCatalog()
+  const started = Promise.withResolvers<void>(), pending = Promise.withResolvers<void>()
+  vi.spyOn(node['delegated'], 'tick').mockImplementationOnce(() => { started.resolve(); return pending.promise })
+  const polling = poll()
+  await started.promise
+  const closing = node.close({ preserveDepartmentWaits: true, suspendInFlight: true })
+  const results = Promise.allSettled([closing, polling])
+  await setImmediate()
+  const error = new Error('Delegation polling failed')
+  pending.reject(error)
+  expect(await results).toMatchObject([{ status: 'fulfilled' }, { status: 'rejected', reason: error }])
+})
 
 it('retains a department refusal when the owner reorders its grants, and rechecks a genuine reduction', async () => {
   const config = configuration('manager'), notices: string[] = []
