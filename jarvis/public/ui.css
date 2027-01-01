@@ -684,6 +684,94 @@ svg { display:block; }
 :is(.chat-quote,.chat-details-body) > :last-child { margin-bottom:0; }
 .chat-hr { border:0; border-top:1px solid var(--line); margin:14px 0; }
 
+.chat-thinking {
+  margin:0 0 10px;
+  border:1px solid var(--line);
+  border-radius:10px;
+  background:var(--surface-subtle,#f8fafc);
+  color:var(--text-secondary);
+}
+.chat-thinking[data-thinking-state="streaming"] {
+  border-color:var(--primary-border,#bfdbfe);
+  background:color-mix(in srgb,var(--primary-soft,#eff6ff) 42%,var(--panel,#fff));
+}
+.chat-thinking-summary {
+  position:relative;
+  display:flex;
+  align-items:center;
+  gap:8px;
+  list-style:none;
+  cursor:pointer;
+  padding:8px 12px 8px 30px;
+  font-size:13px;
+  font-weight:550;
+  line-height:1.45;
+  color:var(--text-secondary);
+  border-radius:inherit;
+  user-select:none;
+}
+.chat-thinking-summary::-webkit-details-marker { display:none; }
+.chat-thinking-summary:hover { color:var(--primary); }
+.chat-thinking-summary:focus-visible { outline:2px solid var(--primary); outline-offset:-2px; }
+.chat-thinking-summary::before {
+  content:"";
+  position:absolute;
+  top:50%;
+  left:12px;
+  width:6px;
+  height:6px;
+  margin-top:-3px;
+  border:solid currentColor;
+  border-width:0 1.5px 1.5px 0;
+  transform:rotate(-45deg);
+  transition:transform 160ms ease;
+}
+.chat-thinking[open] > .chat-thinking-summary::before {
+  transform:rotate(45deg);
+  margin-top:-4px;
+}
+.chat-thinking-dot {
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  background:var(--primary);
+  flex:none;
+  animation:thinking-pulse 1.4s ease-in-out infinite;
+}
+.chat-thinking:not([data-thinking-state="streaming"]) .chat-thinking-dot {
+  display:none;
+}
+.chat-thinking-hint {
+  margin-left:auto;
+  font-size:12px;
+  font-weight:400;
+  color:var(--muted);
+}
+.chat-thinking-body {
+  margin:0;
+  padding:8px 12px 11px;
+  border-top:1px solid var(--line);
+  font-size:13px;
+  line-height:1.65;
+  color:var(--text-secondary);
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  max-height:min(320px,42dvh);
+  overflow-y:auto;
+  scrollbar-width:thin;
+}
+.chat-thinking[data-thinking-state="streaming"] .chat-thinking-body {
+  max-height:min(260px,36dvh);
+}
+@keyframes thinking-pulse {
+  0%,100% { opacity:.35; transform:scale(.85); }
+  50% { opacity:1; transform:scale(1); }
+}
+@media (prefers-reduced-motion:reduce) {
+  .chat-thinking-summary::before { transition:none; }
+  .chat-thinking-dot { animation:none; opacity:.85; }
+}
+
 /* Only the following block supplies the space between adjacent blocks. */
 .jarvis :is(.bubble > div,.chat-quote,.chat-details-body) > * { margin-top:0; margin-bottom:0; }
 .jarvis :is(.bubble > div,.chat-quote,.chat-details-body) > * + * { margin-top:12px; }
