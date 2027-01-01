@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { key } from '../../lib/index.js';
+import { key, reportReference } from '../../lib/index.js';
 import { Store } from '../../lib/process-runtime.js';
 import { ProcessManager } from './manager.mjs';
 import { controlledNativeFactory, reviewDelegatedResult } from './controlled-native-fixture.mjs';
@@ -164,6 +164,75 @@ test('stopped SQLite queries match lifecycle.delegation across admission, delive
       await assert.rejects(owner.lifecycleDelegation({ sourceInstanceId: 'root', request }), error);
       await assert.rejects(manager.delegate(source, source.generation, request, { managementOwner }), error);
     }
+
+    // Stopped child with multi-round continuedAfterReview (local + remote) and stalledReview
+    // must match live runtime.lifecycleDelegation() without throwing on missing delegated methods.
+    const submit2 = { ...request, delegationId: 'd2', operation: 'submit', commandId: 'submit2', text: 'Check multi-round' };
+    const query2 = { ...request, delegationId: 'd2', commandId: 'poll2' };
+    const trigger2 = { id: 't2', dispatch: { commandId: 'submit2', payloadHash: 'h2' }, meta: {} };
+    store.set('process-delegation:in:d2', { source: 'root', phase: 'routed', request: submit2,
+      commands: { submit2: { request: submit2, trigger: trigger2 } } });
+    store.db.prepare('INSERT INTO trigger(id,value,at) VALUES(?,?,?)').run('t2', JSON.stringify(trigger2), 'now');
+    store.db.prepare('INSERT INTO disposition(id,value) VALUES(?,?)').run('t2',
+      JSON.stringify({ consumption: { ...trigger2.dispatch, outcome: 'applied', ticketId: 'done2' } }));
+    const compare2 = async expectedStatus => {
+      const reference = await owner.lifecycleDelegation({ sourceInstanceId: 'root', request: query2 });
+      assert.equal(reference.status, expectedStatus);
+      const projected = await manager.delegate(source, source.generation, query2, { managementOwner });
+      assert.deepEqual(projected, reference);
+      return projected;
+    };
+    const priorLocal = { id: 'work-0', state: 'ended', endedReason: 'continuedAfterReview',
+      report: { state: 'ready', summary: 'local step', at: '2026-12-28T12:00:00Z' },
+      resultReviews: [{ id: 'rev-0', evidenceRef: key('local-result', 'work-0', 'ready', 'local step', ''),
+        contextRef: 'ctx-0', summary: 'local step', at: '2026-12-28T12:00:01Z' }] };
+    const priorGrandLink = { delegationId: 'id-grand-prior', parentInstanceId: 'child', parentTicketId: 'done2',
+      parentAssignmentId: 'work-1', parentDecisionId: 'choice2', childInstanceId: 'grand-prior',
+      childTicketId: 'gt-prior', childAssignmentId: 'gw-prior', childDecisionId: 'gchoice-prior', tools: ['read'],
+      scope: taskContext.scope, strength: taskContext.strength, assignment: taskContext.assignment };
+    const priorRemote = { id: 'work-1', state: 'ended', endedReason: 'continuedAfterReview', executionTarget: 'grand-prior' };
+    store.set('process-delegation:out:' + key('done2', 'work-1'), {
+      request: { ...submit2, targetInstanceId: 'grand-prior', delegationId: priorGrandLink.delegationId,
+        parentTicketId: 'done2', parentAssignmentId: 'work-1', parentDecisionId: 'choice2' },
+      commands: {}, handoff: { stopped: { executionStopped: true } },
+      snapshot: { delegationId: priorGrandLink.delegationId, parentTicketId: 'done2', parentAssignmentId: 'work-1',
+        childInstanceId: 'grand-prior', ticketId: priorGrandLink.childTicketId, assignmentId: priorGrandLink.childAssignmentId,
+        status: 'completed', receipts: { submit2: 'applied' }, lineage: [priorGrandLink], help: { sequence: 0, requests: [] }, artifacts: [] },
+    });
+    const settings = store.settings();
+    const mandate = {
+      strength: 'explicit', scope: taskContext.scope, actor: { source: 'delegation', id: 'root' },
+      policyVersion: key('mandate-v3', JSON.stringify({
+        rules: settings.policy.rules, mode: settings.eval.mode, sources: settings.policy.sources,
+      })),
+      basis: {
+        via: 'delegation',
+        delegation: {
+          delegationId: submit2.delegationId, parentInstanceId: 'root', parentTicketId: submit2.parentTicketId,
+          parentAssignmentId: submit2.parentAssignmentId, parentDecisionId: submit2.parentDecisionId, tools: submit2.tools,
+        },
+      },
+    };
+    const finalAssign = { id: 'work-2', state: 'ended', report: { state: 'ready', summary: 'All done', at: '2026-12-28T12:02:00Z' } };
+    const ticket2 = { id: 'done2', decisionId: 'choice2', origin: { triggerId: 't2' }, mandate,
+      execution: { directory: child.config.workspace }, inputs: [], undelivered: [],
+      assignments: [priorLocal, priorRemote, finalAssign], ended: { outcome: 'completed' } };
+    store.db.prepare('INSERT OR REPLACE INTO ticket(id,value) VALUES(?,?)').run(ticket2.id, JSON.stringify(ticket2));
+    const multiRound = await compare2('completed');
+    assert.equal(multiRound.producerLineages.length, 2);
+
+    const waitAssign = { id: 'work-wait', state: 'running', report: { state: 'waiting', summary: 'QA passed', at: '2026-12-28T12:05:00Z' } };
+    const stalledTicket = { id: 'done2', decisionId: 'choice2', origin: { triggerId: 't2' }, mandate,
+      execution: { directory: child.config.workspace }, inputs: [], undelivered: [], assignments: [waitAssign] };
+    const contextRef = owner['engine'].departmentMatchContext(stalledTicket, waitAssign, 'execution');
+    waitAssign.resultReviews = [{
+      id: 'rev-wait', evidenceRef: 'ev-wait', contextRef, summary: 'QA passed', at: '2026-12-28T12:05:00Z',
+      modelFailure: { code: 'PROVIDER', cause: 'TIMEOUT', model: 'wave1', turn: 1,
+        reportRef: reportReference(waitAssign), attempt: 2, at: '2026-12-28T12:05:05Z' },
+    }];
+    store.db.prepare('INSERT OR REPLACE INTO ticket(id,value) VALUES(?,?)').run(stalledTicket.id, JSON.stringify(stalledTicket));
+    const stalledSnap = await compare2('failed');
+    assert.match(stalledSnap.summary, /子部门任务路由复核失败（TIMEOUT）/);
   } finally {
     source.management = undefined;
     try { await owner?.close(); } finally {
