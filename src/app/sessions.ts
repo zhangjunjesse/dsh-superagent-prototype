@@ -131,7 +131,7 @@ export interface SessionsHost {
   cancelRouterSession?(sessionId: string): Promise<void> | void
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'afterCommit'>
   readonly prompts: Pick<Prompts, 'current' | 'runtimeVersion' | 'version' | 'compose' | 'skills'>
-  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
+  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'> & Partial<Pick<Effects, 'cancel'>>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
   readonly masterId: string
@@ -718,6 +718,31 @@ export class Sessions {
         + ' If human input is necessary, specify the exact question for the original conversation. Only a Worker can call orchestrator_report with state=blocked and human_action to record that question.'
       text = JSON.stringify(card)
     }
+    if (text.startsWith('{')) {
+      try {
+        const card = JSON.parse(text) as { kind?: unknown; ticket_id?: unknown; assignment_id?: unknown; review_id?: unknown } | null
+        if (card?.kind === 'result_review' && typeof card.ticket_id === 'string'
+          && typeof card.assignment_id === 'string' && typeof card.review_id === 'string') {
+          const ticket = this.host.store.tickets.get(card.ticket_id)
+          const assignment = ticket && latestAssignment(ticket)
+          if (assignment?.id === card.assignment_id) {
+            for (const prior of assignment.resultReviews ?? []) {
+              if (prior.id === card.review_id) continue
+              this.host.effects.cancel?.('relay', prior.id)
+              if (prior.modelFailure) {
+                const priorRetry: Extract<RouterRetry, { kind: 'review' }> = {
+                  kind: 'review', id: prior.id, turn: prior.modelFailure.turn, ticketId: ticket!.id, assignmentId: assignment.id,
+                  ...(prior.modelFailure.deliverySeq !== undefined && { deliverySeq: prior.modelFailure.deliverySeq }),
+                  ...('routerRequestSeq' in prior.modelFailure && typeof prior.modelFailure.routerRequestSeq === 'number'
+                    && { routerRequestSeq: prior.modelFailure.routerRequestSeq }),
+                }
+                this.host.effects.cancel?.('relay', retryId(priorRetry))
+              }
+            }
+          }
+        }
+      } catch { /* Leave malformed or non-review payloads untouched for downstream guards. */ }
+    }
     this.host.effects.enqueue('relay', requestId, { text, ...(retry && { retry }), ...(inspectReview ? { inspectReview } : {}) })
   }
   relayHelp(id: string, retry?: Extract<RouterRetry, { kind: 'help' }>): void {
@@ -875,8 +900,19 @@ export class Sessions {
   /** Resolve only durable owners. A quoted card, title or workRef is never a routing credential. */
   private routerEnvelope(requestId: string, text: string, retry?: RouterRetry): RouterEnvelope | null | undefined {
     const scoped = this.host.scoped!
+    const currentReview = (ticketId: string | undefined, assignmentId: string | undefined, reviewId: string) => {
+      const t = ticketId ? scoped.store.tickets.get(ticketId) : undefined
+      const a = t && latestAssignment(t)
+      const latest = a?.resultReviews?.at(-1)
+      return !!t && liveTicket(t) && !!a && a.id === assignmentId && !!latest && latest.id === reviewId
+        && !latest.decision && !departmentEvidence(a, latest)
+    }
     const saved = scoped.store.get(routerEnvelopes(requestId)), row = saved && scoped.router.lookup(requestId)
-    if (row) return row.state === 'active' || row.state === 'quarantined' ? saved : null
+    if (row) {
+      if (row.state !== 'active' && row.state !== 'quarantined') return null
+      if (saved.kind === 'review' && !currentReview(saved.work.ticketId, saved.work.assignmentId, saved.ownerId)) return null
+      return saved
+    }
     let card: Record<string, unknown>
     try { card = JSON.parse(text) } catch { return }
     const kind = card?.kind === 'candidate' || card?.kind === 'resume_candidate' ? 'candidate'
@@ -899,6 +935,7 @@ export class Sessions {
     const basis = scoped.work(trigger, target)
     if (!basis) return
     const assignment = ticket && latestAssignment(ticket)
+    if (kind === 'review' && !currentReview(ticket?.id, assignment?.id, String(card.review_id))) return null
     const review = (kind === 'review' || kind === 'department') && assignment?.resultReviews?.find(item => item.id === card.review_id)
     if (kind === 'review' && review && assignment && departmentEvidence(assignment, review)) return null
     const planStep = review && ticket && assignment ? scoped.router.planStep(basis.workRef, ticket, assignment, review) : undefined
