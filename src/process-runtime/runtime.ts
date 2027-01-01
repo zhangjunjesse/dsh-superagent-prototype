@@ -462,7 +462,9 @@ export class ProcessRuntime {
       this.host.readGithubDraftHistory!({ operationId: record.operationId })).catch(error => this.pumpHealth.set({ state: 'error', detail: fault(error) }))
     return this.ticking ??= (async () => {
       this.inbound.tick(); await this.pump.tick(); await this.delegated.tick()
+      if (this.stopping || this.closed) return
       await this.original.reconcileDepartments()
+      if (this.stopping || this.closed) return
       this.original.reconcileDepartmentNotices()
       const cancelling = this.store.tickets.cancelling()
       if (!cancelling.length) {
@@ -1598,7 +1600,12 @@ export class ProcessRuntime {
     await Promise.all([this.original.beginShutdown(),
       Promise.allSettled([...this.active.values()].map(request => this.host.cancel({ sessionKey: request.sessionKey })))])
     await preparations
-    await this.ticking
+    await this.ticking?.catch(error => {
+      // Wait for any in-flight background tick to settle before closing Store,
+      // without letting a shutdown-fenced background RPC abort close().
+      // Explicit non-suspend shutdown still runs drainDelegationsInternal() below.
+      this.pumpHealth.set({ state: 'error', detail: fault(error) })
+    })
     await this.ready.catch(() => {})
     if (!this.options.managementOnly && !suspendInFlight) await this.drainDelegationsInternal(preserveDepartmentWaits)
     await this.original.close(); this.closed = true
