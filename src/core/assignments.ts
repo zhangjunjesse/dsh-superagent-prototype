@@ -3,7 +3,7 @@ import { answerWorkerHelp, forwardedHelpId, isForwardedHelp, recordHelpDispositi
   type WorkerHelpRequest, type WorkerHelpReport, type WorkerHelpAnswer, type WorkerHelpState } from './worker-help.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, reached, runningAssignment, waitsForPerson } from './model.ts'
+import { latestAssignment, liveTicket, reached, reportReference, runningAssignment, waitsForPerson } from './model.ts'
 import type { Assignment, ReportState, Ticket, WorkerExecution } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -395,6 +395,10 @@ export class Assignments extends EnginePart {
       || state.disposition === 'waiting' && !!state.lastWorkerReport)
     assignment.report = { state: report.state, summary: report.summary, at: unchangedReport ? prevReport.at : at,
       ...(unchangedReport && prevReport.routerRelay && { routerRelay: prevReport.routerRelay }) }
+    const review = assignment.resultReviews?.at(-1)
+    if (workerState === null && report.state === 'ready' && prevReport?.state === 'waiting' &&
+      review?.decision?.kind === 'accept' && review.summary === prevReport.summary && !review.acceptedReport)
+      review.acceptedReport = { state: 'waiting', summary: prevReport.summary, at: prevReport.at, readyRef: reportReference(assignment)! }
     if (workerState && !state.probe?.entered) state.reportedFollowups = followups.read
     // Reporting settles deduplication. Keep the turn identity through late tool calls until the step ends.
     if (state.probe?.entered) state.probe.reported = true

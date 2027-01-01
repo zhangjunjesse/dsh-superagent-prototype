@@ -24,7 +24,7 @@ import { ParentHelp, verifyHelpSnapshot } from '../src/process-runtime/parent-he
 import { type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from '../src/process-runtime/delegation-contract.ts'
 import type { ArtifactReference } from '../src/process-runtime/artifact-contract.ts'
 import type { TaskMaterialRequirement } from '../src/process-runtime/task-materials.ts'
-
+import { AcceptanceSpecSchema } from '../src/core/acceptance-spec.ts'
 const opened: { store: Store; directory: string }[] = []
 function database() {
   const directory = mkdtempSync(join(tmpdir(), 'parent-help-')), store = new Store(join(directory, 'test.sqlite'))
@@ -41,8 +41,8 @@ const common = () => ({
   policy: () => policy, scope: { scope: () => ({ listened: true as const, observed: false }) },
   assessor: { request: vi.fn(), release: vi.fn() }, outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined },
 })
-function ingress(instanceId: string, parent: string, store: Store, engine: Engine) {
-  const inbound: InboundDelegations = new InboundDelegations({ instanceId, workerTools: ['read', 'bash'], allowedParents: [parent] }, store, engine, {
+function ingress(instanceId: string, parent: string, store: Store, engine: Engine, workerTools = ['read', 'bash']) {
+  const inbound: InboundDelegations = new InboundDelegations({ instanceId, workerTools, allowedParents: [parent] }, store, engine, {
     prepare: async (id, _text, invocation) => {
       inbound.prepare(id, 'Check the authorized version.', invocation, { sessionId: 'agent', turn: 1, callId: 'prepare' })
       return { status: 'complete', text: 'Prepared' }
@@ -50,12 +50,12 @@ function ingress(instanceId: string, parent: string, store: Store, engine: Engin
   })
   return inbound
 }
-function child(instanceId: string) {
+function child(instanceId: string, tools?: string[]) {
   const store = database()
   const engine: Engine = new Engine({ ...common(), repo: store,
     executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
     delegation: { authorize: trigger => inbound.authorize(trigger), revalidate: mandate => inbound.revalidate(mandate) } })
-  const inbound = ingress(instanceId, 'parent', store, engine)
+  const inbound = ingress(instanceId, 'parent', store, engine, tools)
   const result = (snapshot: DelegationSnapshot) => {
     const { ticketId, assignmentId, status } = snapshot
     if (!ticketId || !assignmentId || !['completed', 'stopped'].includes(status)) return snapshot
@@ -122,8 +122,8 @@ async function fixture(count = 2, published?: () => ArtifactReference[], require
     }, resultReview: { request: vi.fn(), context: (ticket, assignment) => proxy.reviewContext(ticket, assignment),
       authorize: (ticket, assignment, decision) => proxy.authorizeReview(ticket, assignment, decision) } })
   const inbound = ingress('parent', 'group', store, engine)
-  const restart = () => {
-    proxy = new DelegationExecutor(config, store, engine, async request => {
+  const restart = (delegatedWork?: ScopedRouter['delegatedWork']) => {
+    proxy = new DelegationExecutor({ ...config, delegatedWork }, store, engine, async request => {
       calls.push(request)
       // Resolve the supplier query after this round's requester queries. This leaves a deterministic revocation window.
       if (request.targetInstanceId === 'dev' && request.operation === 'query') await new Promise(resolve => setImmediate(resolve))
@@ -841,6 +841,31 @@ it('withdraws a stopped subscriber without cancelling a peer or exposing materia
   expect(h.calls.filter(r => r.targetInstanceId === 'dev' && r.operation === 'submit')).toHaveLength(1)
 })
 
+it.each(['new', 'pending'] as const)('rechecks the execution stage of an untyped %s material request after restart', async mode => {
+  const h = await fixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  if (mode === 'pending') h.resolve(h.relays[0]!)
+  h.restart(() => { throw new Error('请先核对原方案和独立评审结果。') })
+  if (mode === 'new') expect(() => h.resolve(h.relays[0]!)).toThrow()
+  await h.proxy.tick()
+  expect(h.calls.filter(r => r.operation === 'submit' && r.targetInstanceId === 'dev')).toHaveLength(0)
+  expect(h.dev.store.tickets.list()).toEqual([])
+})
+
+it('does not submit a material request relabelled as a planning delegation across restart', async () => {
+  const h = await fixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  h.resolve(h.relays[0]!)
+  const supplier = h.proxy.list().find(row => row.supply)!
+  supplier.request.delegatedWork = { kind: 'planning', designOwnerInstanceId: 'parent' }
+  h.store.set('process-delegation:out:' + key('help-supply', supplier.request.delegationId), supplier)
+  h.restart()
+  await h.proxy.tick()
+  expect(h.calls.filter(r => r.operation === 'submit' && r.targetInstanceId === 'dev')).toHaveLength(0)
+})
+
 it('fences a revoked supplier grant after registration but before reply delivery', async () => {
   const h = await fixture()
   h.qa[0]!.ask()
@@ -1236,4 +1261,423 @@ it('never infers a common default output for distinct platforms without an outpu
   expect(new Set(h.relays.map(id => h.resolve(id).supplier)).size).toBe(2)
   await h.proxy.tick()
   expect(h.dev.store.tickets.list()).toHaveLength(2)
+})
+
+/** Re-open the real bindings between admission and first submit, as after a host restart. */
+function stagedParent(dual = false, parallel = false) {
+  const store = database(), engine = new Engine({ ...common(), repo: store,
+    executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() } })
+  const tools = ['read', 'write', 'bash'] as const
+  const children = new Map(['planner', 'ops'].map(id => [id, child(id, [...tools])]))
+  const calls: DelegationRequest[] = []
+  const origin: Trigger = {
+    id: 'original', source: 'jarvis', threads: [{ source: 'jarvis', id: 'thread' }], actor: { source: 'jarvis', id: 'user' },
+    human: true, addressed: 'direct', at: '2026-11-15T00:00:00.000Z', text: '数据库迁移', meta: { workRef: 'work', userContext: { targetMilestone: 'pr_ready' } },
+    dispatch: { commandId: 'command:original', payloadHash: key('original'), operation: 'new', expectedInitialRecipients: [] },
+  }
+  engine.receive(origin)
+  const decision = engine.decide(origin.id, { evalId: engine.candidate(origin.id)?.evalId,
+    kind: 'accept', title: origin.text, scope: origin.text, reason: 'User request' })
+  const ticket = store.tickets.get(decision.ticketId!)!, assignment = latestAssignment(ticket)!
+  if (parallel) assignment.executionTargets = [...children.keys()]
+  else assignment.executionTarget = 'planner'
+  store.tickets.save(ticket)
+  pinPull(store, ticket, true)
+  const restart = (delegatedWork?: ScopedRouter['delegatedWork'],
+    inspectSubmission?: ConstructorParameters<typeof DelegationExecutor>[0]['inspectSubmission']) => new DelegationExecutor({
+    instanceId: 'parent', workerTools: [...tools], delegatedWork, inspectSubmission,
+    delegationTargets: [...children.keys()].map(instanceId => ({ instanceId, organizationName: instanceId,
+      description: instanceId, tools: [...tools], roleSkills: dual ? ['sj-requirements', 'sj-quality-reviewer'] : ['sj-requirements'] })),
+  }, store, engine, async request => {
+    calls.push(request)
+    return children.get(request.targetInstanceId)!.send(request)
+  }, () => false, () => true)
+  return { store, calls, restart, ticket, assignment }
+}
+
+it.each([false, true])('rechecks untyped pending delegations before sending to a child (parallel=%s)', async parallel => {
+  const h = stagedParent(false, parallel)
+  const old = h.restart()
+  await old.start(h.ticket, h.assignment)
+  expect(old.list()).toHaveLength(parallel ? 2 : 1)
+  expect(old.list().every(row => !row.request.delegatedWork)).toBe(true)
+  const fresh = h.restart(() => {
+    if (parallel) throw new Error('无法确认这次派工的工作阶段。')
+    return { kind: 'planning', designOwnerInstanceId: 'parent' }
+  })
+  await fresh.tick()
+  expect(h.calls.filter(request => request.operation === 'submit')).toEqual([])
+})
+
+it('rechecks the original stage after async inspection before submitting to a child', async () => {
+  const h = stagedParent()
+  let inspected = false
+  const stage: ScopedRouter['delegatedWork'] = () => inspected
+    ? { kind: 'execution', designOwnerInstanceId: 'parent', requiresDesignReview: false }
+    : { kind: 'planning', designOwnerInstanceId: 'parent' }
+  await h.restart(stage).start(h.ticket, h.assignment)
+  await h.restart(stage, async (_, target) => {
+    inspected = true
+    return new Map([[target, ['read', 'write', 'bash']]])
+  }).tick()
+  expect(inspected).toBe(true)
+  expect(h.calls.filter(r => r.operation === 'submit')).toEqual([])
+})
+
+it.each(['planning', 'design_review', 'execution'] as const)(
+  'checks the current %s assignment before requiring a PR from a dual-role planner', async kind => {
+    const h = stagedParent(true)
+    const stage: ScopedRouter['delegatedWork'] = () => kind === 'planning' ? { kind, designOwnerInstanceId: 'parent' }
+      : kind === 'design_review' ? { kind, designOwnerInstanceId: 'parent', authors: ['dev'], planEvidenceId: 'version' }
+      : { kind, designOwnerInstanceId: 'parent', requiresDesignReview: false }
+    await h.restart(stage).start(h.ticket, h.assignment)
+    await h.restart(stage).tick()
+    expect(h.calls.filter(r => r.operation === 'submit').map(r => r.delegatedWork?.kind))
+      .toEqual(kind === 'execution' ? [] : [kind])
+  })
+
+it.each(['planning', 'design_review'] as const)('limits parent material actions on a %s delegation', async kind => {
+  const h = stagedParent()
+  const proxy = h.restart(() => kind === 'planning' ? { kind, designOwnerInstanceId: 'parent' }
+    : { kind, designOwnerInstanceId: 'parent', authors: ['dev'], planEvidenceId: 'version' })
+  await proxy.start(h.ticket, h.assignment)
+  await proxy.tick()
+  const request = h.calls.find(r => r.operation === 'submit')!
+  const edge = { receiver: 'planner', parent: { instanceId: 'parent', ticketId: h.ticket.id, assignmentId: h.assignment.id,
+    decisionId: h.ticket.decisionId, delegationId: request.delegationId } }
+  const scope = proxy.authorizeScope(edge)
+  if ('dynamic' in scope) throw new Error('Expected the direct document grant')
+  expect(scope.tools).toContain('read')
+  expect(scope.tools).toContain('write')
+  expect(proxy.authorizeOperation({ ...edge, tool: 'write' }).authorized).toBe(true)
+  for (const tool of ['orchestrator_inspect_github_draft', 'orchestrator_prepare_github_draft', 'orchestrator_commit_github_draft',
+    'orchestrator_deliver_github_draft', 'orchestrator_verify_prior_github_draft', 'research_propose_candidate', 'run_model_verification',
+    'bash', 'pwsh'] as const) {
+    expect(scope.tools).not.toContain(tool)
+    expect(() => proxy.authorizeOperation({ ...edge, tool })).toThrow()
+  }
+})
+
+it.each(['deployed_prod', 'independent', 'coordinator'] as const)(
+  'does not submit an untyped %s assignment without the stage owner', async requirement => {
+    const h = stagedParent()
+    if (requirement === 'deployed_prod') {
+      h.ticket.acceptanceSpec = h.assignment.acceptanceSpec = AcceptanceSpecSchema.parse({
+        ...h.ticket.acceptanceSpec, acceptanceSpecDigest: undefined, targetMilestone: requirement })
+      h.store.tickets.save(h.ticket)
+    } else {
+      const router = new ScopedRouter(h.store, 'parent')
+      router.isCoordinator = () => requirement === 'coordinator'
+      const turn = router.begin({ workRef: 'work', requestId: 'route', task: { production: true }, text: h.ticket.title })
+      if (turn.state !== 'run') throw new Error('Missing router request')
+      router.commit(turn.request, () => ({ kind: 'dispatch', id: h.ticket.decisionId, outcome: 'accepted', stage: 'planning',
+        ticketId: h.ticket.id, assignmentId: h.assignment.id, summary: h.ticket.title }))
+    }
+    const proxy = h.restart()
+    await proxy.start(h.ticket, h.assignment)
+    await proxy.tick()
+    expect(h.calls.filter(request => request.operation === 'submit')).toEqual([])
+  })
+
+it.each(['deployed_prod', 'independent'] as const)('does not let a legacy %s requester start a supplier without stage authority', async kind => {
+  const h = await fixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  const ticket = h.current()
+  if (kind === 'deployed_prod') {
+    ticket.acceptanceSpec = latestAssignment(ticket)!.acceptanceSpec = AcceptanceSpecSchema.parse({ targetMilestone: kind,
+      criteria: [{ id: 'proof', description: '验证发布结果' }], mandatoryIds: ['proof'], forbiddenChanges: [] })
+    h.store.tickets.save(ticket)
+  } else {
+    h.store.set('router:plan-owner:' + key('parent', ticket.id), 'work')
+    h.store.set('router:scope:' + key('parent', 'work'), { independent: true, plan: { ticketId: ticket.id } })
+  }
+  expect(() => h.resolve(h.relays[0]!)).toThrow()
+  await h.proxy.tick()
+  expect(h.calls.some(request => request.targetInstanceId === 'dev' && request.operation === 'submit')).toBe(false)
+})
+
+it.each(['typed', 'legacy'] as const)('revalidates live %s grants and denies revoked or changed design approval', async mode => {
+  const h = stagedParent()
+  const { id, decisionId, acceptanceSpec } = h.ticket
+  const approval = { ownerInstanceId: 'parent', ownerTicketId: id, planEvidenceId: 'version', reviewerInstanceId: 'peer',
+    reviewAssignmentId: 'review', reviewDecisionId: 'approved', acceptanceSpecDigest: acceptanceSpec!.acceptanceSpecDigest }
+  const stage: ScopedRouter['delegatedWork'] = () => ({ kind: 'execution', designOwnerInstanceId: 'parent',
+    requiresDesignReview: true, designApproval: approval })
+  const proxy = h.restart(mode === 'typed' ? stage : undefined)
+  await proxy.start(h.ticket, h.assignment)
+  await proxy.tick()
+  const request = h.calls.find(r => r.operation === 'submit')!
+  const edge = { receiver: 'planner', parent: { instanceId: 'parent', ticketId: id, assignmentId: h.assignment.id,
+    decisionId, delegationId: request.delegationId } }
+  expect(h.restart(stage).authorizeScope(edge)).toMatchObject({ tools: expect.arrayContaining(['bash']) })
+  const revoked = h.restart(() => { throw new Error('独立评审记录已失效。') })
+  expect(() => revoked.authorizeScope(edge)).toThrow('no longer permits')
+  expect(() => revoked.authorizeOperation({ ...edge, tool: 'bash' })).toThrow('no longer permits')
+  if (mode === 'typed') {
+    approval.reviewDecisionId = 'another'
+    expect(() => proxy.authorizeScope(edge)).toThrow('no longer permits')
+  } else {
+    const owner = h.restart(() => ({ kind: 'coordinate', designOwnerInstanceId: 'planner', requiresDesignReview: true }))
+    expect(owner.authorizeOperation({ ...edge, tool: 'bash' }).authorized).toBe(true)
+    const planner = h.restart(() => ({ kind: 'planning', designOwnerInstanceId: 'parent' }))
+    expect(planner.authorizeOperation({ ...edge, tool: 'write' }).authorized).toBe(true)
+    expect(() => planner.authorizeOperation({ ...edge, tool: 'bash' })).toThrow('no longer permits')
+    expect(() => planner.authorizeOperation({ ...edge, tool: 'orchestrator_deliver_github_draft' })).toThrow('no longer permits')
+  }
+})
+
+it('resolves a sole department consistently and refuses mixed or conflicting target records', () => {
+  const { ticket, store, restart, assignment: first } = stagedParent()
+  const router = new ScopedRouter(store, 'parent'), executor = restart()
+  delete first.executionTarget
+  first.executionTargets = ['coordinator']
+  expect(router.participants(ticket, first)).toEqual(['coordinator'])
+  expect(executor.remote(ticket, first)).toBe(true)
+  expect(executor.reviewContext(ticket, first)).toMatchObject({ target: 'coordinator' })
+  first.executionTarget = 'coordinator'
+  expect(executor.remote(ticket, first)).toBe(true)
+  for (const targets of [['coordinator'], ['coordinator', 'other']]) {
+    first.executionTargets = targets
+    first.executionTarget = 'other'
+    expect(() => router.participants(ticket, first)).toThrow(/执行部门/)
+    expect(() => executor.remote(ticket, first)).toThrow(/执行部门/)
+    expect(() => executor.reviewContext(ticket, first)).toThrow(/执行部门/)
+  }
+})
+
+it('preserves a running historical coordinator grant without letting it substitute for design approval', async () => {
+  const { ticket, assignment, store, calls, restart } = stagedParent()
+  const original = restart()
+  await original.start(ticket, assignment)
+  await original.tick()
+  const request = calls.find(r => r.operation === 'submit')!
+  expect(request.delegatedWork).toBeUndefined()
+  const router = new ScopedRouter(store, 'parent')
+  router.isCoordinator = id => id === request.targetInstanceId
+  router.decisionLedger.append('work', { kind: 'dispatch', outcome: 'accepted', stage: 'execution', id: ticket.decisionId,
+    ticketId: ticket.id, assignmentId: assignment.id, targets: [request.targetInstanceId], summary: ticket.title })
+  store.set('router:scope:' + key('parent', 'work'), { independent: true })
+  const edge = { receiver: request.targetInstanceId, parent: { instanceId: 'parent', ticketId: ticket.id, assignmentId: assignment.id,
+    decisionId: ticket.decisionId, delegationId: request.delegationId } }
+  const resumed = restart(router.delegatedWork.bind(router))
+  expect(resumed.authorizeOperation({ ...edge, tool: 'bash' }).authorized).toBe(true)
+  expect(() => router.requireDesignApproval(ticket)).toThrow(/独立评审/)
+  router.isCoordinator = () => false
+  expect(() => resumed.authorizeScope(edge)).toThrow('no longer permits')
+})
+
+it.each(['pending', 'inspecting', 'running'] as const)('rechecks unscoped %s delegation membership without PR observations', async phase => {
+  for (const target of ['planner', 'local', 'ops', 'conflict']) {
+    const h = stagedParent(), proxy = h.restart()
+    await proxy.start(h.ticket, h.assignment)
+    const edge = { receiver: 'planner', parent: { instanceId: 'parent', ticketId: h.ticket.id, assignmentId: h.assignment.id,
+      decisionId: h.ticket.decisionId, delegationId: proxy.list()[0]!.request.delegationId } }
+    const change = () => {
+      const current = h.store.tickets.get(h.ticket.id)!, assignment = latestAssignment(current)!
+      assignment.executionTarget = target === 'conflict' ? 'ops' : target
+      if (target === 'conflict') assignment.executionTargets = ['planner']
+      h.store.tickets.save(current)
+    }
+    if (phase === 'running') await proxy.tick()
+    if (phase === 'inspecting') {
+      const inspect = vi.fn(async () => {
+        change()
+        return new Map([['planner', ['read', 'write', 'bash']]])
+      })
+      await h.restart(undefined, inspect).tick()
+      expect(inspect).toHaveBeenCalledOnce()
+    } else {
+      change()
+      if (phase === 'pending') await h.restart().tick()
+    }
+    const valid = target === 'planner'
+    expect(h.calls.filter(q => q.operation === 'submit').map(q => q.targetInstanceId), target)
+      .toEqual(phase === 'running' || valid ? ['planner'] : [])
+    const active = h.restart()
+    const scope = () => active.authorizeScope(edge)
+    const command = () => active.authorizeOperation({ ...edge, tool: 'bash' })
+    if (valid) {
+      expect(scope()).toMatchObject({ tools: expect.arrayContaining(['bash']) })
+      expect(command().authorized).toBe(true)
+    } else {
+      expect(scope, target).toThrow()
+      expect(command, target).toThrow()
+    }
+  }
+})
+
+it.each(['submit', 'stop'] as const)('isolates conflicting help targets while another ticket can %s on the first tick', async operation => {
+  const h = await fixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  const help = h.relays[0]!, ticket = h.current()
+  expect(h.proxy.helpTicket(help)?.id).toBe(ticket.id)
+
+  const origin: Trigger = { ...h.store.triggers.get('original')!, id: 'separate', threads: [{ source: 'jarvis', id: 'other' }],
+    dispatch: { commandId: 'command:separate', payloadHash: key('separate'), operation: 'new', expectedInitialRecipients: [] } }
+  h.engine.receive(origin)
+  h.engine.evaluateDue()
+  h.proxy.select(origin.id, 'first')
+  const id = h.engine.decide(origin.id, { evalId: h.engine.candidate(origin.id)!.evalId, kind: 'accept',
+    title: 'Separate', scope: origin.text, reason: 'User request' }).ticketId!
+  expect(id).not.toBe(ticket.id)
+  if (operation === 'stop') {
+    await h.proxy.tick()
+    h.engine.stopTicket(id)
+  }
+  const assignment = latestAssignment(ticket)!
+  assignment.executionTargets = ['qa1']
+  assignment.executionTarget = 'qa0'
+  h.store.tickets.save(ticket)
+  const proxy = h.restart()
+  const sent = () => h.calls.filter(request => request.parentTicketId === id && request.operation === operation)
+  expect(sent()).toHaveLength(0)
+  await proxy.tick()
+  expect(sent()).toHaveLength(1)
+  expect(proxy.helpTicket(help)).toBeUndefined()
+  expect(() => h.resolve(help)).toThrow(/no longer current/)
+  h.advance(5000)
+  await proxy.tick()
+  expect(sent()).toHaveLength(1)
+  expect(h.calls.some(request => request.targetInstanceId === 'dev')).toBe(false)
+})
+
+it.each(['queued', 'running', 'during query', 'forwarded'])(
+  'resumes the original help decision exactly once after a temporary target conflict and restart (%s)', async phase => {
+    const forwarded = phase === 'forwarded', h = await fixture(2, undefined, undefined, forwarded)
+    const tick = async (count = 1) => {
+      for (let i = 0; i < count; i++) { h.advance(32_000); await h.proxy.tick() }
+    }
+    const requester = h.qa[0]!
+    requester.ask()
+    await tick()
+    const id = h.relays[0]!
+    const resolve = () => forwarded
+      ? h.proxy.resolveHelp({ request_id: id, action: 'escalate', summary: 'Need the original archive.' })
+      : h.resolve(id)
+    const first = await resolve()
+    expect(first.supplier ?? first.forwarded).toBeTruthy()
+    if (phase === 'running' || phase === 'during query') await tick()
+    const { executionTarget, executionTargets } = h.assignment()
+    const conflict = () => {
+      const ticket = h.current(), assignment = latestAssignment(ticket)!
+      assignment.executionTarget = 'qa0'
+      assignment.executionTargets = ['qa1']
+      h.store.tickets.save(ticket)
+    }
+    if (phase === 'during query') {
+      const send = h.dev.send
+      vi.spyOn(h.dev, 'send').mockImplementationOnce(async request => {
+        const result = await send(request)
+        conflict()
+        return result
+      })
+    } else conflict()
+    const calls = h.calls.length
+    h.restart()
+    await tick()
+    expect(h.proxy.helpTicket(id)).toBeUndefined()
+    expect(resolve).toThrow(/no longer current/)
+    await tick()
+    expect(h.calls.slice(calls).filter(call => call.targetInstanceId === 'dev').map(call => call.operation))
+      .toEqual(phase === 'during query' ? ['query'] : [])
+    expect(h.calls.filter(call => call.operation === 'help')).toEqual([])
+    expect(requester.ticket().workerHelp?.requests[0]?.status).toBe('open')
+    if (forwarded) {
+      expect(h.current().workerHelp?.requests).toMatchObject([{ id: first.forwarded, status: 'open' }])
+    } else {
+      const producer = h.proxy.list().find(row => row.supply)!
+      expect(producer.supply?.withdrawn).toBeFalsy()
+      expect(producer.stopped).toBeFalsy()
+      expect(producer.finished).toBeFalsy()
+      const request = producer.request
+      const edge = { receiver: 'dev', parent: { instanceId: 'parent', ticketId: request.parentTicketId,
+        assignmentId: request.parentAssignmentId, decisionId: request.parentDecisionId, delegationId: request.delegationId } }
+      expect(() => h.proxy.authorizeScope(edge)).toThrow()
+      expect(() => h.proxy.authorizeOperation({ ...edge, tool: 'read' })).toThrow()
+    }
+
+    const fixed = h.current()
+    Object.assign(latestAssignment(fixed)!, { executionTarget, executionTargets })
+    h.store.tickets.save(fixed)
+    h.restart()
+    await tick(3)
+    const replay = await resolve()
+    expect(replay.failure).toBeUndefined()
+    expect(replay.supplier ?? replay.forwarded).toBe(first.supplier ?? first.forwarded)
+    if (forwarded) {
+      const request = h.current().workerHelp!.requests[0]!
+      const result = await h.answer({ id: request.id, revision: 1, assignmentId: request.assignmentId, text: 'Approved' })
+      expect(result.receipts['group-answer']).toBe('applied')
+    } else {
+      expect(h.calls.filter(call => call.targetInstanceId === 'dev' && call.operation === 'submit')).toHaveLength(1)
+      h.dev.finish()
+    }
+    await tick(3)
+    expect(h.engine.router.help!.pending()).toEqual([])
+    expect(h.calls.filter(call => call.operation === 'help')).toMatchObject([{ targetInstanceId: 'qa0' }])
+    expect(requester.ticket().workerHelp?.requests).toMatchObject([{ status: 'answered' }])
+  })
+
+it('drains a running supplier when the parent stops during a target conflict', async () => {
+  const h = await fixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  h.resolve(h.relays[0]!)
+  await h.proxy.tick()
+  const ticket = h.current()
+  Object.assign(latestAssignment(ticket)!, { executionTarget: 'qa0', executionTargets: ['qa1'] })
+  h.store.tickets.save(ticket)
+  h.engine.stopTicket(ticket.id, 'Parent cancelled')
+  h.restart()
+  await h.proxy.tick()
+  expect(h.proxy.list().find(row => row.supply)).toMatchObject({ stopped: true, finished: true })
+  expect(h.calls.filter(call => call.operation === 'stop' && call.targetInstanceId === 'dev')).toHaveLength(1)
+  expect(h.calls.some(call => call.operation === 'help')).toBe(false)
+})
+
+it('revokes a supplemental grant when the requesting department leaves the current assignment', async () => {
+  const h = await fixture()
+  h.qa[0]!.ask()
+  await h.proxy.tick()
+  h.resolve(h.relays[0]!)
+  await h.proxy.tick()
+  const request = h.proxy.list().find(row => row.supply)!.request
+  const edge = { receiver: 'dev', parent: { instanceId: 'parent', ticketId: request.parentTicketId,
+    assignmentId: request.parentAssignmentId, decisionId: request.parentDecisionId, delegationId: request.delegationId } }
+  expect(h.proxy.authorizeScope(edge)).toEqual({ dynamic: true })
+  const ticket = h.current(), assignment = latestAssignment(ticket)!
+  assignment.executionTarget = 'qa1'
+  assignment.executionTargets = ['qa1']
+  h.store.tickets.save(ticket)
+  expect(() => h.proxy.authorizeScope(edge)).toThrow()
+  expect(() => h.proxy.authorizeOperation({ ...edge, tool: 'read' })).toThrow()
+  h.restart()
+  await h.proxy.tick()
+  expect(h.proxy.list().find(row => row.supply)).toMatchObject({ stopped: true, finished: true, supply: { withdrawn: true } })
+  expect(h.calls.filter(call => call.operation === 'stop' && call.targetInstanceId === 'dev')).toHaveLength(1)
+})
+
+it.each(['missing', 'unrelated'] as const)('recovers an unindexed coordinator before unscoped dispatch with a %s work reference', async variant => {
+  const { store, ticket, assignment, restart, calls } = stagedParent()
+  const router = new ScopedRouter(store, 'parent')
+  router.isCoordinator = id => id === 'planner'
+  const turn = router.begin({ workRef: 'work', requestId: 'prepare', task: { text: ticket.title }, text: ticket.title })
+  if (turn.state !== 'run') throw new Error('Expected fresh coordinator dispatch')
+  router.commit(turn.request, () => ({ id: ticket.decisionId, assignmentId: assignment.id, ticketId: ticket.id,
+    kind: 'dispatch', outcome: 'accepted', stage: 'planning', summary: ticket.title }))
+  // Existing coordinator rows predate the owner index and must remain byte-for-byte unchanged on lookup.
+  const name = 'router:plan-owner:' + key('parent', ticket.id)
+  store.delete(name)
+  const origin = store.triggers.get(ticket.origin.triggerId)!
+  if (origin.source !== 'jarvis') throw new Error('Unexpected source')
+  store.set('router:scope:' + key('parent', 'other'), { independent: false })
+  store.triggers.save({ ...origin, meta: { ...origin.meta, workRef: variant === 'unrelated' ? 'other' : undefined } })
+  expect(router.delegatedWork(ticket, assignment, 'planner')).toMatchObject({ kind: 'coordinate', requiresDesignReview: true })
+  const executor = restart()
+  await executor.start(ticket, assignment)
+  await executor.tick()
+  expect(calls.filter(row => row.operation === 'submit')).toEqual([])
+  expect(store.get(name)).toBeUndefined()
 })

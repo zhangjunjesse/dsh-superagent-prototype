@@ -1,3 +1,4 @@
+import { delegatedDocumentHandoff, delegatedWorkOf, documentWork, reportOnly } from './delegated-work.ts'
 /** The ticket owner fixes the obligations. Only observation of the actual work can settle them. */
 import { z } from 'zod'
 import { key } from './ids.ts'
@@ -60,11 +61,7 @@ export function trackedPulls(ticket: Ticket) {
   })
 }
 
-/** A plain report uses the original report and non-PR thread lifecycle. */
-export function reportOnly(policy: CompletionPolicy | undefined) {
-  return policy?.reportRequired === true && policy.mode === 'all_deliverables'
-    && !policy.requiredPulls.length && !policy.deliverables.length
-}
+export { reportOnly }
 
 /** Subsequent dispatch may add obligations but cannot remove a pinned one. */
 export function preservesAssignmentPolicy(ticket: Ticket) {
@@ -80,6 +77,14 @@ export function preservesAssignmentPolicy(ticket: Ticket) {
  * joins the same obligations as the ones fixed by the owner at dispatch. */
 export function bindCompletionPolicy(ticket: Ticket, initial = false): void {
   if (!preservesAssignmentPolicy(ticket)) throw new Error('本次派工的交付要求已变化，请重新核对。')
+  if (documentWork(delegatedWorkOf(ticket)) || latestAssignment(ticket)?.documentBinding) {
+    const assignment = latestAssignment(ticket)
+    if (!assignment) throw new Error('找不到本次方案的派工记录。')
+    ticket.completionPolicy ??= { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] }
+    assignment.completionPolicy ??= structuredClone(ticket.completionPolicy)
+    if (!delegatedDocumentHandoff(ticket, assignment, 'binding')) throw new Error('文档工作不能包含代码交付要求。')
+    return
+  }
   const pulls = trackedPulls(ticket)
   const delegated = ticket.mandate.basis.via === 'delegation'
   const ownOrReviewFollow = pulls.some(p => p.follow.own || p.follow.role === 'verifier' || p.follow.role === 'reviewer')
@@ -125,7 +130,8 @@ export function stageContext(ticket: Ticket): string {
     JSON.stringify(ticket.inputs), JSON.stringify(reviewFollows(ticket) ?? []), JSON.stringify(ticket.joinBarrier ?? []),
     JSON.stringify(ticket.mandate), JSON.stringify(ticket.pullGrants ?? []), JSON.stringify(ticket.execution ?? null),
     JSON.stringify(ticket.projectProfile ?? null), JSON.stringify(assignment?.verificationCandidates ?? []),
-    JSON.stringify(ticket.pullRepositories ?? {}), ticket.sourcePullThread ?? '')
+    JSON.stringify(ticket.pullRepositories ?? {}), ticket.sourcePullThread ?? '',
+    ...assignment?.documentBinding ? [JSON.stringify(assignment.documentBinding), ticket.planningAttestation ?? ''] : [])
 }
 
 export function completionContext(ticket: Ticket): string {
@@ -196,6 +202,14 @@ export const completionPolicy = {
     const parsed = CompletionPolicySchema.safeParse(ticket.completionPolicy)
     if (!parsed.success) return
     const { mode, requiredPulls, deliverables } = parsed.data
+    const current = latestAssignment(ticket)
+    if (current?.documentBinding || documentWork(delegatedWorkOf(ticket))) {
+      if (current?.report && !hasPendingWork(ticket) && delegatedDocumentHandoff(ticket, current) && evaluateStage(ticket)?.status === 'approved')
+        return { outcome: 'completed', at: current.report.at }
+      return
+    }
+    if (reportOnly(parsed.data) && (ticket.acceptanceSpec || current?.acceptanceSpec || ticket.joinBarrier)
+      && evaluateStage(ticket)?.status !== 'approved') return
     const followed = trackedPulls(ticket)
     // A review of a non-code response can account for delivered follow-ups
     // read after the report. Its owner still checks the current review and input set.

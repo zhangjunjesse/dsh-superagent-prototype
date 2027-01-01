@@ -1,8 +1,10 @@
+import { delegatedDocumentHandoff, documentWork, delegatedWorkOf } from '../core/delegated-work.ts'
 /** Only a trusted observer of the original jobs may supply business observations.
  * Worker summaries, arbitrary attachments and shell exit codes are never input. */
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
+import { requiresPersistedDesignReview } from '../app/scoped-router.ts'
 import { buildAssetManifest, buildProjectProfile, verifyAssetManifest, type ProjectProfileInput } from '../app/project-profile.ts'
 import { latestAssignment, liveTicket, reportReference, type Assignment, type ResultReview, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
@@ -232,6 +234,12 @@ export function verifyProducerConstraints(host: VerificationHost, ticket: Ticket
 
 /** The original review owns the conclusion. Recovery and both gateway delivery paths read that same record. */
 export class BusinessVerification {
+  requireDesignApproval: (ticket: Ticket) => void = ticket => {
+    const work = delegatedWorkOf(ticket)
+    if (ticket.acceptanceSpec?.targetMilestone === 'deployed_prod' || !documentWork(work) &&
+      (work?.requiresDesignReview || requiresPersistedDesignReview(this.store, ticket, this.materials?.instanceId)))
+      throw new Error('无法核对独立评审结果，暂时不能合并或上线。')
+  }
   constructor(private readonly store: Store, private readonly observer: BusinessObserver | undefined,
     private readonly producers: (ticket: Ticket) => BusinessProducer[],
     private readonly materials: VerificationHost | undefined = observer) {
@@ -313,6 +321,11 @@ export class BusinessVerification {
     if (target && target !== 'demo_only' && target !== ticket.acceptanceSpec?.targetMilestone
       || assignment.acceptanceSpec && !ticket.acceptanceSpec)
       throw new Error('原事项需要核对拉取请求及对应版本，请先按原目标重新验证。')
+    const handoff = delegatedDocumentHandoff(ticket, assignment)
+    if (handoff) {
+      if (evaluateStage(ticket)?.status !== 'approved') throw new Error('本次文档和评审记录已变化。')
+      return
+    }
     if (businessReviewOnly(ticket) || !ticket.acceptanceSpec && !ticket.joinBarrier
       && !ticket.completionPolicy?.deliverables.length && ticket.completionPolicy?.mode !== 'stage_handoff') return
     const review = assignment.resultReviews?.at(-1)
@@ -416,6 +429,9 @@ export class BusinessVerification {
   /** Called by the release owner immediately before its conditional operation. Re-read the branch last. */
   async beforeRelease(ticketId: string, assignmentId: string, reviewId: string, action: ReleaseApproval['action'],
     target: Pick<VerificationTarget, 'repoId' | 'prNumber'>, remote: () => Promise<CurrentRemoteState>): Promise<CandidateBinding> {
+    const initial = this.store.tickets.get(ticketId)
+    if (!initial || documentWork(delegatedWorkOf(initial))) throw new Error('这项工作没有合并或上线授权。')
+    this.requireDesignApproval(initial)
     const mode = action === 'deploy' ? 'deploy_preflight' : 'merge'
     const revision = await this.refreshStage(ticketId, assignmentId, reviewId, mode)
     if (!revision) throw new Error('这项工作没有合并或上线授权。')
@@ -431,6 +447,7 @@ export class BusinessVerification {
           || ticket.completionPolicy?.mode === 'stage_handoff' || hasPendingWork(ticket)
           || record.queryDigest !== fingerprint(this.stageQuery(ticket, assignment)))
           throw new Error('原任务或验证记录已变化，请先重新核对。')
+        this.requireDesignApproval(ticket)
         const candidate = record.observation.candidates?.find(c => c.target.repoId === target.repoId && c.target.prNumber === target.prNumber)
         if (!candidate) throw new Error('这个拉取请求没有验证记录。')
         const checked = checkObservedPull(ticket, candidate, action === 'deploy' ? 'deploy' : 'verification')

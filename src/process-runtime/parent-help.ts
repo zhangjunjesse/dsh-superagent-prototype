@@ -2,6 +2,8 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual, types } from 'node:util'
 import { key, latestAssignment, liveTicket, type Engine, type Ticket, type Trigger } from '../core/index.ts'
+import { delegatedWorkOf, documentWork } from '../core/delegated-work.ts'
+import { requiresPersistedDesignReview, type ScopedRouter } from '../app/scoped-router.ts'
 import { forwardedHelpId, isForwardedHelp, SupplyReadSchema, WorkerHelpSnapshotSchema, type SupplyRead, type WorkerHelpRequest } from '../core/worker-help.ts'
 import { retryRelay, type RouterHelpOwner, type RouterHelpTodo } from '../core/router-recovery.ts'
 import { ResolveHelpSchema, type ResolveHelp } from '../app/help.ts'
@@ -188,6 +190,8 @@ function demand(item: Help, label = item.productionLabel ?? item.request.missing
 }
 const now = () => new Date().toISOString()
 type Host = {
+  instanceId?: string
+  delegatedWork?: ScopedRouter['delegatedWork']
   supplyAction?: SupplyActionHost
   /** Return null only when this request does not refer to a missing material. */
   missingMaterial?(ticket: Ticket, row: Binding, request: WorkerHelpRequest): Omit<MissingMaterial, 'ticketId' | 'assignmentId'> | null
@@ -200,6 +204,7 @@ type Host = {
   published(ticket: Ticket): ArtifactReference[]
   requirements(ticket: Ticket, target: string): TaskMaterialRequirement[]
   current(row: Binding): Ticket | undefined
+  targetConflict?(ticket: Ticket): boolean
   targets(): readonly Capability[]
   ready(id: string): boolean
   tools(ticket: Ticket, target: Capability): string[]
@@ -307,6 +312,12 @@ export class ParentHelp implements RouterHelpOwner {
       || !row.snapshot?.help?.requests.some(r => r.status === 'open' && requestId(row, r) === item.id)) return
     const ticket = this.host.current(row)
     if (ticket && ticket.decisionId === row.request.parentDecisionId) return { ticket, row }
+  }
+  /** A conflicting target record suspends a live request without ending it or granting access. */
+  private suspended(ticket: Ticket, row: Binding): boolean {
+    const assignment = latestAssignment(ticket)
+    return !inactiveForHelp(row) && liveTicket(ticket) && ticket.decisionId === row.request.parentDecisionId &&
+      assignment?.id === row.request.parentAssignmentId && assignment.state !== 'ended' && !!this.host.targetConflict?.(ticket)
   }
   private supplyScope(id: string) {
     const item = this.get(id), current = item && !item.decision && this.active(item)
@@ -662,6 +673,12 @@ export class ParentHelp implements RouterHelpOwner {
         if (request.status !== 'open') continue
         const id = requestId(row, request)
         if (items.has(id)) continue
+        // If a card was lost, preserve its exact forwarding until it can be recovered.
+        if (this.suspended(ticket, row)) {
+          const upstream = this.upstream(ticket, row, request)
+          if (upstream) active.set(upstream.id, upstream.assignmentId)
+          continue
+        }
         const item = this.get(id) ?? this.recoverForwarding(ticket, row, request, id)
         if (!item || item.superseded || item.ticketId !== ticket.id) continue
         items.set(id, item)
@@ -670,7 +687,7 @@ export class ParentHelp implements RouterHelpOwner {
     }
     for (const item of items.values()) {
       const row = rows.get(item.delegationId)
-      if (row && this.active(item, row)) {
+      if (row && (this.active(item, row) || this.suspended(ticket, row))) {
         if (item.forwarded) active.set(item.forwarded.id, item.assignmentId)
         continue
       }
@@ -727,10 +744,14 @@ export class ParentHelp implements RouterHelpOwner {
   committed(raw: ResolveHelp) {
     const args = ResolveHelpSchema.parse(raw), item = this.get(args.request_id)
     if (!item?.decision) return
-    const row = item.superseded && this.row(item)
-    if (row && row.snapshot?.help?.requests.some(request =>
+    const row = this.row(item)
+    if (item.superseded && row && row.snapshot?.help?.requests.some(request =>
       request.id === item.request.id && request.status === 'open' && requestId(row, request) !== item.id))
       throw new Error('The help request revision is no longer current')
+    if (row && !item.superseded && row.snapshot?.help?.requests.some(r => r.status === 'open' && requestId(row, r) === item.id)) {
+      const ticket = this.host.store.tickets.get(item.ticketId)
+      if (ticket && this.suspended(ticket, row)) throw new Error('The help request, assignment or original mandate is no longer current')
+    }
     if (fingerprint(args) !== fingerprint(item.decision)) throw new Error('A different decision already owns this revision')
     return this.receipt(item)
   }
@@ -787,10 +808,32 @@ export class ParentHelp implements RouterHelpOwner {
     const allowed = this.host.tools(ticket, target)
     return allowed.filter(tool => ['read','glob','grep','read_image','write'].includes(tool)).sort()
   }
+  /** The supplier is outside the dispatch. Verify the actual participant's
+   * current execution authority on creation, restart and every later use. */
+  private executionAllowed(ticket: Ticket, origin: Binding) {
+    const assignment = latestAssignment(ticket), request = origin.request
+    if (!assignment || assignment.id !== request.parentAssignmentId || request.parentTicketId !== ticket.id ||
+      request.parentDecisionId !== ticket.decisionId) return false
+    try {
+      const inherited = delegatedWorkOf(ticket)
+      if (documentWork(inherited) || assignment.documentBinding) return false
+      const requiresReview = ticket.acceptanceSpec?.targetMilestone === 'deployed_prod' || inherited?.requiresDesignReview
+      // Unscoped legacy engines can still exchange ordinary materials. They
+      // have no authority to validate a staged request or production approval.
+      if (!this.host.delegatedWork) return !requiresReview && !request.delegatedWork && !inherited &&
+        !requiresPersistedDesignReview(this.host.store, ticket, this.host.instanceId ?? request.path?.at(-1))
+      const work = this.host.delegatedWork(ticket, assignment, request.targetInstanceId)
+      return work?.kind === 'execution' && (!requiresReview || work.requiresDesignReview) &&
+        isDeepStrictEqual(work, request.delegatedWork)
+    } catch { return false }
+  }
   /** Reuse only the exact admitted demand. Distinct original human input, producer or authority never shares a producer. */
   private supply(row: Binding, ticket: Ticket, item: Help, targetId: string) {
     const target = this.host.targets().find(t => t.instanceId === targetId)
     const origin = row.request, context = origin.taskContext!
+    // A request for missing material cannot create another plan, reviewer or design owner.
+    if (row.supply ? !this.requester(row) : !this.executionAllowed(ticket, row))
+      throw new Error('只能在执行阶段请其他部门补充材料。')
     const { missing, version, purpose, preparation } = item.request
     if (!target || targetId === origin.targetInstanceId || origin.path.includes(targetId) || context.researchSource)
       throw new Error('Invalid direct help producer')
@@ -814,7 +857,7 @@ export class ParentHelp implements RouterHelpOwner {
     const requirements = this.host.requirements(ticket, targetId)
     const material = fingerprint([ticket.id, ticket.decisionId, origin.parentAssignmentId, context.scope, context.strength,
       targetId, tools, origin.path, origin.lineage, context.source, context.sourceInputs ?? [], ticket.inputs.filter(i => i.kind === 'trigger').map(i => i.id),
-      'prepare', requirements, demand(item)])
+      'prepare', requirements, demand(item), ...origin.delegatedWork ? [origin.delegatedWork] : []])
     let delegationId = key('help-supply', material)
     let previous = rows.find(row => row.request.delegationId === delegationId)
     // A verified cancellation leaves a tombstone at the producer. Never re-submit to that identity.
@@ -930,13 +973,29 @@ export class ParentHelp implements RouterHelpOwner {
     if (!refs.length) item.failure = producer.supply?.failure ?? '补件缺少可核实版本，或当前指派没有读取许可。'
     this.reply(row, item, item.failure ?? '已登记补件版本。请自行领取、核实后继续未完成的检查。', undefined, refs)
   }
-  /** Stop only unneeded work. A single withdrawing subscriber never cancels a peer. */
-  needed(producer: Binding) {
-    return producer.supply!.subscribers.some(id => {
+  /** A supplier is not a participant in the original dispatch. Follow an open
+   * subscription to the actual requester, including nested material requests. */
+  requester(producer: Binding, visited = new Set<string>()): Binding | undefined {
+    const request = producer.request
+    if (!producer.supply || visited.has(request.delegationId) ||
+      request.delegatedWork && request.delegatedWork.kind !== 'execution') return
+    visited.add(request.delegationId)
+    for (const id of producer.supply.subscribers) {
       const item = this.get(id)
-      return !!item && (item.supplier ?? item.retainedSupplier) === producer.request.delegationId && !!this.active(item)
-    })
+      if (!item || (item.supplier ?? item.retainedSupplier) !== request.delegationId) continue
+      const active = this.active(item)
+      if (!active) continue
+      const { row, ticket } = active
+      if (row.request.parentTicketId !== request.parentTicketId ||
+        row.request.parentDecisionId !== request.parentDecisionId || row.request.parentAssignmentId !== request.parentAssignmentId ||
+        !isDeepStrictEqual(row.request.delegatedWork, request.delegatedWork) ||
+        !isDeepStrictEqual(row.request.acceptanceSpec, request.acceptanceSpec)) continue
+      const origin = row.supply ? this.requester(row, visited) : this.executionAllowed(ticket, row) ? row : undefined
+      if (origin) return origin
+    }
   }
+  /** A single withdrawing subscriber never cancels a peer. */
+  needed(producer: Binding) { return !!this.requester(producer) }
   complete(producer: Binding) {
     if (!producer.finished || !producer.snapshot?.executionStopped || !producer.supply) return
     for (const id of producer.supply.subscribers) {

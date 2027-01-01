@@ -175,7 +175,7 @@ function routerCommit(host: MainToolsHost, sessionId: string, owner: RouterOwner
   const request = router && host.routerRequest?.(sessionId, owner)
   if (router && (!request || request.sessionId !== sessionId)) throw new Error('无法核实本次分派请求。')
   const binding = request && { ...request }
-  return <T>(apply: () => T, proof: (value: T) => Omit<RouterDecision, 'id'>) => {
+  return <T>(apply: () => T, proof: (value: T) => Omit<RouterDecision, 'id'> & { id?: string }) => {
     if (host.scopedRouter !== router) throw new Error('分派权限已变化，请重新核对。')
     if (!host.scopedRouter || !binding) return apply()
     const current = host.routerRequest?.(sessionId, owner)
@@ -185,8 +185,10 @@ function routerCommit(host: MainToolsHost, sessionId: string, owner: RouterOwner
     let result!: T
     host.scopedRouter.commit(binding, () => {
       result = apply()
-      return { id: key('router-decision', binding.requestId, String(binding.routerRequestSeq)),
-        stage: binding.stage, evidenceRef: binding.evidenceRef, ...proof(result) }
+      // Dispatch must be discoverable by the persisted Engine decision on every entry path.
+      const decision = proof(result)
+      return { stage: binding.stage, evidenceRef: binding.evidenceRef, ...decision,
+        id: decision.id ?? key('router-decision', binding.requestId, String(binding.routerRequestSeq)) }
     })
     return result
   }
@@ -208,7 +210,7 @@ function stopTargets(host: MainToolsHost, first: RouteItem, remaining: RouteItem
       catch (error) { stops.set(item, { error }) }
     }
     return original
-  }), saved => ({ kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
+  }), saved => ({ id: saved.id, kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
   return { ...fromDecision(decision), stops }
 }
 
@@ -235,7 +237,7 @@ function route(host: MainToolsHost, item: RouteItem, commit: ReturnType<typeof r
           if (saved.kind === 'accept' && !first) throw new Error('无法核实新任务的执行人员。')
           const participants = first?.executionTargets ?? (first?.executionTarget ? [first.executionTarget]
             : target ? typeof target === 'string' ? [target] : [...target] : undefined)
-          return { kind: 'dispatch', ticketId: saved.ticketId, assignmentId: first?.id,
+          return { id: saved.id, kind: 'dispatch', ticketId: saved.ticketId, assignmentId: first?.id,
             targets: participants?.length === 1 && participants[0] === 'local' ? undefined : participants,
             summary: saved.mandate?.scope.trim() || reasonText(saved.reason) || saved.kind,
             outcome: saved.kind === 'accept' ? item.missing_department ? 'deferred' : 'accepted'
@@ -254,7 +256,11 @@ function route(host: MainToolsHost, item: RouteItem, commit: ReturnType<typeof r
     case 'attach': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const ticket = commit(() => host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined)),
-        saved => ({ kind: 'dispatch', outcome: 'deferred', ticketId: saved.id, summary: saved.title }))
+        saved => {
+          // Attach returns the existing ticket. Only a newly concluded evaluation has a fresh decision.
+          const id = host.store.triggers.disposition(item.trigger_id)?.decisionId
+          return { id: id !== before ? id : undefined, kind: 'dispatch', outcome: 'deferred', ticketId: saved.id, summary: saved.title }
+        })
       const id = host.store.triggers.disposition(item.trigger_id)?.decisionId
       return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id,
         batch: id && id !== before ? host.store.decisions.get(id) : undefined }
@@ -263,7 +269,7 @@ function route(host: MainToolsHost, item: RouteItem, commit: ReturnType<typeof r
     case 'stop': return stopTargets(host, item, remaining, commit)
     case 'ignore': {
       const decision = commit(() => host.engine.decide(item.trigger_id, { kind: 'ignore', reason: item.reason! }),
-        saved => ({ kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
+        saved => ({ id: saved.id, kind: 'dispatch', outcome: 'rejected', ticketId: saved.ticketId, summary: reasonText(saved.reason) || saved.kind }))
       return fromDecision(decision)
     }
   }

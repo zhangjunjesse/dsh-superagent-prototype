@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it, vi } from 'vitest'
+import { ScopedRouter } from '../src/app/scoped-router.ts'
 import { Store } from '../src/app/store.ts'
 import { Engine, type Policy } from '../src/core/index.ts'
 import { fingerprint } from '../src/jarvis-gateway/contracts.ts'
@@ -86,6 +87,19 @@ it('admits one original child ticket after a proven prepared deadline, duplicate
   const snapshot = await h.owner.delegation(envelope)
   expect(snapshot.ticketId).toBeTruthy()
   expect(snapshot.receipts[envelope.request.commandId]).toBe('applied')
+  // recordRouterDecision can persist a bare dispatch. Only the original Engine decision can back it.
+  const store = h.owner['store'], ticket = store.tickets.get(snapshot.ticketId!)!
+  const router = new ScopedRouter(store, 'child')
+  const dispatch = router.decisionLedger.dispatch(envelope.request.delegationId, ticket.decisionId)
+  expect(dispatch).toMatchObject({ outcome: 'accepted', ticketId: ticket.id })
+  for (const field of ['routerRequestSeq', 'assignmentId', 'stage', 'targets']) expect(dispatch).not.toHaveProperty(field)
+  expect(router.designApproval(ticket)).toBeUndefined()
+  expect(() => router.requireDesignApproval(ticket)).not.toThrow()
+  const decision = store.decisions.get(ticket.decisionId)!
+  try {
+    store.decisions.save({ ...decision, ticketId: 'other' })
+    expect(() => router.requireDesignApproval(ticket)).toThrow(/原始派工/)
+  } finally { store.decisions.save(decision) }
   await h.owner.close()
   const reopened = h.open()
   expect((await reopened.delegation(envelope)).ticketId).toBe(snapshot.ticketId)
@@ -539,6 +553,30 @@ it('keeps one authorized preparation Session across serial handoffs and restart,
   expect(h.requests.map(r => r.requestId)).toEqual(['prepare:first', ...['second', 'third'].map(id =>
     'prepare-next:' + fingerprint('delegation:first') + ':' + id)])
   for (const [i, task] of tasks.entries()) expect(reads[i]).toContain(task.request.taskContext!.assignment)
+  // Two real tickets share the preparation Session. Neither the command nor its receipt may redirect a query.
+  const task = tasks[1]!, store = restored['store']
+  const second = store.tickets.get(secondId!)!, third = store.tickets.get(thirdId!)!
+  const query = () => restored.delegation({ ...task, request: { ...task.request, operation: 'query', text: undefined } })
+  const expected = await query()
+  expect(expected.ticketId).toBe(secondId)
+  const name = 'process-delegation:in:' + task.request.delegationId
+  const row = database(h.directory, db => JSON.parse(String(db.prepare('SELECT value FROM kv WHERE key=?').get(name)!.value)))
+  const saveRow = (value: typeof row) => database(h.directory, db =>
+    db.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify(value), name), false)
+  const changed = structuredClone(row)
+  changed.commands[task.request.commandId].trigger.id = third.origin.triggerId
+  try {
+    saveRow(changed)
+    await expect(query()).rejects.toThrow(/原始请求/)
+  } finally { saveRow(row) }
+  const triggerId = second.origin.triggerId, original = store.triggers.disposition(triggerId)!
+  try {
+    for (const change of [{ ticketId: third.id }, { decisionId: third.decisionId }]) {
+      store.triggers.saveDisposition(triggerId, { ...original, consumption: { ...original.consumption!, ...change } })
+      await expect(query()).rejects.toThrow(/原始请求/)
+    }
+  } finally { store.triggers.saveDisposition(triggerId, original) }
+  expect(await query()).toEqual(expected)
 }, 30_000)
 
 it.each(['ticket', 'parent', 'decision', 'scope', 'strength', 'same assignment', 'source', 'tools', 'input', 'ancestor', 'long id', 'changed binding', 'partial grant', 'explicit retry', 'deadline'] as const)(

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { key, latestAssignment, liveTicket, type Assignment, type ResultReview, type ResultReviewDecision, type ResultRework, type Ticket } from '../core/index.ts'
 import { retryRelay, type RouterDepartmentOwner, type RouterTodo } from '../core/router-recovery.ts'
+import { delegatedDocumentHandoff } from '../core/delegated-work.ts'
 import type { Engine, RouterFailure } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
 import type { Sessions } from '../app/sessions.ts'
@@ -20,6 +21,7 @@ interface ReadyCycle {
   cancelled?: boolean
 }
 const readyCycles = family<ReadyCycle, [string]>('process-department:readiness:')
+const superseded = family<{ wait: DepartmentWait; cycle: ReadyCycle; attestation: string; at: string }>('process-department:superseded:')
 const readyAttempt = (waitId: string, cycle: ReadyCycle) => key('department-ready', waitId, String(cycle.generation), cycle.signature)
 
 /** Older cycles hashed the review and the candidate list together. Reuse a refusal only if both can be proved. */
@@ -52,6 +54,36 @@ export class DepartmentWaits implements RouterDepartmentOwner {
   }
   held(ticket: Ticket): boolean { return this.forTicket(ticket.id).length > 0 }
   active(): DepartmentWait[] { return this.store.keys(waits).map(name => this.store.get(name)!).filter(wait => this.current(wait)) }
+
+  /** Only the original empty readiness cycle can be superseded by a verified historical planning report. */
+  static planningWait(store: Pick<Store, 'get'>, id: string) {
+    const wait = store.get(waits(id)), cycle = store.get(readyCycles(id))
+    if (!wait || wait.id !== id || key('department-wait', wait.ownerInstanceId, wait.ticketId, wait.assignmentId) !== id
+      || !cycle || cycle.reviewId !== wait.reviewId || cycle.generation !== 1 || cycle.targets.length
+      || cycle.signature !== fingerprint([wait.reviewId, []]) || cycle.modelFailure || cycle.deferredReason || cycle.cancelled
+      || store.get(superseded(id))) throw new Error('等待记录已变更，不能恢复这次方案审核。')
+    return { wait, cycle }
+  }
+  static archivedPlanningWait(store: Pick<Store, 'get'>, id: string, digest: string, attestation: string) {
+    const saved = store.get(superseded(id))
+    return saved?.attestation === attestation && !store.get(waits(id)) && !store.get(readyCycles(id))
+      && fingerprint({ wait: saved.wait, cycle: saved.cycle }) === digest
+  }
+  supersedePlanningWait(id: string, digest: string, attestation: string) {
+    this.store.atomic(() => {
+      const current = DepartmentWaits.planningWait(this.store, id)
+      const { wait } = current, ticket = this.current(wait)
+      const assignment = ticket && latestAssignment(ticket)
+      if (!ticket || !attestation || ticket.planningAttestation !== attestation || fingerprint(current) !== digest
+        || this.config.instanceId !== wait.ownerInstanceId || this.forTicket(wait.ticketId).length !== 1
+        || assignment?.resultReviews?.at(-1)?.id !== wait.reviewId
+        || delegatedDocumentHandoff(ticket, assignment, 'binding')?.kind !== 'planning')
+        throw new Error('无法确认这项工作仍在等待原方案的审核。')
+      this.store.set(superseded(id), { ...current, attestation, at: new Date().toISOString() })
+      this.store.delete(waits(id))
+      this.store.delete(readyCycles(id))
+    })
+  }
 
   /** Only the live, undecided offer can own a model incident. Neither wait text nor review id identifies a relay. */
   pending() {

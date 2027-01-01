@@ -3,6 +3,7 @@ import type { AssessorHost } from '../app/assessment.ts'
 import { DecisionLedger, evaluateTaskRiskProfile, ScopedRouter } from '../app/scoped-router.ts'
 import type { Store } from '../app/store.ts'
 import { key, reasonText, type Candidate, type Engine, type Trigger } from '../core/index.ts'
+import { requestedMilestone } from '../core/dispatch.ts'
 import { fingerprint, UserContextSchema } from '../jarvis-gateway/contracts.ts'
 import { delegationTaskContext } from '../sources/delegation-context.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -52,7 +53,7 @@ export function internalTaskRiskInput(trigger: Trigger) {
     ...requirements.flatMap(item => [item.scope, item.acceptanceCriteria, item.rework?.reason])].join('\n'),
     requirePlan: requirements.some(item => item.rework?.requiresPlan),
     production: trigger.dispatch.acceptanceSpec?.targetMilestone === 'deployed_prod'
-      || requirements.some(item => item.targetMilestone === 'deployed_prod') || context?.targetMilestone === 'deployed_prod' }
+      || contexts.some(item => requestedMilestone(item) === 'deployed_prod') }
 }
 
 /** A single owner per receiving Engine. Recheck the topology, sources, admission hold
@@ -61,7 +62,7 @@ export class DeterministicAdmission {
   sources?: Pick<SourceRegistry, 'instance'>
   constructor(private readonly config: { instanceId: string; delegationTargets?: readonly unknown[] },
     private readonly store: Store, private readonly engine: Engine,
-    private readonly original: (trigger: Trigger) => DelegationBrief | undefined) {}
+    private readonly original: (trigger: Trigger) => DelegationBrief | 'unauthorized' | undefined) {}
 
   /** A report-only local plan must reach the same result owner as a child report, even without a PR or matter. */
   bindPlanReview(): void {
@@ -69,7 +70,7 @@ export class DeterministicAdmission {
     if (!(router instanceof ScopedRouter)) return
     const options = this.engine['options'], owner = options.resultReview
     if (owner) options.resultReview = { ...owner, reviewLocal: ticket =>
-      owner.reviewLocal?.(ticket) || ticket.mandate.basis.via !== 'delegation' && router.awaitingDesign(ticket) }
+      owner.reviewLocal?.(ticket) || router.awaitingDesign(ticket) }
   }
 
   isInternalLeaf(): boolean {
@@ -113,7 +114,11 @@ export class DeterministicAdmission {
       if (this.engine.candidate(trigger.id)?.evalId !== candidate.evalId) return true
       if (!this.isInternalLeaf()) return false
       const brief = this.original(trigger)
-      if (!brief || brief.requirementRef !== trigger.meta.requirementRef || brief.requirementRef !== trigger.dispatch?.payloadHash
+      // Like a stale evaluation, a revoked command must neither start work nor
+      // fall through to a Router card. Temporary admission holds still retry.
+      if (brief === 'unauthorized') return true
+      if (!brief || brief.title !== trigger.text || brief.requirementRef !== trigger.meta.requirementRef
+        || brief.requirementRef !== trigger.dispatch?.payloadHash
         || workRef !== trigger.meta.delegationId) throw new Error('无法核对原始要求或委派权限，请检查这次交办。')
       const run = () => this.engine.decide(trigger.id, { kind: 'accept', evalId: candidate.evalId,
         title: brief.title, name: 'delegated-work', scope: brief.scope, reason: { code: 'explicitRouted' },

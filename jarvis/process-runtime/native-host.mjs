@@ -1,5 +1,5 @@
 /** Real DSH capabilities for the original Superagent application running in one independent business process. */
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, lstatSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -408,6 +408,19 @@ function protectedWritePath(workspace, requested) {
   if (relative(canonical, physicalSkillRoot(logical))) return;
   return parts.join('/');
 }
+// Check both the requested name and every physical component before each file operation.
+export function checkDocumentWrite(workspace, requested) {
+  const path = protectedWritePath(workspace, requested);
+  const denied = () => new Error('方案文档只能保存在本次任务目录中，不能写入仓库、链接或验证目录。');
+  if (!path || !original.documentPath(path)) throw denied();
+  let current = workspace;
+  for (const part of path.split('/')) {
+    current = join(current, part);
+    const stat = lstatSync(current, { throwIfNoEntry: false });
+    if (stat && (stat.isSymbolicLink() || !stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))) throw denied();
+  }
+  return path;
+}
 const deployDenied = () => new Error('生产发布需要用 jarvis_prod_deploy 单独运行。请先确认仓库、拉取请求和要发布的版本。');
 // The shim can request only an exact candidate. The broker independently
 // checks both proofs and records the submitted operation before the send.
@@ -794,7 +807,7 @@ export class NativeHost {
       typeof policy.prompt !== 'string' || !Number.isSafeInteger(policy.promptRevision) || policy.promptRevision < 0 ||
       policy.complete !== (policy.role === 'orchestrator') || !Array.isArray(policy.skills) || !Array.isArray(policy.tools) || !Array.isArray(policy.allowedTools)) throw new Error('Invalid original Session policy');
     const tools = [...policy.tools];
-    if (this.credentials) {
+    if (this.credentials && !policy.documentOnly) {
       const { tool } = this.credentials;
       if (tools.some(t => t.name === tool.name) || policy.allowedTools.includes(tool.name)) throw new Error('Reserved credential tool name');
       tools.push(tool);
@@ -1482,7 +1495,9 @@ export class NativeHost {
             const sessionId = binding.parent ?? binding.id, ticketId = binding.policy.ticketId;
             const gate = this.operationGate;
             const write = name === 'write' || name === 'edit';
-            const path = gate && write ? protectedWritePath(binding.cwd, args?.file_path) : undefined;
+            const document = binding.policy.documentOnly;
+            const path = document && write ? checkDocumentWrite(binding.cwd, args?.file_path)
+              : gate && write ? protectedWritePath(binding.cwd, args?.file_path) : undefined;
             const operationGate = gate && write ? { open: input => gate.open({ ...input, path }) } : gate;
             const authorize = () => this.owner('authorize', { sessionId, operation: 'tool', toolName: name,
               fileInvocation: { assignmentId, nativeFileAccess: nativeFileAccess() } }, execution.signal);
@@ -1506,6 +1521,8 @@ export class NativeHost {
               },
               skills: binding.externalSkills, authorizeImage: authorize, check: () => {
                 this.capabilityAdmission(); execution.signal?.throwIfAborted();
+                if (document !== binding.policy.documentOnly || document && write && checkDocumentWrite(binding.cwd, args?.file_path) !== path)
+                  throw new Error('这次文档工作的目录或权限已变化。');
                 if (gate && (this.operationGate !== gate || this.bindings.get(binding.id) !== binding ||
                     write && path !== protectedWritePath(binding.cwd, args?.file_path) ||
                     binding.policy.ticketId !== ticketId || binding.assignmentId !== assignmentId ||

@@ -1,3 +1,6 @@
+import { resumePlanningHandoffs, verifyPlanningAttestation } from './recover-planning-handoff.ts'
+import { delegatedDocumentHandoff, documentPath, permitsDocumentTool, documentWork, delegatedWorkOf, recordDocumentEvidence } from '../core/delegated-work.ts'
+import { requiresPersistedDesignReview, ScopedRouter } from '../app/scoped-router.ts'
 /** Composition of the original complete application in an independent organization owner. */
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -49,7 +52,7 @@ import { verifyResearchCandidate, type ResearchRepair } from './research-verific
 import { ResearchDraftSearches } from './research-draft-worker.ts'
 import { handoffTicket, receiveHandoff } from './handoff.ts'
 import { GithubSourceFact } from './github-source-inspection.ts'
-import { TaskMaterialBundleSchema, TaskMaterialRequirementSchema, taskRequirementsForTarget, type TaskMaterialBindingInput, type TaskMaterialBundle } from './task-materials.ts'
+import { MaterialToolSchema, TaskMaterialBundleSchema, TaskMaterialRequirementSchema, taskRequirementsForTarget, type TaskMaterialBindingInput, type TaskMaterialBundle } from './task-materials.ts'
 import { TaskFiles, requiresMaterialProof, verifyHostAttestedConstraints, type ArtifactInput } from './task-files.ts'
 import { ArtifactReferenceSchema, artifactIdentity, repositoryHandoffError, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
@@ -581,6 +584,9 @@ export class OriginalProcess {
 
   private async stageReport(ticket: Ticket, artifacts: ArtifactInput[], receipt: ResearchReceipt | undefined,
     ready: boolean, openPull = false): Promise<StagedReport> {
+    if (documentWork(delegatedWorkOf(ticket)) && (openPull || receipt || artifacts.some(file => !ticket.acceptanceSpec || !documentPath(file.path))
+      || !delegatedDocumentHandoff(ticket, latestAssignment(ticket), 'binding')))
+      throw new Error('这次只接受任务目录中的方案文档或评审意见。')
     const snapshot = this.inbound.researchSource(ticket)
     const applied = receipt?.autoRepair && this.runtime.store.get(researchFailures(receipt.assignmentId))?.[0]
     if (artifacts.length) await this.refreshExportBinding(ticket)
@@ -668,7 +674,9 @@ export class OriginalProcess {
         }
         const request = {
           ...identity(ticket, assignment), ...source, source: trigger.source, triggerId: trigger.id, decisionId: ticket.decisionId,
-          createdAt: ticket.createdAt, prepareCommand, tools: this.workerCapabilities(ticket).tools,
+          createdAt: ticket.createdAt,
+          ...(assignment.documentBinding ? { tools: this.workerCapabilities(ticket).tools.filter(tool => tool === 'read') }
+            : { prepareCommand, tools: this.workerCapabilities(ticket).tools }),
           environment: Object.fromEntries(environment.filter(variable => variable.owner === 'executor')
             .map(variable => [variable.key, variable.value])),
         }
@@ -706,7 +714,7 @@ export class OriginalProcess {
         }
         // A verified project without Git still owns its configured directory command. A directory
         // created earlier by artifact delivery is not proof that the command ran.
-        if (!result.managed && result.project && prepareCommand) {
+        if (!assignment.documentBinding && !result.managed && result.project && prepareCommand) {
           const digest = fingerprint([ticket.execution?.directory, prepareCommand])
           if (binding.prepared !== digest || !ticket.execution?.directory || !existsSync(ticket.execution.directory)) {
             await prepareDirectory()
@@ -861,10 +869,12 @@ export class OriginalProcess {
           requirements: current => current.mandate.basis.via === 'delegation' ? this.inbound.operationRequirements(current)
             : this.delegated.materialRequirementsFor(current.origin.triggerId) ?? [],
           permits: (current, assignment, tool) => this.activeExplicitAssignment(current)
+            && this.permitsWorkerStage(current, tool)
             && !this.pump.workerStopPending(current.id, current.decisionId)
-            && !this.delegated.remote(current, assignment) && this.capabilityDrain.resume(current)
+            && !this.delegated.remote(current, assignment)
+            && this.capabilityDrain.resume(current)
             && hasOperationGrant(tool, this.workerCapabilities(current).tools),
-        }, ticket, repositoryOperation(name), assignmentId),
+        }, ticket, this.workerOperation(ticket, name), assignmentId),
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
         promptContext: input => this.taskPromptContext(input),
         ...workspaceWire && this.workspaceHooks(workspaceWire),
@@ -889,9 +899,9 @@ export class OriginalProcess {
           }
           return this.delegated.resolveHelp(args)
         },
-        parentRepository: this.parentRepository, githubDraft: { tools: ticket => [...this.githubDraftWorker.tools(ticket), ...this.draftFileTools(ticket)] },
-        modelVerificationTools: ticket => this.modelVerificationTools(ticket),
-        researchTools: ticket => this.researchDraftTools(ticket),
+        parentRepository: this.parentRepository, githubDraft: { tools: ticket => this.designOnly(ticket) ? [] : [...this.githubDraftWorker.tools(ticket), ...this.draftFileTools(ticket)] },
+        modelVerificationTools: ticket => this.designOnly(ticket) ? [] : this.modelVerificationTools(ticket),
+        researchTools: ticket => this.designOnly(ticket) ? [] : this.researchDraftTools(ticket),
         prepareTicket: ticket => {
           this.delegated.bindInitialTargets(ticket)
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
@@ -910,7 +920,9 @@ export class OriginalProcess {
               registry.register(ticket, grant)
             }
           }
-          if (!ticket.completionPolicy && ticket.mandate.basis.via === 'delegation') {
+          if (documentWork(delegatedWorkOf(ticket))) {
+            ticket.completionPolicy ??= { mode: 'all_deliverables', reportRequired: true, requiredPulls: [], deliverables: [] }
+          } else if (!ticket.completionPolicy && ticket.mandate.basis.via === 'delegation') {
             const skills = this.workerCapabilities(ticket).skills
             const scopeRole = pullRole(ticket.mandate.basis.scope?.pullRole ?? ticket.mandate.basis.scope?.role)
             const coordinatorOrReleaser = (this.config.delegationTargets?.length ?? 0) > 0
@@ -991,6 +1003,11 @@ export class OriginalProcess {
             }
           }
           await this.recoverResearchBeforeRestart()
+          if (!options.managementOnly && resumePlanningHandoffs({ config, store: this.runtime.store, engine: this.runtime.engine,
+            departments: this.departments, inbound: this.inbound,
+            held: ticket => this.retries.pending(ticket) || this.capabilityDrain.frozen || this.draining || !!this.closing
+              || this.pump.workerStopPending(ticket.id, ticket.decisionId) }) === 'blocked')
+            process.emitWarning('原方案的审核暂时无法恢复，已保留等待记录。请重新核对委派、文档和部门权限。')
         },
         authorizeCapabilityStop: operationId => this.capabilityDrain.authorizeStop(operationId),
         engine: { resumeCompletedCommands: true,
@@ -1003,6 +1020,7 @@ export class OriginalProcess {
           delegation: { authorize: trigger => this.inbound?.authorize(trigger), revalidate: mandate => this.inbound?.revalidate(mandate) ?? false },
           resultReview: {
             reviewLocal: ticket => {
+              if (documentWork(delegatedWorkOf(ticket))) return true
               const scope = this.business.scope(ticket)
               if (!scope || !materials.mustNotTouch) return !!scope
               if (scope.items.length || ticket.acceptanceSpec || ticket.joinBarrier ||
@@ -1046,6 +1064,10 @@ export class OriginalProcess {
             canRetry: ticket => !this.retries.pending(ticket) && !this.departments?.held(ticket),
             ownsFailedReview: (ticket, assignment, review) => this.delegated.ownsFailedReview(ticket, assignment, review),
             request: (ticket, assignment, review, retry) => {
+              if (assignment.documentBinding && !retry) {
+                this.documentEvidence(ticket, assignment)
+                runtime!.store.tickets.save(ticket)
+              }
               // A retained department wait resumes through its original ready/resume path after the new review CAS is staged.
               if (this.departments?.held(ticket)) return
               const view = reviewView(runtime!.store, ticket.id, assignment.id, review, runtime!.masterId, false)
@@ -1071,7 +1093,8 @@ export class OriginalProcess {
                 tools: target.tools.filter(tool => this.workerCapabilities(ticket).tools.includes(tool)) }))
                 .filter(target => target.tools.length && this.readyTargets.has(target.instanceId))),
               user_path_evidence: 'For user-facing changes, send independent testers and reviewers the original acceptance criteria and exact build. Require the normal user role and starting screen, visible entry, actions actually performed, result after reload, downstream effects and trace or screenshot references for that build. API-only tests, direct state injection and deployment health cannot prove a visible flow. For production claims check the deployed version within existing authority. When verified, include a single separate line starting with "生产实测 " followed by one JSON object in the final acceptance summary. Use keys version (deployed build), role (user or caller), entry (actual starting point), action (performed operation), observed (read-back and downstream results), evidence (trace or screenshot location). For a batch, emit one such line for each production matter and include its matterId. Each value must be an actual observation of at most 240 characters. For non-UI releases use the actual caller and functional operation. Omit the record if evidence is missing. If unavailable, record the gap and continue verification or report the blocker.',
-              instruction: 'Start with orchestrator_read using dossier. Check the original request, complete review, all later inputs and prior results before handoff. Follow unread_resources. Join the original review JSON from offset 0 using each next_resource and next_offset for complete versions in generated.artifacts. If stale, discard earlier pages and restart at offset 0. Skip covered rows. Batch small missing reads with resources. Put verified findings, version and authorized delegation/... or artifact references in the instructions for remaining_work. Never direct a child to read your ticket/... resources. Judge every original goal and completion condition against actual evidence for the delivered version. A child completion is only a result to review. Use orchestrator_result_review: accept only with sufficient evidence, otherwise continue the remaining work under the same mandate. If the producer cannot execute, choose a direct department with suitable responsibility and tools and retain the reason. When 2+ independent direct child departments can verify the same immutable version simultaneously (for example independent testing and quality review on the same commit/artifacts), pass their instance IDs together in target_instance_ids to execute them in parallel and receive one combined result review. Continue from the registered version and remaining work; the business owner queries and confirms the old execution stopped before handoff. Connection loss or an unknown result is not evidence of no changes. If a necessary direct department is missing, use orchestrator_department_wait with the responsibility, all required tools and the remaining instructions. The original review resumes when a suitable department is ready. Ask the user through the original group conversation if the task needs a different goal or more authority. Do not report completion to the user before acceptance.' }), host.inspectDelegation ? ticket.id : undefined, retry)
+              instruction: assignment.documentBinding ? 'Read the registered report and any attached document versions. Accept the assigned plan or review only. A valid independent design_review vote can be approved or rejected. Return the decision to the parent. Do not request code, pull requests, deployment or child departments.'
+                : 'Start with orchestrator_read using dossier. Check the original request, complete review, all later inputs and prior results before handoff. Follow unread_resources. Join the original review JSON from offset 0 using each next_resource and next_offset for complete versions in generated.artifacts. If stale, discard earlier pages and restart at offset 0. Skip covered rows. Batch small missing reads with resources. Put verified findings, version and authorized delegation/... or artifact references in the instructions for remaining_work. Never direct a child to read your ticket/... resources. Judge every original goal and completion condition against actual evidence for the delivered version. A child completion is only a result to review. Use orchestrator_result_review: accept only with sufficient evidence, otherwise continue the remaining work under the same mandate. If the producer cannot execute, choose a direct department with suitable responsibility and tools and retain the reason. When 2+ independent direct child departments can verify the same immutable version simultaneously (for example independent testing and quality review on the same commit/artifacts), pass their instance IDs together in target_instance_ids to execute them in parallel and receive one combined result review. Continue from the registered version and remaining work; the business owner queries and confirms the old execution stopped before handoff. Connection loss or an unknown result is not evidence of no changes. If a necessary direct department is missing, use orchestrator_department_wait with the responsibility, all required tools and the remaining instructions. The original review resumes when a suitable department is ready. Ask the user through the original group conversation if the task needs a different goal or more authority. Do not report completion to the user before acceptance.' }), host.inspectDelegation ? ticket.id : undefined, retry)
             },
           } },
         scope: { scope: input => input.source === 'delegation'
@@ -1206,7 +1229,9 @@ export class OriginalProcess {
             const ticket = runtime!.store.tickets.get(ticketId)
             this.departments.validateResume(ticketId, assignmentId, reviewId, target, ticket ? this.departmentTargets(ticket) : [])
             await this.prepareReview(ticketId, target, assignmentId, reviewId, rework)
-            return this.departments.resume(ticketId, assignmentId, reviewId, target, summary, rework)
+            // Commit the resumed assignment and its stage before delegation admission can run.
+            return runtime!.sessions.applyRouterCommand(() =>
+              this.departments.resume(ticketId, assignmentId, reviewId, target, summary, rework))
           } catch (error) {
             this.departments.failedResume(ticketId, assignmentId, reviewId, target)
             throw error
@@ -1288,6 +1313,16 @@ export class OriginalProcess {
       this.business = new BusinessVerification(runtime.store, observer, ticket => this.delegated.businessProducers(ticket), {
         ...materials, materialGrants: this.materialGrants ?? observer?.materialGrants, verificationOutputs,
       })
+      const requests = runtime.engine.router.requests
+      const scoped = requests instanceof ScopedRouter ? requests : undefined
+      if (scoped) {
+        scoped.isCoordinator = id => {
+          const target = config.delegationTargets?.find(t => t.instanceId === id)
+          return [target?.role, target?.roleSkill, ...target?.roleSkills ?? [], ...target?.workerSkills ?? []]
+            .some(role => pullRole(role) === 'coordinator')
+        }
+        this.business.requireDesignApproval = ticket => scoped.requireDesignApproval(ticket)
+      }
       const releaseOwner = observer as (typeof observer & { beforeRelease?(input: ReleaseCheck): Promise<CurrentRemoteState> })
       host.registerReleaseCheck?.(async input => {
         if (!releaseOwner?.beforeRelease || this.closing || this.draining || runtime!.lifetime.aborted)
@@ -1317,6 +1352,7 @@ export class OriginalProcess {
       // The runtime replaces both arrays on catalog refresh and grant changes.
       // Keep the executor on the current verified catalog, including revocations.
       this.delegated = new DelegationExecutor({
+        delegatedWork: scoped?.delegatedWork.bind(scoped),
         ...materials, verificationOutputs, materialContractRequired: !host.taskMaterials,
         supplyAction: host.supplyAction, missingMaterial: host.missingMaterial?.bind(host),
         inspectSubmission: async (ticket, target) => {
@@ -1455,6 +1491,25 @@ export class OriginalProcess {
       && liveTicket(ticket) && assignment?.state === 'running' && !this.localCleanup.has(assignment.id) && ticket.mandate.strength === 'explicit'
       && !this.retries.pending(ticket) && !this.departments.held(ticket)
   }
+  private designOnly(ticket: Ticket) {
+    const requests = this.runtime.engine?.router.requests
+    if (documentWork(delegatedWorkOf(ticket))) return true
+    if (requests instanceof ScopedRouter) return requests.awaitingDesign(ticket)
+    return ticket.acceptanceSpec?.targetMilestone === 'deployed_prod'
+      || requiresPersistedDesignReview(this.runtime.store, ticket, this.config.instanceId)
+  }
+  private permitsWorkerStage(ticket: Ticket, tool: string) {
+    if (documentWork(delegatedWorkOf(ticket))) return permitsDocumentTool(tool, ticket.acceptanceSpec)
+      && !!delegatedDocumentHandoff(ticket, latestAssignment(ticket), 'binding')
+    return !this.designOnly(ticket) || permitsDocumentTool(tool) || tool === 'web_search' || tool === 'web_fetch'
+  }
+  /** Local operations without material prerequisites still require a current stage grant. */
+  private workerOperation(ticket: Ticket, name: string) {
+    const tool = repositoryOperation(name)
+    if (MaterialToolSchema.safeParse(tool).success && !this.permitsWorkerStage(ticket, tool))
+      throw new Error('方案通过独立评审前，只能读取材料并按要求提交方案或评审意见。')
+    return tool
+  }
   private modelVerificationTools(ticket: Ticket) {
     const verify = this.host.modelVerification, assignment = latestAssignment(ticket)
     if (!verify || !assignment || !this.activeExplicitAssignment(ticket) || this.delegated.remote(ticket, assignment)
@@ -1471,7 +1526,7 @@ export class OriginalProcess {
       ticketId: z.string().min(1), assignmentId: z.string().min(1), decisionId: z.string().min(1), selection: VerificationSelection,
     }).parse(raw)
     const ticket = this.runtime.store.tickets.get(ticketId)
-    if (this.config.instanceId !== 'root' || !ticket || ticket.decisionId !== decisionId
+    if (this.config.instanceId !== 'root' || !ticket || this.designOnly(ticket) || ticket.decisionId !== decisionId
       || latestAssignment(ticket)?.id !== assignmentId || !this.activeExplicitAssignment(ticket)
       || this.pump.workerStopPending(ticket.id, decisionId) || !this.workerCapabilities(ticket).tools.includes('run_model_verification'))
       throw new Error('Original model verification authorization changed')
@@ -1479,10 +1534,10 @@ export class OriginalProcess {
     if (scope && step) return { ...step, workRef: scope.workRef }
   }
   canRequestGithubDraft(ticket: Ticket): boolean {
-    return this.activeExplicitAssignment(ticket) && this.workerCapabilities(ticket).tools.some(tool => ['write', 'edit', 'bash', 'pwsh'].includes(tool))
+    return !this.designOnly(ticket) && this.activeExplicitAssignment(ticket) && this.workerCapabilities(ticket).tools.some(tool => ['write', 'edit', 'bash', 'pwsh'].includes(tool))
   }
   canReadDeliveredGithubFile(ticket: Ticket): boolean {
-    return this.activeExplicitAssignment(ticket) && this.workerCapabilities(ticket).tools.includes('read')
+    return !this.designOnly(ticket) && this.activeExplicitAssignment(ticket) && this.workerCapabilities(ticket).tools.includes('read')
   }
   private draftFileTools(ticket: Ticket) {
     const assignment = latestAssignment(ticket), read = this.host.readDeliveredGithubFile
@@ -1544,7 +1599,7 @@ export class OriginalProcess {
   }
   private originalResearchWorker(ticket: Ticket): boolean {
     const tools = this.workerCapabilities(ticket).tools
-    return ticket.assignments.length === 1 && this.activeExplicitAssignment(ticket)
+    return ticket.assignments.length === 1 && !this.designOnly(ticket) && this.activeExplicitAssignment(ticket)
       && !this.capabilityDrain.operationId && !this.delegated.remote(ticket)
       && tools.includes('read') && tools.includes('write')
   }
@@ -1775,6 +1830,23 @@ export class OriginalProcess {
         || assignment.report?.state === 'failed' || assignment.report?.state === 'blocked')
       throw new Error('当前报告未交付成功，不能沿用上次的验收结果')
   }
+  designApprovalForTicket(ticket: Ticket | undefined) {
+    const router = this.runtime.engine.router.requests
+    return ticket && router instanceof ScopedRouter ? router.designApproval(ticket) : undefined
+  }
+
+  private documentEvidence(ticket: Ticket, assignment: Assignment) {
+    const files = this.taskFiles.links(this.config.instanceId, ticket.id).filter(item => item.assignmentId === assignment.id)
+    const instanceId = this.config.instanceId
+    const documents = files.map(({ version }) => {
+      if (!version) throw new Error('找不到这次提交的文档版本。')
+      // A cold read verifies the entire immutable file. Subsequent reads recheck its file identity.
+      this.taskFiles.read({ artifact: { instanceId, ticketId: ticket.id, assignmentId: assignment.id, version }, offset: 0, limit: 1 })
+      return { path: version.path, version }
+    })
+    recordDocumentEvidence(ticket, assignment, documents, workerDecisionHistory(this.runtime.store, ticket, instanceId))
+  }
+
   private verifyOriginalResult(ticket: Ticket, assignment: Assignment, summary?: string): void {
     if (isPullTicket(this.runtime.store, ticket)) {
       if (!this.delegated.helpReady(ticket, assignment, true))
@@ -1789,6 +1861,20 @@ export class OriginalProcess {
             throw new Error('请先核实当前报告对应的 Worker 已结束执行')
         }
       }
+    }
+    if (assignment.documentBinding) {
+      if (ticket.planningAttestation || ticket.mandate.basis.via === 'delegation' && !ticket.mandate.basis.delegation.delegatedWork)
+        verifyPlanningAttestation(this.runtime.store, ticket, assignment)
+      const proof = assignment.documentEvidence
+      this.documentEvidence(ticket, assignment)
+      if (!isDeepStrictEqual(proof, assignment.documentEvidence) || !delegatedDocumentHandoff(ticket, assignment))
+        throw new Error('本次提交的文档或评审记录已变化，请重新核对。')
+    }
+    const router = this.runtime.engine.router.requests
+    if (router instanceof ScopedRouter) {
+      if (summary !== undefined || assignment.resultReviews?.at(-1)?.decision?.kind === 'accept')
+        router.requireResultApproval(ticket, assignment)
+      else router.requireDesignApproval(ticket)
     }
     if (ticket.mandate.basis.via === 'delegation') return this.verifyResearchResult(ticket, assignment)
     this.business.verify(ticket, assignment, summary)

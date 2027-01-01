@@ -8,6 +8,7 @@ const identifier = z.string().min(1).max(500).refine(value =>
 export { identifier as VerificationReferenceSchema }
 const text = z.string().max(20000).refine(value => !!value.trim() && value.isWellFormed())
 const digest = z.string().regex(/^[a-f0-9]{64}$/)
+export { digest as AcceptanceSpecDigestSchema }
 const criterion = z.strictObject({ id: identifier, description: text })
 
 /** Input fields are separate so the orchestrator cannot choose a digest or supply verification facts. */

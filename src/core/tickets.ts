@@ -1,3 +1,4 @@
+import { bindDocumentAssignment, delegatedDocumentHandoff, delegatedWorkOf, documentWork } from './delegated-work.ts'
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { transferWorkerHelp, workerHelpPending, workerHelpWaiting } from './worker-help.ts'
 import { key } from './ids.ts'
@@ -140,6 +141,13 @@ export class Tickets extends EnginePart {
       // The original worker and delegated assignment readers both page this text. Keep the original
       // instructions and include the complete criteria. No authorization is parsed from this projection.
       if (ticket.execution) ticket.execution.assignment = [ticket.execution.assignment, JSON.stringify(pinned)].filter(Boolean).join('\n\n')
+    }
+    const work = delegatedWorkOf(ticket)
+    if (documentWork(work) && ticket.mandate.basis.via === 'delegation') {
+      const { requestHash, targetInstanceId } = ticket.mandate.basis.delegation
+      if (!requestHash || !targetInstanceId || primary?.dispatch?.payloadHash !== requestHash ||
+        primary.dispatch.acceptanceSpec?.acceptanceSpecDigest !== ticket.acceptanceSpec?.acceptanceSpecDigest) throw new UserError('commandConflict')
+      bindDocumentAssignment(ticket, assignment, targetInstanceId, work, requestHash)
     }
     bindCompletionPolicy(ticket, true)
     this.repo.tickets.save(ticket)
@@ -565,6 +573,7 @@ export class Tickets extends EnginePart {
     if (!liveTicket(ticket)) return
     const current = latestAssignment(ticket)
     if (outcome === 'completed' || outcome === 'merged') {
+      if (current?.documentBinding && (outcome !== 'completed' || !delegatedDocumentHandoff(ticket, current))) return
       if (!preservesAssignmentPolicy(ticket)) return
       if (ticket.completionPolicy !== undefined && !reportOnly(ticket.completionPolicy)
         && evaluateCompletionPolicy(this.reportedWork(ticket))?.outcome !== outcome) return
@@ -635,6 +644,11 @@ export class Tickets extends EnginePart {
     if (replaced?.executionTarget) assignment.executionTarget = replaced.executionTarget
     if (replaced?.executionTargets?.length) assignment.executionTargets = [...replaced.executionTargets]
     if (replaced?.continuation) assignment.continuation = { ...replaced.continuation }
+    const previous = latestAssignment(ticket)
+    if (previous?.documentBinding) {
+      const { instanceId, work, requestHash } = previous.documentBinding
+      bindDocumentAssignment(ticket, assignment, instanceId, work, requestHash)
+    }
     ticket.assignments.push(assignment)
     if (replaced) transferWorkerHelp(ticket, assignment.id)
     delete ticket.delivery

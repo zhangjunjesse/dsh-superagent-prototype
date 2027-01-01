@@ -129,11 +129,13 @@ export class Engine {
       const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
       if (handedBack) throw new UserError('handedBackHere')
       const trigger = this.tickets.attachable(ticketId, triggerId)
-      this.evals.withdraw(trigger)
+      // Tickets.attach revalidates delegated inputs. Keep the pending command
+      // visible until its receipt replaces the queue as evidence of ownership.
       this.tickets.attach(ticketId, trigger, note)
       this.dispatch.answer(trigger)
       this.dispatch.commit(trigger, { outcome: 'applied', ticketId,
         inputId: this.repo.tickets.get(ticketId)!.inputs.find(input => input.kind === 'trigger' && input.triggerId === triggerId)?.id })
+      this.evals.withdraw(trigger)
       this.evals.routed(triggerId, ticketId)
       this.tickets.wake(ticketId)
       return this.repo.tickets.get(ticketId)!

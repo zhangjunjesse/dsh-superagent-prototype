@@ -1,3 +1,5 @@
+import { permitsDocumentTool, delegatedWorkOf, documentWork, delegatedDocumentHandoff } from '../core/delegated-work.ts'
+import { MaterialToolSchema } from '../process-runtime/task-materials.ts'
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -97,6 +99,9 @@ const routerEnvelopes = family<RouterEnvelope>('router:envelope:')
 const routerBindings = family<{ requestId: string; routerRequestSeq: number }>('router:binding:')
 const planningOnly = '首轮只准备方案，说明步骤、风险和恢复办法。独立评审通过前不要执行。'
 function stepInstructions(step: NonNullable<RouterEnvelope['planStep']>): string {
+  if (step.stage === 'planning' && !step.planEvidenceId)
+    return step.unassigned ? '请先准备方案，说明步骤、风险和恢复办法。方案确认前不要执行。'
+      : '请根据反馈补齐方案，说明步骤、风险和恢复办法。方案确认前不要执行。'
   if (step.stage === 'planning') return '请根据反馈重新准备方案，修改后的方案仍需独立评审。不要执行。'
   if (step.stage === 'execution') return `方案 ${step.planEvidenceId} 已由 ${step.reviewerInstanceId} 独立评审通过。请只在原授权范围内执行，涉及发布仍需用户明确确认。`
   return `只评审方案 ${step.planEvidenceId}，不要执行。核对方案原文和依据后，用 orchestrator_report 提交，state 选 ready，decisions 中写一条决定，title 填 design_review，evidence 填 ${step.planEvidenceId}，chosen 填 approved 或 rejected，situation 和 rationale 写明情况和理由。缺少方案原文时请先索取。`
@@ -225,7 +230,7 @@ declare module '@deepseek-ai/cordis' {
  */
 export const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
-const designTools = new Set(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'todo_write'])
+const designTools = new Set(['read', 'read_image', 'read_project_repository', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'todo_write'])
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them. Inspect job_output with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Do not poll.'
@@ -944,6 +949,7 @@ export class Sessions {
       routing: (kind === 'department' ? '请核对待选部门是否符合要求。' : '使用 orchestrator_result_review 选择 continue，传递已核实的方案内容或有权读取的材料。') +
         (planStep.stage === 'design_review' ? '只交给一个未参与撰写方案的部门。' : '') + stepInstructions(planStep) })
     const work: RouterWork = { ...basis, requestId, text, ...(target && { ticketId: target.id, assignmentId: latestAssignment(target)?.id }),
+      ...(!target && trigger.source === 'delegation' && { delegationTriggerId: trigger.id }),
       ...(retry && { nativeRelayId: retryRelay(retry.id, retry.turn, retry.deliverySeq) }) }
     return { work, kind, ownerId, triggerId: trigger.id, retry, planStep, ...(typeof card.review_id === 'string' && { reviewId: card.review_id }) }
   }
@@ -1089,7 +1095,8 @@ export class Sessions {
       const decision = scoped.store.decisions.get(key('decision', ownerId))
       if (!decision || decision.evalId !== ownerId || !decision.triggerIds.includes(triggerId)) return
       const ticket = decision.ticketId ? scoped.store.tickets.get(decision.ticketId) : undefined
-      const first = work.assignmentId ? ticket?.assignments.find(item => item.id === work.assignmentId) : ticket?.assignments[0]
+      const first = work.assignmentId ? ticket?.assignments.find(item => item.id === work.assignmentId) :
+        decision.kind === 'accept' ? ticket?.assignments[0] : undefined
       return { id: decision.id, kind: 'dispatch', ticketId: ticket?.id, assignmentId: first?.id,
         outcome: decision.kind === 'accept' ? 'accepted' : decision.kind === 'unavailable' ? 'deferred' : 'rejected',
         targets: ticket && first ? scoped.router.participants(ticket, first) : undefined,
@@ -1111,12 +1118,37 @@ export class Sessions {
       evidenceRef: review?.evidenceRef, targets }
   }
 
+  /** The pending evaluation carries the authenticated parent assignment. Instructions
+   * are for the participants only. They are never read back as stage authority. */
+  private assignmentGuidance(request: ScopedRouterRequest) {
+    const scoped = this.host.scoped
+    const envelope = scoped?.store.get(routerEnvelopes(request.requestId))
+    if (!scoped || envelope?.kind !== 'candidate') return
+    const candidate = scoped.candidate(envelope.triggerId)
+    if (!candidate || candidate.evalId !== envelope.ownerId) return
+    const basis = candidate.thread.evaluating?.basis
+    const work = basis?.via === 'delegation' ? basis.delegation.delegatedWork : undefined
+    if (work?.kind === 'planning') {
+      const format = scoped.store.triggers.get(envelope.triggerId)?.dispatch?.acceptanceSpec
+        ? '请把方案文档放在任务目录中。' : '请直接提交文字方案，不能写入文件。'
+      return { delegatedWork: work,
+        routing: '本次只负责方案。请整理需求、验收标准、风险和恢复方法。' + format + '不要修改代码或创建拉取请求。' }
+    }
+    if (work?.kind === 'design_review') return { delegatedWork: work,
+      routing: stepInstructions({ stage: 'design_review', planEvidenceId: work.planEvidenceId, authors: work.authors, planSummary: undefined }) }
+    if (work?.kind === 'execution') return { delegatedWork: work, routing:
+      (work.requiresDesignReview ? '方案 ' + work.designApproval.planEvidenceId + ' 已通过独立评审。' : '') +
+      '请完成上级安排的执行或验证工作，按原验收要求提交证据。合并或上线仍需用户确认。' }
+    if (work?.kind === 'coordinate') return { delegatedWork: work, routing:
+      (work.requiresDesignReview ? planningOnly : '') + '由你安排各部门协作，核对全部验收要求后再将结果交回上级。' }
+    if (request.riskProfile.requiresDesignReview && basis?.via !== 'delegation') return { routing: planningOnly }
+  }
+
   private routerDelivery(request: ScopedRouterRequest) {
     const { sessionId, nativeRequestId, attribution, routerRequestSeq, workStateBrief, riskProfile } = request
     const card = JSON.parse(request.text)
     const text = JSON.stringify({ ...card, attribution, routerRequestSeq,
-      ...(riskProfile.requiresDesignReview && (card.kind === 'candidate' || card.kind === 'resume_candidate') &&
-        { routing: planningOnly + '收到上级委派时，只完成上级指定的当前步骤，将结果交回上级核对。' }),
+      ...this.assignmentGuidance(request),
       workStateBrief: JSON.parse(workStateBrief), riskProfile })
     return { sessionId, requestId: nativeRequestId, text, mode: 'steer' as const }
   }
@@ -1399,9 +1431,11 @@ export class Sessions {
       name === 'orchestrator_department_wait' && kind !== 'review' ||
       (name === 'orchestrator_department_defer' || name === 'orchestrator_department_resume') && kind !== 'department')
       throw new Error('这项操作不属于当前请求。')
-    if (candidate && request.riskProfile.requiresDesignReview && scoped.store.triggers.get(triggerId)?.source !== 'delegation'
-      && name === 'orchestrator_route') {
-      for (const item of items) if (item.kind === 'accept') item.note = [planningOnly, item.note].filter(Boolean).join('\n')
+    if (candidate && name === 'orchestrator_route' && request.riskProfile.requiresDesignReview) {
+      const basis = candidate.thread.evaluating?.basis
+      // Design and execution assignments already carry the owner's exact continuation.
+      if (basis?.via !== 'delegation' || basis.delegation.delegatedWork?.kind === 'coordinate')
+        for (const item of items) if (item.kind === 'accept' && !item.note) item.note = planningOnly
     }
     const step = envelope.planStep
     if (step && name === 'orchestrator_department_wait') input.instructions = continuation(step, String(input.instructions))
@@ -1410,12 +1444,13 @@ export class Sessions {
       const resume = name === 'orchestrator_department_resume'
       const decision = (resume ? { ...input, kind: 'continue' } : input.decision) as
         { kind: string; instructions: string; target_instance_id?: string; target_instance_ids?: string[] } | undefined
-      if (decision?.kind !== 'continue') throw new Error('方案还需独立评审和执行，不能提前完成任务。')
+      if (decision?.kind !== 'continue') throw new Error(step.stage === 'planning' && !step.planEvidenceId
+        ? '方案还没满足交付要求，请先补齐方案。' : '方案还需独立评审和执行，不能提前完成任务。')
       const target = decision.target_instance_id ?? scoped.router.instanceId
       if (step.stage === 'design_review' && (decision.target_instance_ids || step.authors.includes(target)))
         throw new Error('请由其他部门独立评审这份方案。')
       if (step.stage === 'planning' && (decision.target_instance_ids || !step.unassigned && !step.authors.includes(target)))
-        throw new Error('方案还没通过独立评审，请交回原部门修改。')
+        throw new Error(step.planEvidenceId ? '方案还没通过独立评审，请交回原部门修改。' : '请把方案交回原部门修改。')
       if (!resume) decision.instructions = continuation(step, decision.instructions)
     }
     const run = this.routerRuns.get(request.sessionId)
@@ -1444,7 +1479,11 @@ export class Sessions {
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   private designOnly(ticket: Ticket): boolean {
-    return ticket.mandate.basis.via !== 'delegation' && !!this.host.scoped?.router.awaitingDesign(ticket)
+    return documentWork(delegatedWorkOf(ticket)) || !!this.host.scoped?.router.awaitingDesign(ticket)
+  }
+  private documentWrite(ticket: Ticket, name: string) {
+    return (name === 'write' || name === 'edit') && permitsDocumentTool(name, ticket.acceptanceSpec)
+      && !!delegatedDocumentHandoff(ticket, latestAssignment(ticket), 'binding')
   }
   private authorizeNative(sessionId: string, operation: 'request' | 'tool' | 'delivery' | 'bind', toolName?: string,
     invocationAssignment?: string): number | undefined {
@@ -1464,9 +1503,12 @@ export class Sessions {
     if (!ticket) throw new Error('Session does not belong to this application')
     if (this.host.localTicket?.(ticket) === false) throw new Error('Ticket execution belongs to a child instance')
     if (!liveTicket(ticket)) throw new Error('Ticket ended; new work needs a new authorized ticket')
-    if (operation === 'tool' && toolName && !designTools.has(toolName) && (WORK_TOOLS.includes(toolName) ||
-      ['orchestrator_prepare_github_draft', 'orchestrator_commit_github_draft', 'orchestrator_deliver_github_draft'].includes(toolName)) &&
-      this.designOnly(ticket)) throw new Error('方案通过独立评审前，只能读取材料并提交方案或评审意见。')
+    if (operation === 'tool' && toolName && (WORK_TOOLS.includes(toolName) || MaterialToolSchema.safeParse(toolName).success)) {
+      if (documentWork(delegatedWorkOf(ticket)) && !permitsDocumentTool(toolName, ticket.acceptanceSpec))
+        throw new Error(ticket.acceptanceSpec ? '方案工作只能读取材料和编写文档。' : '本次只能读取材料并以文字提交方案或评审意见。')
+      if (!designTools.has(toolName) && this.designOnly(ticket) && !this.documentWrite(ticket, toolName))
+        throw new Error('方案通过独立评审前，只能读取材料并提交方案或评审意见。')
+    }
     if (operation === 'tool' && toolName && WORK_TOOLS.includes(toolName)) {
       const ceiling = this.host.workerTools?.(ticket)
       if (ceiling && !ceiling.includes(toolName)) throw new Error('Tool is outside the organization or delegated capability')
@@ -1485,9 +1527,11 @@ export class Sessions {
       ...(request && { routerRequestSeq: request.routerRequestSeq, routerRequestId: request.requestId,
         routerNativeRequestId: request.nativeRequestId, attribution: request.attribution }),
       ...(stopCandidate && { routerStopCandidate: true }),
+      ...(!master && ticket && documentWork(delegatedWorkOf(ticket)) && { documentOnly: true as const }),
       allowedTools: request ? ['skill', 'read', 'read_image']
         : master ? ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
-        : WORK_TOOLS.filter(name => (!ceiling || ceiling.includes(name)) && (!designOnly || designTools.has(name))) }
+        : WORK_TOOLS.filter(name => (!ceiling || ceiling.includes(name)) && (!ticket || !documentWork(delegatedWorkOf(ticket)) || permitsDocumentTool(name, ticket.acceptanceSpec))
+          && (!designOnly || designTools.has(name) || this.documentWrite(ticket!, name))) }
   }
   private promptContext(id: string, version: PromptVersion, worker?: Ticket, selectedSkills?: readonly string[]): PromptContext {
     const ticket = worker ?? this.routerTicket(id)
@@ -1515,7 +1559,9 @@ export class Sessions {
     const selectedSkills = ticket && this.host.workerSkills ? [...this.host.workerSkills(ticket)].sort() : undefined
     const promptContext = this.promptContext(sessionId, version, ticket, selectedSkills)
     const composed = this.host.prompts.compose(version.config, authority.role, ticket ? this.host.environment(ticket) : undefined, promptContext)
-    const prompt = bindRoleInstructions(composed, version.config, authority.role)
+    const prompt = bindRoleInstructions(composed, version.config, authority.role) + (authority.documentOnly
+      ? ticket?.acceptanceSpec ? '\n本次只编写方案或评审文档。请把文档放在任务目录内，不能修改仓库、发布代码或提交代码验证结果。'
+        : '\n本次只能读取材料并以文字提交方案或评审意见。不能修改或提交文件、发布代码或提交代码验证结果。' : '')
     const hideReply = master && this.host.routerCanReply?.() === false
     const tools = this.host.tools({ id: sessionId as SessionId }, ticket)
       .filter(tool => tool.name === 'orchestrator_reply' ? !hideReply : !resultReply).sort(byName)

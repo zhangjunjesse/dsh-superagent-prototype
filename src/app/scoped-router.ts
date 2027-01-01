@@ -2,13 +2,19 @@
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { key, reportReference, type Assignment, type Reply, type ResultReview, type Ticket } from '../core/index.ts'
-import { currentRouterRequest, type RouterFailureCode, type RouterRecovery, type RouterRequestIdentity,
+import { assignmentTargets, delegatedDocumentHandoff, delegatedWorkOf, designDigest, DesignApprovalSchema, documentWork, matchesDelegatedWork,
+  type DelegatedWork, type DesignApproval } from '../core/delegated-work.ts'
+import { dispatchAcceptance } from '../core/dispatch.ts'
+import { matchesReviewedContent } from '../core/result-reviews.ts'
+import { currentRouterRequest, matchesRetryRelay, type RouterFailureCode, type RouterRecovery, type RouterRequestIdentity,
   type RouterRequestRecord, type RouterTurnFailure } from '../core/router-recovery.ts'
 import { family, record } from '../kv.ts'
 import type { Store } from './store.ts'
 import { ResolveHelpSchema } from './help.ts'
 import { workerDecisionHistory } from './worker-decisions.ts'
-import { verifiedWorkerDecisions } from '../process-runtime/delegation-contract.ts'
+import { verifiedCurrentLineages, verifiedDecisionLineages, verifiedWorkerDecisions } from '../process-runtime/delegation-contract.ts'
+import { commandIndex, incoming as submissions, matchesDelegationCommand, verifiedDelegationSubmission } from '../process-runtime/delegation-submission.ts'
+import { delegationTaskContext } from '../sources/delegation-context.ts'
 import type { DelegationBinding } from '../process-runtime/delegation-executor.ts'
 import { isPullTicket } from '../process-runtime/pull-policy.ts'
 
@@ -82,8 +88,13 @@ export class DecisionLedger {
   constructor(private readonly store: Storage, private readonly instanceId: string) { identifier.parse(instanceId) }
 
   dispatch(workRef: string, decisionId: string): DecisionEntry | undefined {
-    const saved = this.store.get(entries(key(key(this.instanceId, workRef), decisionId)))
-    if (saved?.kind === 'dispatch' && saved.workRef === workRef && saved.instanceId === this.instanceId && saved.id === decisionId)
+    return DecisionLedger.readDispatch(this.store, this.instanceId, workRef, decisionId)
+  }
+
+  /** A historical inspection must not open a second writable Store on another owner's directory. */
+  static readDispatch(store: Pick<Storage, 'get'>, instanceId: string, workRef: string, decisionId: string): DecisionEntry | undefined {
+    const saved = store.get(entries(key(key(instanceId, workRef), decisionId)))
+    if (saved?.kind === 'dispatch' && saved.workRef === workRef && saved.instanceId === instanceId && saved.id === decisionId)
       return entrySchema.parse(saved)
   }
 
@@ -136,6 +147,8 @@ export class DecisionLedger {
 
 export interface RouterWork {
   workRef: string
+  /** Original authenticated source of a candidate that does not have a ticket yet. */
+  delegationTriggerId?: string
   /** Stable logical relay id. Recovery addresses can predate the sequence suffix. */
   requestId: string
   nativeRelayId?: string
@@ -162,9 +175,15 @@ export interface ScopedRouterRequest extends RouterRequestIdentity {
   text: string
 }
 interface WorkState {
+  /** Older scopes only have a hashed address and may have to be identified by plan.ticketId. */
+  instanceId?: string; workRef?: string
   epoch: number; turns: number; bytes: number; pending?: string
   latestSeq?: number
   planFirst?: boolean; independent?: boolean; singleTarget?: boolean
+  /** Frozen with the dispatch. A later change of department roles cannot move design ownership. */
+  designOwnerInstanceId?: string
+  /** The delegating router must verify the owner's approval, without running its own plan. */
+  coordinatorRequiresDesignReview?: boolean
   plan?: { authors: string[]; ticketId?: string; assignmentId?: string; evidenceRef?: string
     reviewerInstanceId?: string; reviewAssignmentId?: string; reviewed?: boolean }
 }
@@ -179,6 +198,7 @@ interface Request extends RouterRequestRecord, z.infer<typeof RequestSchema> {
 const serial = record<number>('router:request-seq')
 const scopes = family<WorkState>('router:scope:')
 const planOwners = family<string>('router:plan-owner:')
+const departmentWaits = family<{ ticketId: string; assignmentId: string; decisionId: string }>('process-department:wait:')
 // The first single-child selection precedes its outgoing submit. Continuations carry their own fixed targets.
 const selections = family<string | { target: string }>('process-delegation:route:')
 const outgoing = family<DelegationBinding>('process-delegation:out:')
@@ -186,6 +206,570 @@ const outgoing = family<DelegationBinding>('process-delegation:out:')
 const helpRecords = family<{ id: string; ticketId: string; assignmentId: string; decision?: unknown }>('process-delegation:help:')
 const requests = family<Request>('router:request:')
 const pending = family<RouterRequestIdentity & { workRef: string; instanceId: string }>('router:pending:')
+
+const ownerMismatch = () => new Error('无法核对这项任务的原始派工和方案记录。')
+
+function workScope(store: Store, instanceId: string, workRef: string) {
+  const state = store.get(scopes(key(instanceId, workRef)))
+  if (state?.instanceId !== undefined && state.instanceId !== instanceId ||
+    state?.workRef !== undefined && state.workRef !== workRef) throw ownerMismatch()
+  return state
+}
+
+function requestForTicket(name: string, row: Request, ticket: Ticket) {
+  const decision = row.decision
+  const linked = row.ticketId === ticket.id || decision?.id === ticket.decisionId ||
+    decision?.ticketId === ticket.id && (decision.kind !== 'dispatch' || decision.outcome === 'accepted' ||
+      decision.assignmentId !== undefined)
+  // Validate before filtering by namespace. A damaged row can lose every hint
+  // about its instance while still naming this ticket or its original decision.
+  if (linked && (!identifier.safeParse(row.instanceId).success || !identifier.safeParse(row.requestId).success ||
+    name !== requests(key(row.instanceId, row.requestId)) ||
+    decision?.instanceId !== undefined && decision.instanceId !== row.instanceId))
+    throw ownerMismatch()
+  return linked
+}
+
+/** A damaged instance field cannot hide a request identified by its address or its decision. */
+function belongsToInstance(name: string, row: Request, instanceId: string) {
+  const addressed = typeof row.requestId === 'string' && name === requests(key(instanceId, row.requestId))
+  if (!addressed && row.instanceId !== instanceId && row.decision?.instanceId !== instanceId) return false
+  if (!addressed || row.instanceId !== instanceId ||
+    row.decision?.instanceId !== undefined && row.decision.instanceId !== instanceId) throw ownerMismatch()
+  return true
+}
+
+function persistedRequestRefs(store: Store, instanceId: string, ticket: Ticket) {
+  const refs = new Set<string>()
+  for (const name of store.keys(requests)) {
+    const row = store.get(name)
+    if (!row) continue
+    // A request created before the ticket may only be linked through the local plan.
+    const linked = requestForTicket(name, row, ticket) || !row.ticketId && !row.decision?.ticketId &&
+      store.get(scopes(key(instanceId, row.workRef)))?.plan?.ticketId === ticket.id
+    if (linked && belongsToInstance(name, row, instanceId)) refs.add(row.workRef)
+  }
+  return refs
+}
+
+/** Engine.routed persists an attach as a routed reason on the original evaluation. */
+function genuineFollowup(store: Store, ticket: Ticket, bound: RouterDecision): boolean {
+  if (bound.assignmentId || bound.id === ticket.decisionId) return false
+  const saved = store.decisions?.get?.(bound.id)
+  if (!saved || saved.id !== bound.id || saved.ticketId && saved.ticketId !== ticket.id) return false
+  const kind: string = saved.kind
+  if (bound.outcome === 'rejected') return kind === 'stop' && saved.ticketId === ticket.id
+  return bound.outcome === 'deferred' && (kind === 'attach' ||
+    (kind === 'ignore' || kind === 'unavailable') &&
+    !!saved.reason?.some(reason => reason.code === 'routed' && reason.values?.ticket === ticket.id))
+}
+
+/** Check the address as well as the contents. A damaged dispatch must never look absent.
+ * Later rejected or deferred dispatches can legitimately share the ticket ID. */
+function originalDispatchRef(store: Store, instanceId: string, ticket: Ticket, refs: ReadonlySet<string>) {
+  const direct = new Set([...refs].map(ref => entries(key(key(instanceId, ref), ticket.decisionId))))
+  let original: string | undefined
+  for (const name of store.keys(entries)) {
+    const entry = store.get(name)
+    if (!direct.has(name) && entry?.id !== ticket.decisionId &&
+      !(entry?.kind === 'dispatch' && entry.outcome === 'accepted' && entry.ticketId === ticket.id)) continue
+    if (!entry || original !== undefined || entry.kind !== 'dispatch' ||
+      entry.instanceId !== instanceId || entry.ticketId !== ticket.id || entry.id !== ticket.decisionId ||
+      !identifier.safeParse(entry.workRef).success || name !== entries(key(key(instanceId, entry.workRef), ticket.decisionId)))
+      throw ownerMismatch()
+    // Only an accepted ticket with its original department wait can defer dispatch.
+    if (entry.outcome !== 'accepted') {
+      const owner = workScope(store, instanceId, entry.workRef)?.designOwnerInstanceId
+      const first = ticket.assignments[0]
+      if (entry.outcome !== 'deferred' || !first || entry.assignmentId !== first.id ||
+        owner && owner !== instanceId || !canDeferDispatch(store, ticket)) throw ownerMismatch()
+      const wait = store.get(departmentWaits(key('department-wait', instanceId, ticket.id, first.id)))
+      if (wait?.ticketId !== ticket.id || wait.assignmentId !== first.id || wait.decisionId !== ticket.decisionId ||
+        !first.resultReviews?.some(review => departmentEvidence(first, review))) throw ownerMismatch()
+    }
+    original = entry.workRef
+  }
+  return original
+}
+
+function canDeferDispatch(store: Store, ticket: Ticket) {
+  const decision = store.decisions?.get?.(ticket.decisionId)
+  return decision?.kind === 'accept' && decision.ticketId === ticket.id && decision.id === ticket.decisionId &&
+    decision.audit?.admission !== 'deterministic'
+}
+
+function workHint(store: Store, ticket: Ticket) {
+  const source = store.triggers?.get(ticket.origin.triggerId)
+  return source?.source === 'jarvis' ? source.meta.workRef : source && key('source-work', source.source, source.id)
+}
+
+/** The ordinal index can locate the original work after its dispatch was lost.
+ * It recovers obligations only. An index entry never proves approval. */
+function decisionIndexWorkRefs(store: Store, instanceId: string | undefined, ticket: Ticket) {
+  const addresses = new Set(store.keys(order).map(name => store.get(name)))
+  const found: { instanceId: string; workRef: string }[] = []
+  for (const name of store.keys(scopes)) {
+    const address = key(name.slice(scopes.prefix.length), ticket.decisionId)
+    if (!addresses.has(address)) continue
+    const state = store.get(name)
+    if (!state) throw ownerMismatch()
+    // A recovery attestation can bind today's assignment, but cannot change
+    // whether the original mandate and scope predate typed delegation.
+    const basis = ticket.mandate.basis
+    let { instanceId: owner, workRef } = state
+    if (owner === undefined && workRef === undefined && state.designOwnerInstanceId === undefined &&
+      state.coordinatorRequiresDesignReview === undefined &&
+      (basis.via !== 'delegation' || basis.delegation.delegatedWork === undefined)) {
+      const original = store.get(entries(address))
+      if (original?.kind !== 'dispatch' || original.outcome !== 'accepted' || original.id !== ticket.decisionId ||
+        original.ticketId !== ticket.id || !original.assignmentId || original.assignmentId !== ticket.assignments[0]?.id ||
+        (basis.via === 'delegation' && original.workRef !== basis.delegation.delegationId))
+        throw ownerMismatch()
+      owner = original.instanceId
+      workRef = original.workRef
+    }
+    if (!owner || !workRef || !identifier.safeParse(owner).success || !identifier.safeParse(workRef).success ||
+      name !== scopes(key(owner, workRef))) throw ownerMismatch()
+    if (instanceId === undefined || owner === instanceId) found.push({ instanceId: owner, workRef })
+  }
+  return found
+}
+
+/** Read and write paths must agree on a single work identity. A trigger supplies a
+ * lookup hint only, never a replacement for a committed request or delegation. */
+function ownerReferences(store: Store, instanceId: string, ticket: Ticket) {
+  const basis = ticket.mandate.basis
+  const delegated = basis.via === 'delegation' ? basis.delegation.delegationId : undefined
+  const bound = store.get(planOwners(key(instanceId, ticket.id)))
+  const hint = workHint(store, ticket)
+  const refs = persistedRequestRefs(store, instanceId, ticket)
+  for (const match of decisionIndexWorkRefs(store, instanceId, ticket)) refs.add(match.workRef)
+  if (delegated !== undefined) refs.add(delegated)
+  if (bound !== undefined) refs.add(bound)
+  let planScope: { name: string; state: WorkState } | undefined
+  for (const name of store.keys(scopes)) {
+    const state = store.get(name)
+    if (state?.plan?.ticketId !== ticket.id) continue
+    if (planScope || state.instanceId !== undefined && state.instanceId !== instanceId) throw ownerMismatch()
+    planScope = { name, state }
+    if (state.workRef !== undefined) refs.add(state.workRef)
+  }
+  const addresses = new Set(refs)
+  if (typeof hint === 'string' && hint) addresses.add(hint)
+  const original = originalDispatchRef(store, instanceId, ticket, addresses)
+  if (original) refs.add(original)
+  const ref = refs.values().next().value
+  if (refs.size > 1 || refs.size && !identifier.safeParse(ref).success) throw ownerMismatch()
+  if (ref && planScope && planScope.name !== scopes(key(instanceId, ref))) throw ownerMismatch()
+  const usableHint = typeof hint === 'string' && hint && (!planScope || planScope.name === scopes(key(instanceId, hint)))
+  return { ref, original, bound, delegated, planScope, hint: usableHint ? hint : undefined }
+}
+
+/** Verify the Engine acceptance independently of any later router session. */
+function engineAcceptance(store: Store, instanceId: string | undefined, ticket: Ticket) {
+  const basis = ticket.mandate.basis
+  const submission = basis.via === 'delegation' ? store.get(submissions(basis.delegation.delegationId)) : undefined
+  const decision = store.decisions?.get?.(ticket.decisionId)
+  const triggerId = ticket.origin.triggerId
+  const trigger = basis.via === 'delegation' ? store.triggers?.get(triggerId) : undefined
+  if (basis.via === 'delegation') {
+    const receipt = store.triggers?.disposition?.(triggerId)?.consumption
+    const dispatch = trigger?.dispatch
+    if (receipt !== undefined || dispatch?.commandId !== undefined) {
+      if (receipt?.outcome !== 'applied' || receipt.triggerId !== triggerId || receipt.ticketId !== ticket.id ||
+        receipt.decisionId !== ticket.decisionId || dispatch?.commandId !== undefined &&
+        (receipt.commandId !== dispatch.commandId || receipt.payloadHash !== dispatch.payloadHash)) throw ownerMismatch()
+    }
+    if (submission === undefined && (decision?.audit?.admission === 'deterministic' ||
+      dispatch?.commandId !== undefined || store.get(commandIndex(triggerId)) !== undefined)) throw ownerMismatch()
+  }
+  if (!decision) {
+    if (submission !== undefined) throw ownerMismatch()
+    return
+  }
+  if (decision.id !== ticket.decisionId || decision.kind !== 'accept' || decision.ticketId !== ticket.id) throw ownerMismatch()
+  if (submission !== undefined)
+    verifiedDelegationSubmission(store, { ticket, decision }, submission, instanceId ?? submission.request.targetInstanceId)
+  const saved = decision.mandate?.basis
+  if (basis.via !== 'delegation') {
+    if (saved?.via === 'delegation' || decision.audit?.admission === 'deterministic') throw ownerMismatch()
+    return decision
+  }
+  if (saved?.via !== 'delegation' || !Array.isArray(decision.triggerIds) ||
+    !decision.triggerIds.includes(ticket.origin.triggerId)) throw ownerMismatch()
+  const db = saved.delegation, tb = basis.delegation
+  if (db.delegationId !== tb.delegationId || db.parentInstanceId !== tb.parentInstanceId ||
+    db.parentTicketId !== tb.parentTicketId || db.parentAssignmentId !== tb.parentAssignmentId ||
+    db.parentDecisionId !== tb.parentDecisionId || !isDeepStrictEqual(db.delegatedWork ?? null, tb.delegatedWork ?? null))
+    throw ownerMismatch()
+  const targets = [instanceId, db.targetInstanceId, tb.targetInstanceId, trigger?.meta.targetInstanceId,
+    submission?.request.targetInstanceId].filter(id => id !== undefined)
+  if (new Set(targets).size > 1) throw ownerMismatch()
+  if (decision.audit?.admission === 'deterministic') {
+    const ref = decision.audit.requirementRef
+    const sourceTriggerId = trigger && delegationTaskContext(trigger)?.source.triggerId
+    if (decision.triggerIds.length !== 1 || typeof ref !== 'string' || !ref.trim() ||
+      typeof sourceTriggerId !== 'string' || !sourceTriggerId.trim() || sourceTriggerId !== decision.audit.originalTriggerId ||
+      trigger?.id !== ticket.origin.triggerId || trigger.meta.delegationId !== tb.delegationId ||
+      trigger.meta.requirementRef !== ref || trigger.dispatch?.payloadHash !== undefined && trigger.dispatch.payloadHash !== ref)
+      throw ownerMismatch()
+  }
+  return decision
+}
+
+function persistedOwnerState(store: Store, instanceId: string, ticket: Ticket) {
+  const decision = engineAcceptance(store, instanceId, ticket)
+  const { ref, original, bound, delegated, hint, planScope } = ownerReferences(store, instanceId, ticket)
+  const workRef = ref ?? hint
+  const saved = workRef ? workScope(store, instanceId, workRef) : planScope?.state
+  // Resolve the upstream owner before checking local stages, including when
+  // the scope was first created by a later review of an automatic admission.
+  const work = decision?.mandate?.basis.via === 'delegation' && decision.mandate.basis.delegation.delegatedWork
+  let state = saved
+  if (saved && work && work.kind === 'execution' && delegated && store.get(submissions(delegated)) !== undefined) {
+    if (saved.designOwnerInstanceId !== undefined && saved.designOwnerInstanceId !== work.designOwnerInstanceId)
+      throw ownerMismatch()
+    if (!saved.plan) state = { ...saved, designOwnerInstanceId: work.designOwnerInstanceId }
+  }
+  if (state?.plan?.ticketId && state.plan.ticketId !== ticket.id) throw ownerMismatch()
+  const external = state?.designOwnerInstanceId && state.designOwnerInstanceId !== instanceId
+  if (bound && !external && state?.plan?.ticketId !== ticket.id) throw ownerMismatch()
+  const dispatch = original ? DecisionLedger.readDispatch(store, instanceId, original, ticket.decisionId) : undefined
+  if (original && !dispatch) throw ownerMismatch()
+  if (state && external) {
+    if (state.plan !== undefined || state.planFirst || state.independent ||
+      planningStage(dispatch?.stage) ||
+      workRef !== undefined && persistedRequestPlanning(store, instanceId, workRef, ticket)) throw ownerMismatch()
+    // A coordinator is the parent's sole target. A delegated execution instead
+    // names its upstream design owner, not the worker assigned on this ticket.
+    const incoming = delegatedWorkOf(ticket)
+    const executionFromOwner = incoming?.kind === 'execution' && incoming.designOwnerInstanceId === state.designOwnerInstanceId
+    if (!executionFromOwner) {
+      const targets = [state.designOwnerInstanceId], first = ticket.assignments[0]
+      if (dispatch?.stage !== undefined || typeof state.coordinatorRequiresDesignReview !== 'boolean' ||
+        (bound || original) && !isDeepStrictEqual(dispatch?.targets, targets) ||
+        first && !isDeepStrictEqual(assignmentParticipants(store, instanceId, ticket, first), targets) ||
+        workRef !== undefined && persistedRequestMatches(store, instanceId, workRef, ticket, row =>
+          row.decision?.kind === 'dispatch' && row.decision.id === ticket.decisionId &&
+          (row.decision.stage !== undefined ||
+            row.decision.targets !== undefined && !isDeepStrictEqual(row.decision.targets, targets)))) throw ownerMismatch()
+    }
+  }
+  if (dispatch) {
+    const first = ticket.assignments[0]
+    if (dispatch.targets !== undefined && (!first ||
+      !isDeepStrictEqual(dispatch.targets, assignmentParticipants(store, instanceId, ticket, first)))) throw ownerMismatch()
+    // recordRouterDecision can run before Tickets.create. Only a matching Engine
+    // acceptance can authenticate this unassigned, stage-less receipt.
+    const unscoped = !bound && !external && dispatch.routerRequestSeq === undefined &&
+      dispatch.stage === undefined && dispatch.targets === undefined
+    if (unscoped && dispatch.assignmentId === undefined) {
+      if (!decision) throw ownerMismatch()
+      return { workRef, state }
+    }
+    if (!dispatch.assignmentId || dispatch.assignmentId !== ticket.assignments[0]?.id) throw ownerMismatch()
+    // Automatic leaf admission is the only unscoped receipt with an assignment.
+    // A later review may have created a scope but cannot replace its original audit.
+    if (unscoped && delegated && decision?.audit?.admission !== 'deterministic') throw ownerMismatch()
+  }
+  if (!state && ref && !(delegated && !bound && !dispatch) && decision?.audit?.admission !== 'deterministic')
+    throw ownerMismatch()
+  return { workRef, state }
+}
+
+/** The request records the original risk before a dispatch has a ticket ID.
+ * A later scope update cannot remove an earlier review requirement. */
+function persistedRequestMatches(store: Store, instanceId: string, workRef: string, ticket: Ticket,
+  matches: (row: Request) => boolean) {
+  let found = false
+  for (const name of store.keys(requests)) {
+    const row = store.get(name)
+    if (row?.workRef === workRef && (requestForTicket(name, row, ticket) || !row.ticketId && !row.decision?.ticketId) &&
+      belongsToInstance(name, row, instanceId) && matches(row)) found = true
+  }
+  return found
+}
+
+function planningStage(stage: DecisionEntry['stage']) {
+  return stage === 'planning' || stage === 'design_review'
+}
+
+function persistedRequestPlanning(store: Store, instanceId: string, workRef: string, ticket: Ticket) {
+  return persistedRequestMatches(store, instanceId, workRef, ticket, row => planningStage(row.decision?.stage))
+}
+
+function persistedRequestRequiresDesignReview(store: Store, instanceId: string, workRef: string, ticket: Ticket) {
+  return persistedRequestMatches(store, instanceId, workRef, ticket, row => row.risk?.requiresDesignReview === true)
+}
+
+function requiresPlan(store: Store, instanceId: string, ticket: Ticket, workRef?: string, state?: WorkState) {
+  if (state?.designOwnerInstanceId && state.designOwnerInstanceId !== instanceId) return false
+  return !!(state?.planFirst || state?.plan?.ticketId === ticket.id ||
+    workRef !== undefined && (planningStage(DecisionLedger.readDispatch(store, instanceId, workRef, ticket.decisionId)?.stage) ||
+      persistedRequestPlanning(store, instanceId, workRef, ticket) ||
+      persistedRequestMatches(store, instanceId, workRef, ticket, row => row.risk?.planFirst === true || row.risk?.firstStage === 'planning')))
+}
+
+function recordedDesignReview(store: Store, instanceId: string | undefined, ticket: Ticket, workRef?: string, state?: WorkState) {
+  const basis = store.decisions?.get?.(ticket.decisionId)?.mandate?.basis
+  const work = basis?.via === 'delegation' ? basis.delegation.delegatedWork : undefined
+  return !!(!documentWork(work) && work?.requiresDesignReview || state?.independent || state?.coordinatorRequiresDesignReview ||
+    instanceId && workRef && persistedRequestRequiresDesignReview(store, instanceId, workRef, ticket))
+}
+
+function assignmentParticipants(store: Store, instanceId: string, ticket: Ticket, assignment: Assignment): string[] {
+  const targets = assignmentTargets(assignment, () => {
+    const first = store.get(selections(ticket.origin.triggerId))
+    return typeof first === 'string' ? first : first?.target
+  })
+  return !targets.length || targets[0] === 'local' ? [instanceId] : targets
+}
+
+/** Apply the same evidence and participant checks at commit and on historical replay. */
+function matchesContinuation(instanceId: string, review: ResultReview, next: Assignment, actors: readonly string[]) {
+  const decision = review.decision
+  if (!next.continuation || typeof review.id !== 'string' || !review.id.trim() ||
+    review.id !== next.continuation.reviewId || !identifier.safeParse(review.evidenceRef).success ||
+    decision?.kind !== 'continue' || decision.assignmentId !== next.id ||
+    typeof decision.instructions !== 'string' || !decision.instructions.trim() ||
+    decision.instructions !== next.continuation.instructions) return false
+  const { targetInstanceId, targetInstanceIds } = decision
+  if (targetInstanceIds !== undefined && (!Array.isArray(targetInstanceIds) ||
+    targetInstanceId !== undefined && !isDeepStrictEqual(targetInstanceIds, [targetInstanceId]))) return false
+  const targets = targetInstanceIds ?? [targetInstanceId ?? 'local']
+  return isDeepStrictEqual(actors, targets.map(target => target === 'local' ? instanceId : target))
+}
+
+/** Resolve the exact committed assignment, not the last stage mentioned for the job.
+ * Every continuation has two durable halves: Core's review decision and the router entry. */
+function committedRoute(store: Store, instanceId: string, ticket: Ticket, assignment: Assignment, workRef: string, history?: DecisionEntry[], legacyCoordinator = false) {
+  const assigned = originalAssignment(ticket, assignment)
+  const actors = assignmentParticipants(store, instanceId, ticket, assigned)
+  if (!assigned.continuation) {
+    const dispatch = DecisionLedger.readDispatch(store, instanceId, workRef, ticket.decisionId)
+    if (ticket.assignments[0]?.id === assigned.id && dispatch?.assignmentId === assigned.id &&
+      dispatch.ticketId === ticket.id && dispatch.outcome === 'accepted' && isDeepStrictEqual(dispatch.targets, actors)) return dispatch
+    return
+  }
+  const previous = ticket.assignments[ticket.assignments.indexOf(assigned) - 1]
+  const review = previous?.resultReviews?.at(-1)
+  if (previous?.state !== 'ended' || previous.endedReason !== 'continuedAfterReview' ||
+    !review || !matchesContinuation(instanceId, review, assigned, actors)) return
+  const matches = (history ?? new DecisionLedger(store, instanceId).forWork(workRef)).filter(entry => entry.ticketId === ticket.id &&
+    entry.kind === 'review' && entry.outcome === 'continue' && entry.assignmentId === previous.id &&
+    (entry.nextAssignmentId === assigned.id || legacyCoordinator && entry.nextAssignmentId === undefined && !entry.stage) &&
+    entry.evidenceRef === review.evidenceRef && entry.summary === review.decision?.summary &&
+    isDeepStrictEqual(entry.targets, actors))
+  if (matches.length === 1) return matches[0]
+}
+
+function planReport(assignment: Assignment, review: ResultReview) {
+  const report = assignment.report
+  if (review.decision?.kind !== 'accept') return report
+  const original = review.acceptedReport
+  if (report?.state === 'ready' && original && original.readyRef === reportReference(assignment)) return original
+}
+
+// Validate the local calendar date before applying the zone offset. Date.parse alone rolls February 30 into March.
+const planTimestamp = z.union([z.iso.datetime({ offset: true, precision: 0 }), z.iso.datetime({ offset: true, precision: 3 })])
+function validTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && planTimestamp.safeParse(value).success && Number.isFinite(Date.parse(value))
+}
+
+function chronological(...times: Array<string | undefined>): boolean {
+  let previous = -Infinity
+  for (const at of times) {
+    if (!validTimestamp(at) || Date.parse(at) < previous) return false
+    previous = Date.parse(at)
+  }
+  return true
+}
+
+function matchesPlanResult(store: Store, instanceId: string, ticket: Ticket, workRef: string,
+  plan: NonNullable<WorkState['plan']>, creator: Assignment, review: ResultReview, history?: DecisionEntry[]) {
+  const report = planReport(creator, review)
+  return plan.ticketId === ticket.id && !plan.reviewAssignmentId && !!plan.assignmentId &&
+    plan.authors.length === 1 && isDeepStrictEqual(assignmentParticipants(store, instanceId, ticket, creator), plan.authors) &&
+    originalAssignment(ticket, creator).id === plan.assignmentId && identifier.safeParse(review.evidenceRef).success &&
+    !departmentEvidence(creator, review) && report?.state === 'waiting' && report.summary === review.summary &&
+    chronological(creator.createdAt, report.at, review.at) &&
+    committedRoute(store, instanceId, ticket, creator, workRef, history)?.stage === 'planning'
+}
+
+function validRequestSession(row: Request) {
+  return RequestSchema.safeParse(row).success && seq.safeParse(row.epoch).success &&
+    row.sessionId === sessionKey(row.instanceId, row.workRef, row.epoch)
+}
+
+function acceptedPlanRequest(store: Store, instanceId: string, workRef: string, ticket: Ticket,
+  creator: Assignment, review: ResultReview, entry: DecisionEntry) {
+  // Read both attempts using the same address, session and assignment checks.
+  const related: Request[] = []
+  for (const name of store.keys(requests)) {
+    const row = store.get(name)
+    if (row?.instanceId === instanceId && row.workRef === workRef && row.ticketId === ticket.id &&
+      row.assignmentId === creator.id && identifier.safeParse(row.requestId).success &&
+      name === requests(key(instanceId, row.requestId)) && validRequestSession(row)) related.push(row)
+  }
+  // The caller already verified the unique accepted ledger entry for this review.
+  const row = related.find(item => item.state === 'decided' && item.routerRequestSeq === entry.routerRequestSeq &&
+    isDeepStrictEqual(item.decision, entry))
+  if (!row) return false
+  const failure = review.modelFailure
+  if (!failure) return row.requestId === review.id
+  if (!chronological(review.at, failure.at, review.decision?.at) ||
+    !matchesRetryRelay(row.requestId, review.id, failure, row.routerRequestSeq) ||
+    failure.reportRef !== reportReference({ id: creator.id, report: planReport(creator, review) })) return false
+  // Pre-scoped retries still bind the exact failure and original producer report.
+  if (failure.routerRequestSeq === undefined) return true
+  return related.some(prior => prior.state === 'failed' && prior.requestId !== row.requestId &&
+    prior.routerRequestSeq === failure.routerRequestSeq &&
+    (failure.sessionId === undefined || prior.sessionId === failure.sessionId) &&
+    (failure.requestId === undefined || prior.requestId === failure.requestId) &&
+    (prior.requestId === review.id || matchesRetryRelay(prior.requestId, review.id, undefined, prior.routerRequestSeq)))
+}
+
+function superseded(attempt: Assignment) {
+  return attempt.endedReason === 'retried' || attempt.endedReason === 'hostRestarted'
+}
+
+function validSupersededAttempt(attempt: Assignment, successor: Assignment) {
+  return attempt.state === 'ended' && superseded(attempt) &&
+    chronological(attempt.createdAt, attempt.endedAt, successor.createdAt) &&
+    (!attempt.report || chronological(attempt.createdAt, attempt.report.at, attempt.endedAt)) &&
+    (attempt.resultReviews ?? []).every(review => chronological(attempt.createdAt, review.at, attempt.endedAt))
+}
+
+/** Execution and coordination share Core's history. A replacement inherits the
+ * review of its original assignment, but still has to follow its own predecessor. */
+function validSuccessor(ticket: Ticket, index: number) {
+  const item = ticket.assignments[index]!, prev = ticket.assignments[index - 1]!
+  if (superseded(prev)) {
+    if (!validSupersededAttempt(prev, item)) return false
+    if (!item.continuation) return true
+  } else if (!item.continuation || prev.state !== 'ended' ||
+    !chronological(prev.createdAt, prev.endedAt, item.createdAt)) return false
+  const assigned = originalAssignment(ticket, item)
+  const source = ticket.assignments[ticket.assignments.indexOf(assigned) - 1]
+  const prior = source?.resultReviews?.at(-1)
+  return source?.state === 'ended' && !!prior && matchesReviewedContent(source.report, prior) &&
+    typeof prior.decision?.summary === 'string' && !!prior.decision.summary.trim() &&
+    chronological(source.createdAt, source.report.at, prior.at, prior.decision.at,
+      source.endedAt, assigned.createdAt, item.createdAt)
+}
+
+/** Both sides of the decision must still be present. A cached reviewed flag is never proof. */
+function verifiedPlanCompletion(store: Store, instanceId: string, ticket: Ticket, workRef?: string, state?: WorkState): boolean {
+  const plan = state?.plan
+  if (!workRef || !plan || plan.reviewed !== true || !plan.assignmentId) return false
+  let index = ticket.assignments.findIndex(item => item.id === plan.assignmentId)
+  // A retry retains the original route. matchesPlanResult checks every link
+  // back to the recorded assignment, including participants and continuation.
+  if (index < 0) return false
+  while (superseded(ticket.assignments[index]!)) {
+    const successor = ticket.assignments[index + 1]
+    if (!successor || !validSupersededAttempt(ticket.assignments[index]!, successor)) return false
+    ++index
+  }
+  const creator = ticket.assignments[index], review = creator?.resultReviews?.at(-1)
+  if (!creator || !review?.decision || !identifier.safeParse(review.id).success ||
+    typeof review.decision.summary !== 'string' || !review.decision.summary.trim() ||
+    !validTimestamp(review.at) || !validTimestamp(review.decision.at) || Date.parse(review.at) > Date.parse(review.decision.at)) return false
+  const history = new DecisionLedger(store, instanceId).forWork(workRef)
+  if (!matchesPlanResult(store, instanceId, ticket, workRef, plan, creator, review, history)) return false
+  const decided = Date.parse(review.decision.at)
+  if (review.decision.kind === 'accept') {
+    if (creator.id !== ticket.assignments.at(-1)?.id || !validTimestamp(creator.report?.at) ||
+      decided > Date.parse(creator.report.at) ||
+      creator.endedAt !== undefined && (!chronological(creator.createdAt, review.decision.at, creator.endedAt) ||
+        ticket.ended && Date.parse(creator.endedAt) > Date.parse(ticket.ended.at)) ||
+      ticket.ended && (!validTimestamp(ticket.ended.at) || decided > Date.parse(ticket.ended.at))) return false
+    const accepted = history.filter(entry => entry.ticketId === ticket.id &&
+      entry.kind === 'review' && entry.outcome === 'accepted' && entry.assignmentId === creator.id &&
+      entry.evidenceRef === review.evidenceRef && entry.summary === review.decision?.summary)
+    return accepted.length === 1 && acceptedPlanRequest(store, instanceId, workRef, ticket, creator, review, accepted[0]!)
+  }
+  if (review.decision.kind !== 'continue' || creator.endedReason !== 'continuedAfterReview') return false
+  const next = ticket.assignments.findIndex(item => item.id === review.decision?.assignmentId)
+  if (next !== index + 1) return false
+  let earliest = decided
+  for (let i = next; i < ticket.assignments.length; i++) {
+    const assignment = ticket.assignments[i]!
+    if (!validSuccessor(ticket, i) || Date.parse(assignment.createdAt) < earliest) return false
+    earliest = Date.parse(assignment.createdAt)
+    const entry = committedRoute(store, instanceId, ticket, assignment, workRef, history)
+    if (entry?.stage !== 'execution' || entry.kind !== 'review' || entry.outcome !== 'continue') return false
+  }
+  return true
+}
+
+function pendingPlan(store: Store, instanceId: string, ticket: Ticket, workRef?: string, state?: WorkState) {
+  return requiresPlan(store, instanceId, ticket, workRef, state) &&
+    !verifiedPlanCompletion(store, instanceId, ticket, workRef, state)
+}
+
+/** Without a verifier, a saved requirement cannot be treated as an approval. */
+export function requiresPersistedDesignReview(store: Store, ticket: Ticket, instanceId?: string): boolean {
+  const checkOwner = (inst: string) => {
+    const { workRef, state } = persistedOwnerState(store, inst, ticket)
+    return recordedDesignReview(store, inst, ticket, workRef, state) || pendingPlan(store, inst, ticket, workRef, state)
+  }
+  if (instanceId) return checkOwner(instanceId)
+
+  // The plan index uses a hash of (instance, ticket). Recover the namespaces
+  // independently of the dispatch itself, which may be missing on a detached read.
+  const instances = new Set(['root']), linked = new Set<string>(), hinted = new Set<string>()
+  const hint = workHint(store, ticket)
+  const basis = ticket.mandate.basis
+  const authority = basis.via === 'delegation' ? basis.delegation : undefined
+  if (authority?.targetInstanceId) linked.add(authority.targetInstanceId)
+  for (const match of decisionIndexWorkRefs(store, undefined, ticket)) linked.add(match.instanceId)
+  // A local plan can predate the explicit owner field. Recover its instance from
+  // the exact scope key of the request or decision, even if the trigger is lost.
+  const plans = new Set<string>()
+  let localReview = false
+  for (const name of store.keys(scopes)) {
+    const state = store.get(name)
+    if (!state) continue
+    instances.add(state.instanceId ?? 'root')
+    if (state.designOwnerInstanceId) instances.add(state.designOwnerInstanceId)
+    if (state.plan?.ticketId !== ticket.id) continue
+    plans.add(name)
+    const owner = state.instanceId ?? state.designOwnerInstanceId
+    if (owner) linked.add(owner)
+    if (recordedDesignReview(store, undefined, ticket, undefined, state)) localReview = true
+  }
+  const collect = (row: Request | DecisionEntry, matched: boolean) => {
+    instances.add(row.instanceId)
+    if (matched || authority && row.workRef === authority.delegationId ||
+      plans.has(scopes(key(row.instanceId, row.workRef)))) linked.add(row.instanceId)
+  }
+  for (const name of store.keys(requests)) {
+    const row = store.get(name)
+    if (!row) continue
+    collect(row, requestForTicket(name, row, ticket))
+    if (hint && row.workRef === hint && !row.ticketId && !row.decision?.ticketId &&
+      name === requests(key(row.instanceId, row.requestId))) hinted.add(row.instanceId)
+  }
+  for (const name of store.keys(entries)) {
+    const entry = store.get(name)
+    if (entry) collect(entry, entry.ticketId === ticket.id || entry.id === ticket.decisionId)
+  }
+  for (const inst of instances) {
+    if (store.get(planOwners(key(inst, ticket.id))) !== undefined ||
+      typeof hint === 'string' && hint && store.get(scopes(key(inst, hint))) !== undefined) linked.add(inst)
+  }
+  // An unticketed request can recover a lost scope, but the same workRef in
+  // another organization cannot override an owner already bound to the ticket.
+  if (!linked.size) for (const inst of hinted) linked.add(inst)
+  if (!linked.size) engineAcceptance(store, undefined, ticket)
+  for (const inst of linked) {
+    if (!identifier.safeParse(inst).success) throw ownerMismatch()
+    if (checkOwner(inst)) localReview = true
+  }
+  return localReview || !!(plans.size && !linked.size) || recordedDesignReview(store, undefined, ticket)
+}
+
 export function pendingRouterRequests(store: Pick<Store, 'keys' | 'get'>) {
   return store.keys(pending).map(name => {
     const item = store.get(name)
@@ -207,9 +791,35 @@ export function departmentEvidence(assignment: Assignment, review: ResultReview)
   return review.evidenceRef === key('department-evidence', assignment.id, review.summary)
 }
 
+/** Core copies the target and continuation only on retries and interrupted Worker recovery.
+ * An ordinary resumed assignment has no right to a former document handoff. */
+function originalAssignment(ticket: Ticket, assignment: Assignment): Assignment {
+  let index = ticket.assignments.findIndex(item => item.id === assignment.id)
+  let current = ticket.assignments[index]
+  if (!current || !isDeepStrictEqual(current, assignment)) throw new Error('派工记录已经变化，请重新核对。')
+  while (index > 0) {
+    const previous = ticket.assignments[index - 1]!
+    if (!superseded(previous)) break
+    if (previous.state !== 'ended' || previous.executionTarget !== current.executionTarget ||
+      !isDeepStrictEqual(previous.executionTargets, current.executionTargets) ||
+      !isDeepStrictEqual(previous.continuation, current.continuation)) throw new Error('重试不能更换原任务或执行部门。')
+    current = previous
+    index--
+  }
+  return current
+}
+
+function approvalDigest(ticket: Ticket, ownerInstanceId: string, ownerTicketId: string) {
+  const digest = dispatchAcceptance(undefined, ticket.acceptanceSpec).acceptanceSpec?.acceptanceSpecDigest
+  if (ticket.assignments.some(a => dispatchAcceptance(undefined, a.acceptanceSpec).acceptanceSpec?.acceptanceSpecDigest !== digest))
+    throw new Error('本次验收要求与原方案不一致。')
+  return designDigest(ownerInstanceId, ownerTicketId, digest)
+}
+
 /** A single active request per work. Other work has independent epochs, native sessions and retry budgets. */
 export class ScopedRouter {
   readonly decisionLedger: DecisionLedger
+  isCoordinator: (target: string) => boolean = () => false
   private dispatch?: { workRef: string; evalId: string }
   constructor(private readonly store: Store, readonly instanceId: string, recovery?: RouterRecovery) {
     this.decisionLedger = new DecisionLedger(store, instanceId)
@@ -228,36 +838,278 @@ export class ScopedRouter {
     return this.dispatch?.workRef === workRef && this.dispatch.evalId === evalId
   }
 
-  /** Reopen the exact phase after a process restart, without trusting a model-supplied stage or participant. */
-  private planFor(workRef: string, ticketId: string) {
-    const state = this.store.get(scopes(key(this.instanceId, workRef)))
-    const plan = state?.plan
-    if (!state?.independent || !plan || plan.ticketId !== ticketId) return
-    return plan
+  private ownerState(ticket: Ticket) {
+    const saved = persistedOwnerState(this.store, this.instanceId, ticket)
+    const owner = saved.state?.designOwnerInstanceId
+    if (!delegatedWorkOf(ticket) && owner && owner !== this.instanceId && !this.isCoordinator(owner)) throw ownerMismatch()
+    return saved
+  }
+
+  private designOwner(ticket: Ticket, state: WorkState): string | undefined {
+    const incoming = delegatedWorkOf(ticket)
+    if (incoming) return incoming.designOwnerInstanceId
+    if (state.designOwnerInstanceId) return state.designOwnerInstanceId
+    // Older coordinators have no inbound stage. Only a real, non-local, persisted
+    // assignment can establish their ownership. No document permission is inferred here.
+    const author = state.plan?.authors[0]
+    if (ticket.mandate.basis.via === 'delegation') return author && author !== this.instanceId ? this.instanceId : undefined
+    // Before localized milestones were normalized the root could have an execution
+    // dispatch to the coordinator with no plan of its own. Check the original target.
+    const original = ticket.assignments[0]
+    const targets = original && this.participants(ticket, original)
+    const target = targets?.length === 1 ? targets[0] : undefined
+    return target && target !== this.instanceId && this.isCoordinator(target) ? target : this.instanceId
+  }
+
+  private hasStageApproval(ticket: Ticket, state?: WorkState, workRef?: string): boolean {
+    // An independent approval already verifies the planning route, the separate
+    // review assignment, its vote and the resulting execution chain.
+    if (this.requiresIndependentReview(ticket, state, workRef)) return !!this.designApproval(ticket)
+    return !pendingPlan(this.store, this.instanceId, ticket, workRef, state)
+  }
+
+  private requiresIndependentReview(ticket: Ticket, state?: WorkState, workRef?: string): boolean {
+    const work = delegatedWorkOf(ticket)
+    return !!(!documentWork(work) && work?.requiresDesignReview ||
+      ticket.acceptanceSpec?.targetMilestone === 'deployed_prod' ||
+      recordedDesignReview(this.store, this.instanceId, ticket, workRef, state))
   }
 
   awaitingDesign(ticket: Ticket): boolean {
-    const workRef = this.store.get(planOwners(key(this.instanceId, ticket.id)))
-    if (!workRef) return false
-    const plan = this.planFor(workRef, ticket.id)
-    if (!plan) throw new Error('找不到这项任务的原方案记录。')
-    return !plan.reviewed
+    try {
+      const incoming = delegatedWorkOf(ticket)
+      if (documentWork(incoming)) return false
+      const { state, workRef } = this.ownerState(ticket)
+      // An untyped legacy leaf cannot organize a review or authorize execution.
+      if (ticket.mandate.basis.via === 'delegation' && !incoming &&
+        (state?.independent || ticket.acceptanceSpec?.targetMilestone === 'deployed_prod') &&
+        (!state || !this.designOwner(ticket, state))) return true
+      return !this.hasStageApproval(ticket, state, workRef)
+    } catch {
+      // Keep reads available when the persisted owner or approval cannot be verified.
+      return true
+    }
   }
 
   participants(ticket: Ticket, assignment: Assignment): string[] {
-    if (assignment.executionTargets?.length) return assignment.executionTargets
-    const first = this.store.get(selections(ticket.origin.triggerId))
-    const target = assignment.executionTarget ?? (typeof first === 'string' ? first : first?.target)
-    return [!target || target === 'local' ? this.instanceId : target]
+    return assignmentParticipants(this.store, this.instanceId, ticket, assignment)
   }
 
-  /** A delegated step returns its result to the parent. Only the owner of the original task advances its plan. */
-  planStep(workRef: string, ticket: Ticket, assignment: Assignment, review: ResultReview) {
-    const plan = this.planFor(workRef, ticket.id)
-    if (!plan || plan.reviewed || ticket.mandate.basis.via === 'delegation') return
+  /** Root continuations keep the same sole owner. Older root review receipts did not
+   * record nextAssignmentId. Accept that layout only for an untyped historical edge,
+   * with the Core successor, review, evidence and original dispatch still intact. */
+  private coordinatorRoute(ticket: Ticket, owner: string, workRef: string, state: WorkState) {
+    const history = this.decisionLedger.forWork(workRef)
+    const legacy = !state.designOwnerInstanceId && !state.plan && ticket.mandate.basis.via !== 'delegation' &&
+      !delegatedWorkOf(ticket) && this.isCoordinator(owner)
+    let last: DecisionEntry | undefined
+    for (const [index, item] of ticket.assignments.entries()) {
+      if (index > 0 && !validSuccessor(ticket, index)) return
+      if (!isDeepStrictEqual(this.participants(ticket, item), [owner])) return
+      const old = legacy && !!item.continuation && !this.store.get(outgoing(key(ticket.id, item.id)))?.request.delegatedWork
+      const entry = committedRoute(this.store, this.instanceId, ticket, item, workRef, history, old)
+      if (!entry || entry.kind !== (item.continuation ? 'review' : 'dispatch')) return
+      last = entry
+    }
+    return last
+  }
+
+  /** Only the committed parent route may create a delegated stage. Reuse a verified
+   * execution approval across development, parallel verification, and later rework. */
+  delegatedWork(ticket: Ticket, assignment: Assignment, target: string): DelegatedWork | undefined {
+    if (ticket.assignments.at(-1)?.id !== assignment.id || !this.participants(ticket, assignment).includes(target))
+      throw new Error('请核对当前任务、派工和执行部门。')
+    const { workRef, state } = this.ownerState(ticket)
+    const incoming = delegatedWorkOf(ticket)
+    if (incoming?.kind === 'planning' || incoming?.kind === 'design_review')
+      throw new Error('请完成上级安排的方案工作并交回结果。')
+    const requiresDesignReview = this.requiresIndependentReview(ticket, state, workRef)
+    const designOwnerInstanceId = (state && this.designOwner(ticket, state)) ?? this.instanceId
+    if (!incoming && state && designOwnerInstanceId !== this.instanceId) {
+      if (target !== designOwnerInstanceId || !this.isCoordinator(designOwnerInstanceId) ||
+        !workRef || !this.coordinatorRoute(ticket, target, workRef, state))
+        throw new Error('请核对负责方案的部门。')
+      return { kind: 'coordinate', designOwnerInstanceId, requiresDesignReview }
+    }
+    const entry = workRef ? committedRoute(this.store, this.instanceId, ticket, assignment, workRef) : undefined
+    if (!entry?.stage || !state) {
+      if (requiresDesignReview || requiresPlan(this.store, this.instanceId, ticket, workRef, state)) throw new Error('无法确认这次派工的工作阶段。')
+      return
+    }
+    if (incoming?.kind === 'execution') {
+      this.requireDesignApproval(ticket)
+      return incoming
+    }
+    const plan = state.plan
+    if (entry.stage === 'planning' || entry.stage === 'design_review') {
+      const initial = originalAssignment(ticket, assignment)
+      if (!plan || plan.reviewed || plan.ticketId !== ticket.id || this.participants(ticket, assignment).length !== 1)
+        throw new Error('无法核对本次方案的派工记录。')
+      if (entry.stage === 'planning' && initial.id === plan.assignmentId && !plan.reviewAssignmentId &&
+        isDeepStrictEqual(plan.authors, [target])) return { kind: 'planning', designOwnerInstanceId }
+      if (entry.stage === 'design_review' && initial.id === plan.reviewAssignmentId && target === plan.reviewerInstanceId &&
+        plan.evidenceRef && entry.planEvidenceId === plan.evidenceRef && !plan.authors.includes(target))
+        return { kind: 'design_review', designOwnerInstanceId, planEvidenceId: plan.evidenceRef, authors: [...plan.authors] }
+      throw new Error('请核对原方案和独立评审部门。')
+    }
+    if (!requiresDesignReview) {
+      if (pendingPlan(this.store, this.instanceId, ticket, workRef, state)) throw new Error('请先核对原方案和审核决定。')
+      return { kind: 'execution', designOwnerInstanceId, requiresDesignReview: false }
+    }
+    const designApproval = this.designApproval(ticket)
+    if (!designApproval) throw new Error('方案还没通过独立评审，暂时不能执行。')
+    return { kind: 'execution', designOwnerInstanceId, requiresDesignReview: true, designApproval }
+  }
+
+  /** A coordinator's authenticated snapshot carries its approval plus the original
+   * reviewer's decision. Neither a summary nor a vote elsewhere in the tree suffices. */
+  private coordinatorApproval(ticket: Ticket, owner: string, workRef: string, state: WorkState) {
+    const assignment = ticket.assignments.at(-1)
+    const entry = this.coordinatorRoute(ticket, owner, workRef, state)
+    if (!assignment || !entry) return
+    const row = this.store.get(outgoing(key(ticket.id, assignment.id)))
+    const work = row?.request.delegatedWork
+    if (work ? work.kind !== 'coordinate' || work.designOwnerInstanceId !== owner || !work.requiresDesignReview
+      : state.designOwnerInstanceId || entry.nextAssignmentId) return
+    const snapshot = row?.snapshot
+    if (!row?.accepted || row.stopped || row.replacement || row.parallelTarget || row.supply || row.error ||
+      row.request.operation !== 'submit' || row.request.parentDecisionId !== ticket.decisionId ||
+      row.request.parentTicketId !== ticket.id || row.request.parentAssignmentId !== assignment.id ||
+      row.request.acceptanceSpec?.acceptanceSpecDigest !== ticket.acceptanceSpec?.acceptanceSpecDigest ||
+      row.request.targetInstanceId !== owner ||
+      !snapshot?.ticketId || !snapshot.assignmentId || snapshot.childInstanceId !== owner ||
+      snapshot.status !== 'completed' && snapshot.status !== 'running' ||
+      snapshot.delegationId !== row.request.delegationId || snapshot.parentTicketId !== ticket.id ||
+      snapshot.parentAssignmentId !== assignment.id || snapshot.receipts[row.request.commandId] !== 'applied' ||
+      !snapshot.designApproval) return
+    const proof = DesignApprovalSchema.parse(snapshot.designApproval)
+    if (proof.ownerInstanceId !== owner || proof.ownerTicketId !== snapshot.ticketId ||
+      proof.acceptanceSpecDigest !== approvalDigest(ticket, owner, snapshot.ticketId)) return
+    const paths = [...verifiedCurrentLineages(snapshot), ...verifiedDecisionLineages(snapshot)]
+    const receipt = snapshot.lineage?.[0]
+    if (!receipt || receipt.parentDecisionId !== ticket.decisionId || receipt.parentInstanceId !== this.instanceId) return
+    const decisions = verifiedWorkerDecisions(snapshot).filter(vote => vote.title === 'design_review' &&
+      vote.instanceId === proof.reviewerInstanceId && paths.some(path => {
+        const first = path[0]!, last = path.at(-1)!
+        return first.parentInstanceId === this.instanceId && first.parentDecisionId === ticket.decisionId &&
+          first.childDecisionId === receipt.childDecisionId &&
+          first.childAssignmentId === proof.reviewAssignmentId && path.length === (owner === vote.instanceId ? 1 : 2) &&
+          last.childInstanceId === vote.instanceId && last.childTicketId === vote.ticketId && last.childAssignmentId === vote.assignmentId
+      }))
+    const vote = decisions[0]
+    if (decisions.length === 1 && vote?.id === proof.reviewDecisionId && vote.chosen === 'approved' &&
+      vote.evidence === proof.planEvidenceId) return proof
+  }
+
+  /** Recompute from the original approved transition, even after a later QA round
+   * has replaced the active assignment. A cached reviewed flag cannot grant authority. */
+  designApproval(ticket: Ticket): DesignApproval | undefined {
+    const incoming = delegatedWorkOf(ticket)
+    if (incoming?.kind === 'planning' || incoming?.kind === 'design_review') return
+    if (incoming?.kind === 'execution') {
+      if (!incoming.requiresDesignReview || ticket.mandate.basis.via !== 'delegation') return
+      const authority = ticket.mandate.basis.delegation
+      if (!matchesDelegatedWork(incoming, authority.parentInstanceId, this.instanceId, authority.parentTicketId,
+        ticket.acceptanceSpec?.acceptanceSpecDigest)) return
+      const proof = DesignApprovalSchema.parse(incoming.designApproval)
+      if (proof.ownerInstanceId === incoming.designOwnerInstanceId &&
+        proof.acceptanceSpecDigest === approvalDigest(ticket, proof.ownerInstanceId, proof.ownerTicketId)) return proof
+      return
+    }
+    const { workRef, state } = this.ownerState(ticket)
+    if (!workRef || !state) return
+    const owner = this.designOwner(ticket, state)
+    if (!owner) return
+    if (owner !== this.instanceId) return this.coordinatorApproval(ticket, owner, workRef, state)
+    const plan = state.plan
+    if (!state.independent || plan?.ticketId !== ticket.id || !plan.reviewed || !plan.reviewAssignmentId ||
+      !plan.evidenceRef || !plan.reviewerInstanceId) return
+    const history = this.decisionLedger.forWork(workRef)
+    const creator = ticket.assignments.find(item => item.id === plan.assignmentId)
+    const created = creator?.resultReviews?.at(-1)
+    if (!creator || !created || committedRoute(this.store, this.instanceId, ticket, creator, workRef, history)?.stage !== 'planning' ||
+      this.reviewStep(ticket, creator, created, { authors: plan.authors, assignmentId: originalAssignment(ticket, creator).id }).stage !== 'design_review') return
+    const reviewer = ticket.assignments.find(item => item.endedReason === 'continuedAfterReview' &&
+      originalAssignment(ticket, item).id === plan.reviewAssignmentId)
+    const review = reviewer?.resultReviews?.at(-1)
+    if (!reviewer || !review || review.decision?.kind !== 'continue') return
+    const reviewEntry = committedRoute(this.store, this.instanceId, ticket, reviewer, workRef, history)
+    if (reviewEntry?.stage !== 'design_review' || reviewEntry.planEvidenceId !== plan.evidenceRef ||
+      reviewEntry.reviewerInstanceId !== plan.reviewerInstanceId) return
+    const next = ticket.assignments.findIndex(item => item.id === review.decision?.assignmentId)
+    if (next < 0) return
+    const routes = ticket.assignments.slice(next).map(item => committedRoute(this.store, this.instanceId, ticket, item, workRef, history))
+    if (routes.some(entry => entry?.stage !== 'execution' || entry.planEvidenceId !== plan.evidenceRef ||
+      entry.reviewerInstanceId !== plan.reviewerInstanceId)) return
+    const execution = routes[0]
+    const step = this.reviewStep(ticket, reviewer, review, plan)
+    if (step.stage !== 'execution' || execution?.stage !== 'execution' || execution.planEvidenceId !== step.planEvidenceId ||
+      execution.reviewerInstanceId !== step.reviewerInstanceId || execution.reviewDecisionId !== step.reviewDecisionId) return
+    return DesignApprovalSchema.parse({ ownerInstanceId: owner, ownerTicketId: ticket.id,
+      planEvidenceId: step.planEvidenceId, reviewerInstanceId: step.reviewerInstanceId, reviewAssignmentId: reviewer.id,
+      reviewDecisionId: step.reviewDecisionId, acceptanceSpecDigest: approvalDigest(ticket, owner, ticket.id) })
+  }
+
+  private isPlanResult(ticket: Ticket, assignment: Assignment, workRef: string, state: WorkState): boolean {
+    const plan = state.plan, review = assignment.resultReviews?.at(-1)
+    return !!(state.planFirst && plan && !plan.reviewed && review &&
+      this.designOwner(ticket, state) === this.instanceId && !this.requiresIndependentReview(ticket, state, workRef) &&
+      matchesPlanResult(this.store, this.instanceId, ticket, workRef, plan, assignment, review))
+  }
+
+  /** Engine checks the result twice inside the same review transaction, before record()
+   * can mark a plan reviewed. This permission never applies to operations or releases. */
+  requireResultApproval(ticket: Ticket, assignment: Assignment): void {
+    this.checkResultApproval(ticket, assignment)
+  }
+
+  private checkResultApproval(ticket: Ticket, assignment: Assignment, reconciled?: RouterRequestIdentity): void {
+    // Document handoffs (including attested historical plans) are checked against
+    // their own binding and evidence. Their parent owns the planning decision.
+    if (documentWork(delegatedWorkOf(ticket))) return this.requireDesignApproval(ticket)
+    const { state, workRef } = this.ownerState(ticket)
+    const active = state?.pending && this.lookup(state.pending)
+    const restoring = active && active.state === 'quarantined' && reconciled &&
+      active.requestId === reconciled.requestId && active.sessionId === reconciled.sessionId &&
+      active.routerRequestSeq === reconciled.routerRequestSeq
+    if (active && (active.state === 'active' || restoring) && active.workRef === workRef && active.ticketId === ticket.id &&
+      active.assignmentId === assignment.id && assignment.id === ticket.assignments.at(-1)?.id &&
+      this.isPlanResult(ticket, assignment, active.workRef, state)) return
+    this.requireDesignApproval(ticket)
+  }
+
+  requireDesignApproval(ticket: Ticket): void {
+    const incoming = delegatedWorkOf(ticket)
+    if (incoming?.kind === 'planning' || incoming?.kind === 'design_review') {
+      if (!delegatedDocumentHandoff(ticket, ticket.assignments.at(-1))) throw new Error('请先核对本次文档和评审记录。')
+      return
+    }
+    const { state, workRef } = this.ownerState(ticket)
+    if (!this.hasStageApproval(ticket, state, workRef))
+      throw new Error('请先核对原方案和独立评审结果。')
+  }
+
+  /** A coordinator can own a plan even when the original task was delegated to it. */
+  planStep(workRef: string, ticket: Ticket, assignment: Assignment, review: ResultReview):
+    ReturnType<ScopedRouter['reviewStep']> | undefined {
+    const { state, workRef: bound } = this.ownerState(ticket)
+    const plan = state?.plan
+    if (bound !== workRef || !state || plan?.ticketId !== ticket.id || plan.reviewed ||
+      this.designOwner(ticket, state) !== this.instanceId) return
+    if (state.independent) return this.reviewStep(ticket, assignment, review, plan)
+    if (state.planFirst && !plan.reviewAssignmentId && originalAssignment(ticket, assignment).id === plan.assignmentId &&
+      isDeepStrictEqual(plan.authors, this.participants(ticket, assignment))) {
+      const unassigned = departmentEvidence(assignment, review)
+      if (unassigned || planReport(assignment, review)?.state !== 'waiting')
+        return { stage: 'planning', authors: plan.authors, unassigned }
+    }
+  }
+
+  private reviewStep(ticket: Ticket, assignment: Assignment, review: ResultReview, plan: NonNullable<WorkState['plan']>) {
     const { authors, evidenceRef: planEvidenceId, reviewerInstanceId } = plan
     const producer = reviewerInstanceId ?? authors[0]
-    if (!producer || assignment.id !== (plan.reviewAssignmentId ?? plan.assignmentId) ||
+    const initial = originalAssignment(ticket, assignment)
+    if (!producer || initial.id !== (plan.reviewAssignmentId ?? plan.assignmentId) ||
       !isDeepStrictEqual(this.participants(ticket, assignment), [producer]) ||
       assignment.resultReviews?.at(-1)?.id !== review.id || assignment.report?.summary !== review.summary)
       throw new Error('当前结果与原方案的派工记录不符。')
@@ -266,10 +1118,13 @@ export class ScopedRouter {
     const snapshot = row?.snapshot
     const ready = assignment.report.state === 'waiting' && (local
       ? review.evidenceRef === key('local-result', assignment.id, 'ready', review.summary, '')
-      : row && !row.parallelTarget && !row.supply && row.reviewId === review.id &&
+      : row?.accepted && !row.parallelTarget && !row.supply && !row.error && !row.stopped && !row.replacement &&
+        row.reviewId === review.id && row.request.operation === 'submit' &&
+        row.request.acceptanceSpec?.acceptanceSpecDigest === ticket.acceptanceSpec?.acceptanceSpecDigest &&
         row.request.parentTicketId === ticket.id && row.request.parentAssignmentId === assignment.id &&
         row.request.parentDecisionId === ticket.decisionId && row.request.targetInstanceId === producer &&
         snapshot?.status === 'completed' && snapshot.delegationId === row.request.delegationId &&
+        snapshot.ticketId && snapshot.assignmentId && snapshot.receipts[row.request.commandId] === 'applied' &&
         snapshot.childInstanceId === producer && snapshot.parentTicketId === ticket.id && snapshot.parentAssignmentId === assignment.id)
     // With on-demand material access the raw prior report stays with its owner. Only the identifier and
     // authorized references in the continuation cross the department boundary.
@@ -278,7 +1133,8 @@ export class ScopedRouter {
       ? { stage: 'design_review' as const, authors, planEvidenceId: review.evidenceRef, planSummary: planText(review) }
       : { stage: 'planning' as const, authors, unassigned: departmentEvidence(assignment, review) }
     const original = ticket.assignments.find(item => item.id === plan.assignmentId)?.resultReviews?.at(-1)
-    if (!planEvidenceId || original?.evidenceRef !== planEvidenceId || original.decision?.assignmentId !== assignment.id ||
+    if (!planEvidenceId || original?.evidenceRef !== planEvidenceId || original.decision?.kind !== 'continue' ||
+      original.decision.assignmentId !== initial.id ||
       assignment.continuation?.reviewId !== original.id || authors.includes(reviewerInstanceId))
       throw new Error('请由其他部门核对同一份方案。')
     // Only this assignment's own recorded decision counts. Neither forwarded decisions nor a text summary can approve it.
@@ -303,9 +1159,8 @@ export class ScopedRouter {
 
   lookup(requestId: string): Request | undefined {
     const row = this.store.get(requests(key(this.instanceId, requestId)))
-    if (row) RequestSchema.parse(row)
     if (row && (row.instanceId !== this.instanceId || row.requestId !== requestId ||
-        row.sessionId !== sessionKey(this.instanceId, row.workRef, row.epoch))) throw new Error('当前任务与会话不匹配。')
+        !validRequestSession(row))) throw new Error('当前任务与会话不匹配。')
     return row
   }
 
@@ -346,8 +1201,32 @@ export class ScopedRouter {
 
   private issue(input: RouterWork, digest: string, risk: TaskRiskProfile, attempt: 1 | 2): RouterAttempt {
     const { instanceId } = this, { workRef, requestId } = input, scope = key(instanceId, workRef)
-    let state = this.store.get(scopes(scope)) ?? { epoch: 1, turns: 0, bytes: 0 }
+    let state = workScope(this.store, instanceId, workRef) ?? { epoch: 1, turns: 0, bytes: 0 }
     if (state.pending || this.store.get(pending(scope))) throw new Error('这项任务还有请求未确认，请先核对上次结果。')
+    // A historical plan-only scope can predate its first Router session.
+    // Initialize counters only for a fresh request, never repair a saved request's identity.
+    if (state.epoch === undefined && state.turns === undefined && state.bytes === undefined &&
+      state.latestSeq === undefined && !this.store.keys(requests).some(name => {
+        const prior = this.store.get(name)
+        return prior?.workRef === workRef && belongsToInstance(name, prior, instanceId)
+      })) state = { ...state, epoch: 1, turns: 0, bytes: 0 }
+    if (!seq.safeParse(state.epoch).success) throw ownerMismatch()
+    // The candidate text retains the parent's full risk. Do not create a second
+    // local planning obligation on an execution already assigned by that parent.
+    if (!state.designOwnerInstanceId && !state.plan) {
+      const origin = input.ticketId ? this.store.tickets?.get(input.ticketId)?.origin?.triggerId : input.delegationTriggerId
+      const submission = origin && this.store.get(commandIndex(origin)) === workRef && this.store.get(submissions(workRef))
+      if (origin && submission && submission.request.delegatedWork?.kind === 'execution') {
+        const request = submission.request, command = submission.commands[request.commandId]
+        const trigger = this.store.triggers.get(origin)
+        if (submission.phase !== 'routed' || submission.admissionFence !== undefined || request.operation !== 'submit' ||
+          request.delegationId !== workRef || request.targetInstanceId !== instanceId ||
+          trigger?.id !== origin || !command || !isDeepStrictEqual(request, command.request) ||
+          !isDeepStrictEqual(trigger, command.trigger) || !matchesDelegationCommand(submission, command, trigger))
+          throw ownerMismatch()
+        state = { ...state, designOwnerInstanceId: submission.request.delegatedWork.designOwnerInstanceId }
+      }
+    }
     const brief = this.buildWorkStateBrief(workRef, input), bytes = Buffer.byteLength(input.text) + Buffer.byteLength(brief)
     if (state.turns >= 16 || state.turns && state.bytes + bytes > 64 * 1024)
       state = { ...state, epoch: increment(state.epoch), turns: 0, bytes: 0 }
@@ -356,8 +1235,10 @@ export class ScopedRouter {
     const row: Request = { ...identity, nativeRequestId: nativeAddress(input, identity, attempt),
       ticketId: input.ticketId, assignmentId: input.assignmentId,
       digest, risk, attempt, brief, epoch: state.epoch, state: 'active' }
-    this.store.set(scopes(scope), { ...state, turns: state.turns + 1, bytes: state.bytes + bytes, pending: requestId, latestSeq: routerRequestSeq,
-      planFirst: state.planFirst || risk.planFirst, independent: state.independent || risk.requiresDesignReview,
+    this.store.set(scopes(scope), { ...state, instanceId, workRef, turns: state.turns + 1, bytes: state.bytes + bytes, pending: requestId, latestSeq: routerRequestSeq,
+      ...(state.designOwnerInstanceId && state.designOwnerInstanceId !== instanceId
+        ? { coordinatorRequiresDesignReview: state.coordinatorRequiresDesignReview || risk.requiresDesignReview }
+        : { planFirst: state.planFirst || risk.planFirst, independent: state.independent || risk.requiresDesignReview }),
       singleTarget: state.singleTarget || risk.tier === 'trivial_readonly' })
     this.store.set(requests(key(instanceId, requestId)), row)
     this.store.set(pending(scope), identity)
@@ -432,7 +1313,7 @@ export class ScopedRouter {
     const row = this.lookup(event.requestId)
     if (!row || row.routerRequestSeq !== event.routerRequestSeq || row.sessionId !== event.sessionId
         || row.state !== 'active' && !(reconciled && row.state === 'quarantined')) throw new Error('上次请求已停止，旧回复没有生效。')
-    const scope = key(this.instanceId, row.workRef), state = this.store.get(scopes(scope))
+    const scope = key(this.instanceId, row.workRef), state = workScope(this.store, this.instanceId, row.workRef)
     if (!state || state.pending !== row.requestId || this.store.get(pending(scope))?.routerRequestSeq !== event.routerRequestSeq)
       throw new Error('这条回复与当前任务不符。')
     return { row, scope, state }
@@ -450,7 +1331,7 @@ export class ScopedRouter {
   }
 
   private finish(row: Request, scope: string, state: WorkState) {
-    this.store.set(scopes(scope), { ...state, pending: undefined })
+    this.store.set(scopes(scope), { ...state, instanceId: this.instanceId, workRef: row.workRef, pending: undefined })
     this.store.delete(pending(scope))
     this.store.set(requests(key(this.instanceId, row.requestId)), row)
   }
@@ -466,15 +1347,94 @@ export class ScopedRouter {
     })
   }
 
-  private record(row: Request, scope: string, state: WorkState, decision: RouterDecision) {
+  private record(row: Request, scope: string, state: WorkState, decision: RouterDecision, reconciled = false) {
     if (decision.routerRequestSeq !== undefined && decision.routerRequestSeq !== row.routerRequestSeq ||
         row.ticketId && decision.ticketId && decision.ticketId !== row.ticketId ||
         row.assignmentId && decision.assignmentId && decision.assignmentId !== row.assignmentId)
       throw new Error('回复属于另一次任务或派工，不能用于这次决定。')
     const bound = decisionSchema.parse({ ...decision, routerRequestSeq: row.routerRequestSeq,
       ...(row.ticketId && { ticketId: row.ticketId }), ...(row.assignmentId && { assignmentId: row.assignmentId }) })
+    const current = bound.ticketId ? this.store.tickets.get(bound.ticketId) : undefined
+    const incoming = current && delegatedWorkOf(current)
+    const delegatedStep = incoming && incoming.kind !== 'coordinate'
     let handoff = false
-    if (state.independent && state.plan && !state.plan.reviewed && bound.kind === 'review' &&
+    const acceptedInitialDispatch = bound.kind === 'dispatch' && current !== undefined &&
+      bound.id === current.decisionId && !!bound.assignmentId && bound.assignmentId === current.assignments[0]?.id &&
+      (bound.outcome === 'accepted' || bound.outcome === 'deferred' && canDeferDispatch(this.store, current))
+    if (bound.kind === 'dispatch' && current) {
+      if (!genuineFollowup(this.store, current, bound)) {
+        const { ref, planScope } = ownerReferences(this.store, this.instanceId, current)
+        if (ref && ref !== row.workRef || planScope && planScope.name !== scopes(scope)) throw ownerMismatch()
+      }
+      if (bound.outcome === 'accepted' && bound.id !== current.decisionId ||
+        bound.id === current.decisionId && (bound.outcome === 'rejected' ||
+          bound.outcome === 'deferred' && !acceptedInitialDispatch)) throw ownerMismatch()
+    }
+    if (acceptedInitialDispatch && current) {
+      const assigned = current.assignments[0]!
+      bound.targets = this.participants(current, assigned)
+      const target = bound.targets.length === 1 ? bound.targets[0] : undefined
+      if (delegatedStep) {
+        if (incoming.kind !== 'execution' && target !== this.instanceId)
+          throw new Error('请由指定部门完成方案工作。')
+        if (incoming.kind === 'execution') this.requireDesignApproval(current)
+        bound.stage = incoming.kind
+        handoff = true
+      } else if (!incoming && target && target !== this.instanceId && this.isCoordinator(target)) {
+        if (state.plan !== undefined) throw ownerMismatch()
+        // The coordinator records its own plan. The parent's initial route only transfers ownership.
+        delete bound.stage
+        state.designOwnerInstanceId = target
+        this.store.set(planOwners(key(this.instanceId, current.id)), row.workRef)
+        state.coordinatorRequiresDesignReview = !!state.independent || current.acceptanceSpec?.targetMilestone === 'deployed_prod'
+        delete state.independent
+        delete state.planFirst
+        handoff = true
+      } else {
+        if (incoming && incoming.designOwnerInstanceId !== this.instanceId) throw new Error('请核对负责方案的部门。')
+        // The accepted specification can be stronger than the initial candidate card.
+        if (incoming?.kind === 'coordinate' && incoming.requiresDesignReview || current.acceptanceSpec?.targetMilestone === 'deployed_prod') {
+          state.independent = state.planFirst = true
+          bound.stage = 'planning'
+        }
+        if (!incoming && current.mandate.basis.via === 'delegation' && target === this.instanceId)
+          delete state.designOwnerInstanceId
+        else state.designOwnerInstanceId = this.instanceId
+      }
+    }
+    let completedPlan: WorkState['plan']
+    if (bound.kind === 'review' && current) {
+      const prior = current.assignments.find(item => item.id === bound.assignmentId)
+      const review = prior?.resultReviews?.at(-1)
+      const owner = !incoming && this.designOwner(current, state)
+      const coordinator = !!owner && owner !== this.instanceId
+      if (coordinator && (bound.outcome === 'accepted' && review?.decision?.kind !== 'accept' ||
+        bound.outcome === 'continue' && review?.decision?.kind !== 'continue'))
+        throw new Error('请核对原派工和审核记录。')
+      if (bound.outcome === 'continue' && review?.decision?.kind === 'continue') {
+        if (delegatedStep && incoming.kind !== 'execution') throw new Error('请将当前方案结果交回上级核对。')
+        const next = current.assignments.find(item => item.id === review.decision?.assignmentId)
+        const targets = next && this.participants(current, next)
+        if (!next || !targets || !matchesContinuation(this.instanceId, review, next, targets) || bound.evidenceRef !== review.evidenceRef)
+          throw new Error('请核对原派工和方案记录。')
+        bound.targets = targets
+        bound.nextAssignmentId = next.id
+        if (coordinator && !isDeepStrictEqual(bound.targets, [owner])) throw new Error('请继续交给原先负责方案的部门。')
+        handoff = coordinator || !!delegatedStep
+        const stayInPlanning = state.planFirst && state.plan && !state.plan.reviewed && prior &&
+          (departmentEvidence(prior, review) || prior.report?.state !== 'waiting')
+        if (handoff || state.plan?.reviewed || !state.independent && !stayInPlanning) bound.stage = 'execution'
+        if (delegatedStep) this.requireDesignApproval(current)
+      }
+      if (bound.outcome === 'accepted' && review?.decision?.kind === 'accept') {
+        if (coordinator && (prior?.id !== current.assignments.at(-1)?.id || review.evidenceRef !== bound.evidenceRef))
+          throw new Error('请核对负责部门的最新结果。')
+        handoff = !!delegatedStep || coordinator
+        if (!handoff && prior) this.checkResultApproval(current, prior, reconciled ? row : undefined)
+        else this.requireDesignApproval(current)
+      }
+    }
+    if (!handoff && (state.independent || state.planFirst) && state.plan && !state.plan.reviewed && bound.kind === 'review' &&
       (bound.outcome === 'continue' || bound.outcome === 'accepted') && state.plan.ticketId) {
       const ticket = this.store.tickets.get(state.plan.ticketId)
       const assignment = ticket?.assignments.find(item => item.id === bound.assignmentId)
@@ -482,7 +1442,6 @@ export class ScopedRouter {
       if (!ticket || !assignment || !review?.decision || bound.ticketId !== ticket.id || bound.evidenceRef !== review.evidenceRef)
         throw new Error('请核对原派工和方案记录。')
       const step = this.planStep(row.workRef, ticket, assignment, review)
-      handoff = ticket.mandate.basis.via === 'delegation' && review.decision.kind === 'accept' && !bound.stage
       if (step) {
         const next = ticket.assignments.find(item => item.id === review.decision?.assignmentId)
         if (review.decision.kind !== 'continue' || !next || next.continuation?.reviewId !== review.id ||
@@ -499,23 +1458,41 @@ export class ScopedRouter {
         bound.reviewerInstanceId = step.reviewerInstanceId
         bound.reviewDecisionId = step.reviewDecisionId
         bound.nextAssignmentId = next.id
+        if (step.stage === 'design_review') state.plan.assignmentId = assignment.id
+        if (step.stage === 'planning') {
+          if (state.plan.reviewAssignmentId) state.plan.reviewAssignmentId = assignment.id
+          else state.plan.assignmentId = assignment.id
+        }
         if (step.stage === 'execution') state.plan.reviewed = true
+      } else {
+        if (review.decision.kind !== (bound.outcome === 'continue' ? 'continue' : 'accept') ||
+          !this.isPlanResult(ticket, assignment, row.workRef, state))
+          throw new Error('请先核对原方案和评审结果。')
+        completedPlan = state.plan
       }
     }
-    if (!handoff) this.checkRoute(state, bound)
-    if (state.independent && state.plan?.ticketId && bound.stage === 'planning' && state.plan.ticketId === bound.ticketId)
+    const standalone = !current && bound.kind === 'dispatch' && bound.outcome === 'accepted'
+    if (!handoff) this.checkRoute(state, bound, acceptedInitialDispatch || standalone)
+    if (completedPlan) completedPlan.reviewed = true
+    if ((state.independent || state.planFirst) && state.plan?.ticketId && bound.stage === 'planning' && state.plan.ticketId === bound.ticketId)
       this.store.set(planOwners(key(this.instanceId, state.plan.ticketId)), row.workRef)
     // A timeout can release the evaluation outside the native command. Reconcile its exact original row.
     const prior = bound.kind === 'dispatch' && this.decisionLedger.dispatch(row.workRef, bound.id)
     const saved = prior && !prior.routerRequestSeq && prior.ticketId === bound.ticketId && prior.outcome === bound.outcome &&
       prior.summary === bound.summary && !prior.assignmentId && !prior.stage && !prior.targets
       ? prior : this.decisionLedger.append(row.workRef, bound)
+    // The historical verifier must see the exact decided request. Both callers
+    // hold a Store savepoint, so a failed proof rolls back the entire transition.
     this.finish({ ...row, state: 'decided', decision: saved }, scope, state)
+    if (!handoff && current && bound.kind === 'review' && (bound.stage === 'execution' || bound.outcome === 'accepted') &&
+      !this.requiresIndependentReview(current, state, row.workRef) &&
+      pendingPlan(this.store, this.instanceId, current, row.workRef, state))
+      throw new Error('请先核对原方案和审核决定。')
     return saved
   }
 
   /** Only the owner may supply actual participants and evidence. A suggestion in model text is never approval. */
-  private checkRoute(state: WorkState, decision: RouterDecision) {
+  private checkRoute(state: WorkState, decision: RouterDecision, acceptedInitialDispatch: boolean) {
     const { stage, kind, outcome } = decision
     const evidenceRef = decision.evidenceRef ?? (stage === 'design_review' ? decision.planEvidenceId : undefined)
     const actors = (decision.targets ?? [this.instanceId]).map(id => id === 'local' ? this.instanceId : id)
@@ -536,7 +1513,7 @@ export class ScopedRouter {
     }
     if (kind === 'review' && outcome === 'accepted' && state.independent && !plan?.reviewed)
       throw new Error('方案还没通过独立评审，暂时不能完成任务。')
-    if (outcome !== 'continue' && (kind !== 'dispatch' || outcome !== 'accepted')) return
+    if (outcome !== 'continue' && !acceptedInitialDispatch) return
     if (state.singleTarget && actors.length > 1) throw new Error('这项只读任务只需交给一个部门。')
     if (stage === 'planning') {
       if (actors.length !== 1) throw new Error('请先交给一个部门准备方案。')
@@ -580,7 +1557,7 @@ export class ScopedRouter {
   reconciled(event: RouterRequestIdentity, decision: RouterDecision): DecisionEntry {
     return this.store.atomic(() => {
       const { row, scope, state } = this.checked(event, true)
-      return this.record(row, scope, state, decision)
+      return this.record(row, scope, state, decision, true)
     })
   }
 
