@@ -31,6 +31,8 @@ import { isTokenDelta } from '@deepseek-ai/dsh-llm';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
 const maxChatSeconds = 3600;
+const maxReasoningChars = 200000;
+const normalizeReasoning = value => typeof value === 'string' && value.trim() ? value.slice(0, maxReasoningChars) : '';
 const stoppingReply = '上一条回复还在停止，请稍后再试。';
 const chatProgressEvents = new Set([
   'turn/start', 'turn/end', 'step/start', 'step/end', 'tool/call', 'tool/result',
@@ -1674,6 +1676,8 @@ export class JarvisRuntime {
       // Preserve an explicit stop/timeout label while recovering canonical text.
       const explicitTimeout = turn.status === 'interrupted' && turn.error === '回复超时，已停止';
       Object.assign(turn, { assistant: projection.text }, turn.status === 'interrupted' && !explicitTimeout ? resultOf(projection.reason) : {});
+      if (projection.reasoning) turn.reasoning = projection.reasoning;
+      else if (turn.status === 'complete' || !normalizeReasoning(turn.reasoning)) delete turn.reasoning;
       applyMatterToTurn(this.store, turn, { onlyIfUnlinked: true });
       this.store.updateTurn(turn);
     }
@@ -1830,7 +1834,7 @@ export class JarvisRuntime {
         timedOut = true;
         try { cancel(); } catch { /* Only actual idle can release the session. */ }
       };
-      let lastSaved = 0, latestStart, nativeTurn;
+      let lastSaved = 0, latestStart, nativeTurn, hadReasoning = false, separateReasoning = false, pendingReasoning = '';
       const progress = () => {
         if (nativeTurn === undefined || !watching || operationSignal.aborted || this.active !== active || lease && this.lease !== lease) return;
         clearTimeout(idleTimer);
@@ -1841,15 +1845,63 @@ export class JarvisRuntime {
         if (this.active !== active || lease && this.lease !== lease) return;
         if (!currentInputSource(agent, turn.requestId).user) return;
         if (frame.type === 'start' || frame.type === 'end' || frame.type === 'chunk' && isTokenDelta(frame.chunk)) progress();
+        if (frame.type === 'start') pendingReasoning = '';
+        if (frame.type === 'chunk' && frame.chunk.type === 'block-start' && frame.chunk.blockType === 'reasoning') {
+          if (turn.reasoning) separateReasoning = true;
+          pendingReasoning = '';
+        }
+        if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta' && typeof frame.chunk.text === 'string' && frame.chunk.text) {
+          const current = turn.reasoning || '';
+          if (!current || separateReasoning) {
+            pendingReasoning += frame.chunk.text;
+            if (!pendingReasoning.trim()) return;
+            const prefix = separateReasoning && current && !current.endsWith('\n\n') ? '\n\n' : '';
+            separateReasoning = false;
+            const remaining = maxReasoningChars - current.length;
+            if (remaining > 0) {
+              const addition = (prefix + pendingReasoning).slice(0, remaining);
+              pendingReasoning = '';
+              if (addition) {
+                turn.reasoning = current + addition;
+                hadReasoning = true;
+                if (config.stream) emit({ type: 'reasoning-delta', text: addition });
+                if (Date.now() - lastSaved > 250) { this.store.updateTurn(turn); lastSaved = Date.now(); }
+              }
+            } else {
+              pendingReasoning = '';
+            }
+          } else {
+            const remaining = maxReasoningChars - current.length;
+            if (remaining > 0) {
+              const addition = frame.chunk.text.slice(0, remaining);
+              if (addition) {
+                turn.reasoning = current + addition;
+                hadReasoning = true;
+                if (config.stream) emit({ type: 'reasoning-delta', text: addition });
+                if (Date.now() - lastSaved > 250) { this.store.updateTurn(turn); lastSaved = Date.now(); }
+              }
+            }
+          }
+        }
         if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
           turn.assistant += frame.chunk.text;
           if (config.stream) emit({ type: 'delta', text: frame.chunk.text });
           if (Date.now() - lastSaved > 250) { this.store.updateTurn(turn); lastSaved = Date.now(); }
         }
         if (frame.type === 'end') {
-          // Failed provider attempts must not leak into the accepted answer.
-          turn.assistant = project(turn, agent.session.snapshotEvents())?.text || '';
-          if (config.stream) emit({ type: 'replace', text: turn.assistant });
+          // Failed provider attempts must not leak into the accepted answer or reasoning.
+          pendingReasoning = '';
+          const projected = project(turn, agent.session.snapshotEvents());
+          turn.assistant = projected?.text || '';
+          if (projected?.reasoning) {
+            turn.reasoning = projected.reasoning;
+            hadReasoning = true;
+          } else {
+            delete turn.reasoning;
+          }
+          separateReasoning = Boolean(turn.reasoning);
+          if (Date.now() - lastSaved > 250 || hadReasoning) { this.store.updateTurn(turn); lastSaved = Date.now(); }
+          if (config.stream) emit({ type: 'replace', text: turn.assistant, ...(hadReasoning ? { reasoning: turn.reasoning || '' } : {}) });
         }
       }));
       unsub.push(this.ctx.on('session/event', (session, event) => {
@@ -1902,6 +1954,13 @@ export class JarvisRuntime {
       }
       const projection = project(turn, agent.session.snapshotEvents());
       turn.assistant = projection?.text || '';
+      if (projection?.reasoning) {
+        turn.reasoning = projection.reasoning;
+      } else if ((stopped || timedOut) && normalizeReasoning(turn.reasoning)) {
+        turn.reasoning = normalizeReasoning(turn.reasoning);
+      } else {
+        delete turn.reasoning;
+      }
       Object.assign(turn, resultOf(projection?.reason));
     } catch (error) {
       if (!stored) throw error;
@@ -1912,6 +1971,9 @@ export class JarvisRuntime {
         if (stored) {
           if (timedOut) Object.assign(turn, { status: 'interrupted', error: '回复超时，已停止' });
           else if (stopped) Object.assign(turn, { status: 'stopped', error: '已停止生成' });
+          const finalReasoning = normalizeReasoning(turn.reasoning);
+          if (finalReasoning) turn.reasoning = finalReasoning;
+          else delete turn.reasoning;
           showForegroundQuestions(turn);
           applyMatterToTurn(this.store, turn);
           this.store.updateTurn(turn);
@@ -2031,8 +2093,13 @@ function project(turn, events) {
   const start = [...matching].reverse().find(event => event.type === 'turn/start' && event.seq < accepted.seq);
   if (!start) return null;
   const own = matching.filter(event => event.data.turn === start.data.turn);
-  return { text: own.filter(event => event.type === 'assistant/message').flatMap(event => event.data.message.content).filter(block => block.type === 'text').map(block => block.text).join('\n\n'),
-    reason: own.find(event => event.type === 'turn/end')?.data.reason };
+  const blocks = own.filter(event => event.type === 'assistant/message')
+    .flatMap(event => Array.isArray(event.data?.message?.content) ? event.data.message.content : []);
+  return {
+    text: blocks.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n\n'),
+    reasoning: normalizeReasoning(blocks.filter(block => block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim()).map(block => block.text).join('\n\n')),
+    reason: own.find(event => event.type === 'turn/end')?.data.reason,
+  };
 }
 
 function resultOf(reason) {

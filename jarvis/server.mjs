@@ -103,9 +103,23 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     res.on('close', disconnect);
     const timer = setTimeout(() => controller.abort('timeout'), Number(config.timeout) * 1000);
     emit({ type: 'start', turn });
-    let lastWrite = Date.now();
+    let lastWrite = Date.now(), pendingReasoning = '';
     try {
-      run.promise = generate({ config, apiKey, body, signal: controller.signal, fetcher, onDelta: delta => {
+      run.promise = generate({ config, apiKey, body, signal: controller.signal, fetcher, onReasoning: delta => {
+        const current = turn.reasoning || '';
+        if (!current) {
+          pendingReasoning += delta;
+          if (!pendingReasoning.trim()) return;
+          delta = pendingReasoning;
+          pendingReasoning = '';
+        }
+        const remaining = 200000 - current.length;
+        if (remaining <= 0) return;
+        const addition = delta.slice(0, remaining);
+        turn.reasoning = current + addition;
+        if (config.stream) emit({ type: 'reasoning-delta', text: addition });
+        if (Date.now() - lastWrite >= 250) { store.updateTurn(turn); lastWrite = Date.now(); }
+      }, onDelta: delta => {
         turn.assistant += delta;
         emit({ type: 'delta', text: delta });
         if (Date.now() - lastWrite >= 250) { store.updateTurn(turn); lastWrite = Date.now(); }
@@ -142,6 +156,8 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
       } else if (turn.assistant) {
         turn.assistant = stripMatterDirectiveBlock(turn.assistant, { streaming: turn.status !== 'complete' });
       }
+      if (typeof turn.reasoning === 'string' && turn.reasoning.trim()) turn.reasoning = turn.reasoning.slice(0, 200000);
+      else delete turn.reasoning;
       store.updateTurn(turn);
       active = null;
       emit({ type: 'done', turn });
