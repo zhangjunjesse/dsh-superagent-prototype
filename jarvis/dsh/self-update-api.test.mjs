@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
@@ -13,11 +14,14 @@ import { OperationLogs } from '../operation-logs/index.mjs';
 import { ProcessManager } from '../process-runtime/manager.mjs';
 import { NativeTransport } from '../process-runtime/native-transport.mjs';
 import { controlledNativeFactory } from '../process-runtime/controlled-native-fixture.mjs';
+import { SharedTaskStore } from '../workspace-hub/shared-task-store.mjs';
 import { createProcessRuntime } from '../../lib/process-runtime.js';
 import { apply as applyGateway, GatewayPump } from '../../lib/jarvis-gateway.js';
 import { apply, createJarvisHandler } from './index.mjs';
 import { JarvisRuntime } from './runtime.mjs';
 import { SelfUpdateService } from './self-update-service.mjs';
+import * as updateStore from './self-update.mjs';
+import { verifyService } from './self-update-worker.mjs';
 
 const csrf = 'update-test';
 const png = Buffer.from('89504e470d0a1a0a', 'hex');
@@ -591,8 +595,8 @@ test('health acknowledges writable startup before commit while management GETs a
     assert.equal((await post('basic', {}, 'PUT')).status, 503);
     assert.equal(management.mock.callCount(), 0);
   };
-  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
-  const initialize = t.mock.fn(() => { entered.resolve(); return resume.promise; });
+  const resume = Promise.withResolvers();
+  const initialize = t.mock.fn(() => resume.promise);
   const ready = t.mock.fn();
   update.onVerificationReleased(initialize, ready);
   await health('verifying');
@@ -601,7 +605,9 @@ test('health acknowledges writable startup before commit while management GETs a
   await assertHeld();
   assert.equal(initialize.mock.callCount(), 0);
   phase('releasing');
-  await entered.promise;
+  // The release poll is unref'ed and an in-memory HTTP fixture has no socket
+  // to keep the event loop alive while we wait for initialization.
+  await t.waitFor(() => assert.equal(initialize.mock.callCount(), 1), { timeout: 3000 });
   await health('releasing');
   await assertHeld();
   assert.equal(ready.mock.callCount(), 0);
@@ -1307,14 +1313,16 @@ test('verification preserves the root database and PID and defers real child rec
   } finally { await update.close(); await system.close(); }
 });
 
-for (const [failure, name] of [
+for (const [failure, name, idleError] of [
   [null, 'plugin completes local startup under the write freeze before releasing organization execution'],
+  [null, 'plugin ignores unrelated idle organization errors when required organizations all recovered', true],
   ['child', 'plugin reports failed when an organization restore records an error without rejecting'],
   ['gateway', 'gateway storage failure prevents organization execution during release'],
   ['logs', 'log storage failure prevents organization execution during release'],
   ['daily', 'daily runtime release failure prevents organization execution'],
 ]) test(name, { timeout: 15000 }, async t => {
   const home = temporaryHome(t), file = join(home, 'jarvis-dsh.sqlite');
+  const stderr = failure === 'child' && t.mock.method(console, 'error', () => {});
   const noop = () => () => {}, effects = [], agents = new Map(), warnings = [];
   agents.list = () => agents.values();
   let registered;
@@ -1354,13 +1362,14 @@ for (const [failure, name] of [
     assert.equal(start.mock.callCount(), 1);
     assert.equal(resumed.mock.calls[0].this.gateway.intakeHeld(), true);
     await release.call(this);
-    if (failure !== 'child') return;
+    if (failure !== 'child' && !idleError) return;
     const status = this.manager.status.bind(this.manager);
     t.mock.method(this.manager, 'status', options => {
       const view = status(options);
-      view.instances.push({ instanceId: 'child', phase: 'stopped', error: 'Restore failed' });
+      view.instances.push({ instanceId: 'child', phase: 'stopped', error: 'Restore failed ?token=hiddenToken' });
       return view;
     });
+    if (idleError) return [];
   });
   const { update, storeApi } = service(t);
   storeApi.data.transaction = { phase: 'verifying' };
@@ -1399,6 +1408,11 @@ for (const [failure, name] of [
       const health = await (await get('health')).json();
       assert.equal(health.verificationState, 'failed');
       assert.equal(health.needsRecovery, true);
+      if (failure === 'child') {
+        const output = stderr.mock.calls.map(call => call.arguments.join(' ')).join('\n');
+        assert.match(output, /Organization recovery failed: .*child.*Restore failed/);
+        assert.doesNotMatch(output, /hiddenToken/);
+      }
       assert.equal(organizations.mock.callCount(), failure === 'child' ? 1 : 0);
       assert.equal(resumed.mock.callCount(), ['daily', 'child'].includes(failure) ? 1 : 0);
       assert.deepEqual(order, failure === 'child' ? ['logs ready', 'daily ready', 'organizations']
@@ -1562,6 +1576,561 @@ test('the verification poll reconciles the committed result without an open tab 
   await nextTurn();
   assert.equal(released, 2);
 });
+
+test('verification checks the responding version and owner before attributing a failed release, including HTTP 503', async t => {
+  const home = temporaryHome(t), file = join(home, 'runtime.json');
+  writeFileSync(join(home, 'launch.json'), JSON.stringify({ profile: 'jarvis', port: 41257, dshPackage: home }));
+  const owner = { pid: 4567, startedAt: '2026-12-31T18:26:24.755Z', localShutdown: 1 };
+  const release = { releaseId: 'repair' };
+  for (const status of [200, 503]) {
+    for (const [reported, runtime, reason] of [
+      [{ pid: owner.pid + 1 }, {}, /服务身份/],
+      [{ releaseId: 'other' }, {}, /版本与所选版本不一致/],
+      [{ startedAt: 'other' }, {}, /服务身份/],
+      [{}, { pid: owner.pid + 1 }, /服务身份/],
+      [{}, { startedAt: 'other' }, /服务身份/],
+      [{}, {}, /未能恢复正常运行/],
+    ]) {
+      writeFileSync(file, JSON.stringify(owner));
+      let probes = 0;
+      await assert.rejects(verifyService(home, release, owner, false, {
+        paths: {}, isPidAlive: () => true, delay: () => assert.fail('should fail immediately'),
+        fetchImpl: async () => {
+          probes++;
+          writeFileSync(file, JSON.stringify({ ...owner, ...runtime }));
+          return Response.json({ ...owner, ...release, ready: status === 200, ...reported,
+            verificationState: 'failed', needsRecovery: true }, { status });
+        },
+      }), reason);
+      assert.equal(probes, 1);
+    }
+  }
+});
+
+test('release failures preserve the first exception in stderr and the runtime log without exposing credentials', async t => {
+  const stderr = t.mock.method(console, 'error', () => {});
+  for (const step of ['resume', 'ready']) {
+    const warn = t.mock.fn();
+    const { update, storeApi } = service(t, { runtime: { ctx: { logger: { warn } } } });
+    storeApi.data.transaction = { id: 'tx', phase: 'releasing' };
+    const fail = () => {
+      throw new Error(step + ' failed for org-1 {"set-cookie":["id=hiddenFirst","sid=hiddenSecond"]}\n' +
+        '?token=hiddenToken Authorization: Bearer hiddenKey\n' +
+        'request Cookie: sid=hiddenId; other=hiddenSession\npassword=hiddenPassword');
+    };
+    update.onVerificationReleased(step === 'resume' ? fail : () => {}, fail);
+    await update.releasing;
+    assert.equal(update.verificationState(), 'failed');
+    assert.equal(stderr.mock.callCount(), 1);
+    assert.equal(warn.mock.callCount(), 1);
+    const output = stderr.mock.calls[0].arguments.join(' ');
+    assert.match(output, /\[self-update\] release verification failed:/);
+    assert.match(output, /at fail /);
+    for (const message of [output, warn.mock.calls[0].arguments.join(' ')]) {
+      assert.ok(message.includes(step + ' failed for org-1'));
+      assert.doesNotMatch(message, /hidden/);
+    }
+    stderr.mock.resetCalls();
+  }
+});
+
+test('successful recovery syncs once after the original failed transaction is restored and the freeze clears', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const home = temporaryHome(t), storeApi = storeFixture();
+  const transactionFile = join(home, 'transaction.json'), stateFile = join(home, 'state.json');
+  storeApi.resolveSelfUpdatePaths = () => ({ transactionFile, stateFile });
+  writeFileSync(transactionFile, JSON.stringify({ id: 'check', phase: 'releasing', action: 'recover',
+    previousTransaction: { id: 'original', phase: 'failed' } }));
+  writeFileSync(stateFile, JSON.stringify({ lastResult: { status: 'failed' } }));
+  const { update } = service(t, { homePath: home, storeApi });
+  const sync = t.mock.fn();
+  update.onVerificationReleased(() => {}, undefined, sync);
+  await update.releasing;
+  writeFileSync(stateFile, JSON.stringify({ recoveredTxId: 'original', lastResult: { status: 'recovered', needsRecovery: false } }));
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.equal(sync.mock.callCount(), 0);
+  writeFileSync(transactionFile, JSON.stringify({ id: 'original', phase: 'failed' }));
+  t.mock.timers.tick(500);
+  await nextTurn();
+  assert.equal(sync.mock.callCount(), 1);
+  for (const [status, needsRecovery] of [['recovered', true], ['failed', false]]) {
+    const blocked = service(t);
+    blocked.storeApi.data.transaction = { phase: 'releasing' };
+    blocked.update.onVerificationReleased(() => {}, undefined, sync);
+    await blocked.update.releasing;
+    blocked.storeApi.data.transaction.phase = 'failed';
+    blocked.storeApi.data.lastResult = { status, needsRecovery };
+    t.mock.timers.tick(500);
+    await nextTurn();
+    assert.equal(sync.mock.callCount(), 1);
+  }
+});
+
+for (const mode of ['crash', 'read error', 'new apply', 'new rollback']) {
+  test('recovery polling confirms only its own committed result after ' + mode, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const homePath = temporaryHome(t);
+    const { transactionFile, stateFile } = updateStore.resolveSelfUpdatePaths(homePath);
+    const original = { id: 'original', phase: 'failed', action: 'apply' };
+    updateStore.writeJsonAtomic(transactionFile, { id: 'check', action: 'recover', phase: 'releasing',
+      workerPid: 2147483647, previousTransaction: original });
+    updateStore.writeJsonAtomic(stateFile, { recovery: { txId: original.id }, lastResult: { status: 'failed' } });
+    const { update } = service(t, { homePath, deferInspection: true,
+      storeApi: { ...updateStore, detectRunningRelease: () => ({ releaseId: 'repair' }) } });
+    const sync = t.mock.fn(), errors = t.mock.method(console, 'error', () => {});
+    update.onVerificationReleased(() => {}, undefined, sync);
+    await update.releasing;
+    assert.equal(update.isWriteFrozen(), true);
+    updateStore.writeJsonAtomic(stateFile, { recoveredTxId: original.id, recovery: null,
+      lastResult: { status: 'recovered', needsRecovery: false } });
+    if (mode.startsWith('new ')) {
+      updateStore.writeJsonAtomic(transactionFile, { id: 'new', action: mode.slice(4), phase: 'failed' });
+    }
+    if (mode === 'read error') {
+      updateStore.writeJsonAtomic(transactionFile, original);
+      const reader = t.mock.method(update, 'resultRecord', () => { throw new Error('EIO Cookie: sid=hidden'); });
+      t.mock.timers.tick(250);
+      assert.equal(update.isWriteFrozen(), true);
+      assert.equal(sync.mock.callCount(), 0);
+      reader.mock.restore();
+      const logged = errors.mock.calls.map(call => call.arguments.join(' ')).join('\n');
+      assert.match(logged, /EIO/);
+      assert.doesNotMatch(logged, /hidden/);
+    }
+    for (let i = 0; i < 4; i++) { t.mock.timers.tick(250); await nextTurn(); }
+    if (mode === 'crash') assert.deepEqual(updateStore.readJson(transactionFile), original);
+    assert.equal(update.isWriteFrozen(), false);
+    assert.equal(sync.mock.callCount(), mode.startsWith('new ') ? 0 : 1);
+  });
+}
+
+for (const outcome of ['retry', 'new transaction', 'close', 'queued at write', 'failed at write', 'brief change at write']) {
+  test('recovery polling handles a read error inside the repository write guard on ' + outcome, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { update } = service(t, { deferInspection: true });
+    const original = { id: 'original', phase: 'failed' };
+    let tx = { id: 'check', phase: 'releasing', action: 'recover', previousTransaction: original };
+    update.transactionRecord = () => tx;
+    const switchAtWrite = outcome.endsWith(' at write');
+    let checkingWrite = false, faults = switchAtWrite ? 1 : 2;
+    update.resultRecord = () => {
+      if (checkingWrite && faults > 0) {
+        faults--;
+        throw new Error('EIO token=hidden');
+      }
+      return tx === original ? { status: 'recovered', recoveredTxId: original.id } : { status: 'failed' };
+    };
+    const errors = t.mock.method(console, 'error', () => {});
+    const syncOwners = t.mock.fn(), refreshRepositoryOwners = t.mock.fn(refresh => refresh());
+    const workspaceRuntime = Object.assign(Object.create(JarvisRuntime.prototype), {
+      workspaceHub: { repositories: { syncOwners }, refreshRepositoryOwners },
+    });
+    workspaceRuntime.setWriteFreezeGuard(() => {
+      if (switchAtWrite && faults === 0) tx = { id: 'later', action: 'apply', phase: outcome.startsWith('failed') ? 'failed' : 'queued' };
+      checkingWrite = true;
+      try { return update.writeFreezeReason(); }
+      finally {
+        checkingWrite = false;
+        if (outcome === 'brief change at write') tx = original;
+      }
+    });
+    const config = { instanceId: 'root', allowedParents: [], workerTools: [] };
+    const manager = { instances: new Map([['root', { config }]]), workspaceRuntime };
+    const afterRelease = t.mock.fn(() => ProcessManager.prototype.syncRepoRegistry.call(manager));
+    update.onVerificationReleased(() => {}, undefined, afterRelease);
+    await update.releasing;
+    tx = original;
+    t.mock.timers.tick(250);
+    await nextTurn();
+    assert.equal(afterRelease.mock.callCount(), 1);
+    assert.equal(syncOwners.mock.callCount(), 0);
+    assert.match(errors.mock.calls[0].arguments.join(' '), /EIO/);
+    assert.doesNotMatch(errors.mock.calls[0].arguments.join(' '), /hidden/);
+    if (outcome === 'close') await update.close();
+    if (outcome === 'new transaction') tx = { id: 'later', action: 'apply', phase: 'completed' };
+    config.workerTools = ['read'];
+    for (let i = 0; i < 5; i++) { t.mock.timers.tick(250); await nextTurn(); }
+    assert.equal(afterRelease.mock.callCount(), 1);
+    assert.equal(syncOwners.mock.callCount(), outcome === 'retry' ? 1 : 0);
+    assert.equal(refreshRepositoryOwners.mock.callCount(), outcome === 'retry' ? 3 : switchAtWrite ? 2 : 1);
+    if (outcome === 'retry') assert.deepEqual(syncOwners.mock.calls[0].arguments[0][0].workerTools, ['read']);
+    assert.equal(update.verificationTimer, undefined);
+    assert.equal(update.isWriteFrozen(), false);
+  });
+}
+
+function releaseSync(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { update, storeApi } = service(t, { deferInspection: true });
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE org_repo_policies(projectId, orgId, updatedAt, repoAccessRole, boundRepoIdsJson,
+    protectedBranchesJson, constraintsJson);
+    CREATE TABLE project_repositories(defaultBranchSource, updatedAt);`);
+  const syncOwners = t.mock.fn(() => db.exec("INSERT INTO project_repositories VALUES('guessed', 1)"));
+  const warn = t.mock.fn(), errors = t.mock.method(console, 'error', () => {});
+  const workspaceRuntime = update.runtime = Object.assign(Object.create(JarvisRuntime.prototype), {
+    ctx: { logger: { warn } },
+    workspaceHub: { db, repoRegistry: true, repositories: { syncOwners },
+      refreshRepositoryOwners: SharedTaskStore.prototype.refreshRepositoryOwners },
+  });
+  workspaceRuntime.setWriteFreezeGuard(() => update.writeFreezeReason());
+  const config = { instanceId: 'root', allowedParents: [], workerTools: ['read'] };
+  const manager = { workspaceRuntime, instances: new Map([['root', { config }]]) };
+  // A callback may wrap the manager without forwarding any arguments.
+  const sync = () => ProcessManager.prototype.syncRepoRegistry.call(manager);
+  const afterRelease = t.mock.fn(sync);
+  const settle = async (expectedNotifications = 1) => {
+    for (let i = 0; i < 8; i++) { t.mock.timers.tick(1000); await nextTurn(); }
+    assert.equal(update.verificationTimer, undefined);
+    assert.equal(update.isWriteFrozen(), false);
+    assert.equal(afterRelease.mock.callCount(), expectedNotifications);
+  };
+  const logged = () => [...warn.mock.calls, ...errors.mock.calls].map(call => call.arguments.join(' ')).join('\n');
+  return { update, data: storeApi.data, db, manager, syncOwners, sync, afterRelease, settle, logged };
+}
+
+test('repository sync follows a recovery check published after the original service freeze', async t => {
+  const { update, data, syncOwners, afterRelease, settle } = releaseSync(t);
+  const original = { id: 'original', phase: 'failed', action: 'apply' };
+  data.transaction = original;
+  update.transactionRecord = () => data.transaction;
+  let result = { recovery: true };
+  update.resultRecord = () => result;
+  assert.equal(update.isWriteFrozen(), true);
+  update.onVerificationReleased(() => {}, undefined, afterRelease);
+  data.transaction = { id: 'check', action: 'recover', phase: 'releasing', previousTransaction: original };
+  update.startInspection();
+  result = {};
+  t.mock.timers.tick(250);
+  await update.releasing;
+  data.transaction = original;
+  result = { status: 'recovered', recoveredTxId: original.id };
+  await settle();
+  assert.equal(syncOwners.mock.callCount(), 1);
+});
+
+for (const [phase, fault, linked = true] of [
+  ['failed'], ['completed'], ['rolled_back'], ['cancelled'],
+  ['failed', 'initial result'], ['failed', 'summary'],
+  ['failed', undefined, false], ['failed', 'summary', false],
+]) {
+  const scenario = (linked ? 'linked' : 'unrelated') + ' recovery after ' + phase + (fault ? ' with EIO reading ' + fault : '');
+  test('repository sync checks the original transaction for ' + scenario, async t => {
+    const { update, data, db, syncOwners, afterRelease, settle } = releaseSync(t);
+    const original = { id: 'original', phase, action: 'apply' };
+    data.transaction = original;
+    let result = { recovery: true };
+    update.transactionRecord = () => data.transaction;
+    update.resultRecord = () => result;
+    const failOnce = method => t.mock.method(update, method, () => { throw new Error('EIO'); }, { times: 1 });
+    const start = () => {
+      update.startInspection();
+      update.onVerificationReleased(() => {}, undefined, afterRelease);
+    };
+    // The recovery check may appear between the initial freeze and registration.
+    if (fault === 'initial result') failOnce('resultRecord');
+    assert.equal(update.isWriteFrozen(), true);
+    if (fault !== 'initial result') start();
+    data.transaction = { id: 'check', action: 'recover', phase: 'releasing',
+      previousTransaction: linked ? original : { id: 'other' } };
+    result = {};
+    if (fault === 'summary') {
+      failOnce('transactionRecord');
+      update.summary();
+    }
+    if (fault === 'initial result') start();
+    t.mock.timers.tick(250);
+    await update.releasing;
+    assert.equal(syncOwners.mock.callCount(), 0);
+
+    // Even a matching final result cannot authorize an unrelated check.
+    data.transaction = original;
+    result = { status: 'recovered', recoveredTxId: original.id };
+    const expected = linked ? 1 : 0;
+    await settle(expected);
+    assert.equal(syncOwners.mock.callCount(), expected);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM project_repositories').get().n, expected);
+  });
+}
+
+test('repository sync resumes once on plain boot after the initial state read fails', async t => {
+  const { update, db, sync, syncOwners, afterRelease, settle, logged } = releaseSync(t);
+  update.transactionRecord = () => null;
+  update.resultRecord = () => {
+    update.resultRecord = () => null;
+    throw new Error('EIO token=hidden');
+  };
+  assert.equal(update.isWriteFrozen(), true);
+  const prepare = db.prepare.bind(db);
+  db.prepare = () => {
+    db.prepare = prepare;
+    throw Object.assign(new Error('SQLITE_BUSY token=hidden'), { errcode: 5 });
+  };
+  update.onVerificationReleased(async () => {
+    await sync();
+    assert.equal(syncOwners.mock.callCount(), 0);
+  }, undefined, afterRelease);
+  await update.releasing;
+  await settle();
+  assert.equal(syncOwners.mock.callCount(), 1);
+  assert.match(logged(), /EIO/);
+  assert.match(logged(), /SQLITE_BUSY/);
+  assert.doesNotMatch(logged(), /hidden/);
+});
+
+for (const [status, recoveredTxId, expected] of [
+  ['recovered', 'original', 1],
+  ['recovered', 'older', 0],
+  ['recovered', undefined, 0],
+  ['failed', 'original', 0],
+]) {
+  test(`repository sync after boot EIO checks the ${status} result for ${recoveredTxId ?? 'no transaction'}`, async t => {
+    const { update, sync, syncOwners, afterRelease, settle } = releaseSync(t);
+    update.transactionRecord = () => ({ id: 'original', phase: 'failed', action: 'apply' });
+    update.resultRecord = () => {
+      update.resultRecord = () => ({ status, recoveredTxId, resultKey: 'history' });
+      throw new Error('EIO');
+    };
+    assert.equal(update.isWriteFrozen(), true);
+    update.onVerificationReleased(sync, undefined, afterRelease);
+    await update.releasing;
+    await settle(expected);
+    assert.equal(syncOwners.mock.callCount(), expected);
+  });
+}
+
+for (const source of ['unchanged', 'queued', 'status', 'summary', 'summary with EIO']) {
+  test('repository sync after boot EIO remembers a brief transaction change via ' + source, async t => {
+    const { update, data, db, afterRelease, syncOwners, settle } = releaseSync(t);
+    const original = data.transaction = { id: 'original', phase: 'failed', action: 'apply' };
+    update.transactionRecord = () => data.transaction;
+    update.resultRecord = () => ({ status: 'recovered', recoveredTxId: original.id, resultKey: 'history' });
+    t.mock.method(update, 'resultRecord', () => { throw new Error('EIO'); }, { times: 1 });
+    assert.equal(update.isWriteFrozen(), true);
+    update.startInspection();
+    let seen;
+    update.onVerificationReleased(async () => {
+      if (source === 'unchanged') return;
+      data.transaction = { id: 'later', action: 'apply', phase: source === 'queued' ? 'queued' : 'releasing' };
+      if (source === 'status') {
+        seen = (await update.status()).transaction.id;
+        data.transaction = original;
+        return;
+      }
+      // The summary is the only read that can see the intervening transaction.
+      const read = update.store.readSelfUpdateSummary;
+      t.mock.method(update.store, 'readSelfUpdateSummary', () => {
+        const view = read();
+        seen = view.activeTxId;
+        data.transaction = original;
+        return view;
+      }, { times: 1 });
+      if (source === 'summary with EIO')
+        t.mock.method(update, 'transactionRecord', () => { throw new Error('EIO'); }, { times: 1 });
+      update.summary();
+    }, undefined, afterRelease);
+    await update.releasing;
+    const expected = source === 'unchanged' ? 1 : 0;
+    assert.equal(seen, expected ? undefined : 'later');
+    await settle(expected);
+    assert.equal(syncOwners.mock.callCount(), expected);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM project_repositories').get().n, expected);
+  });
+}
+
+for (const nextRead of ['full record', 'another summary']) {
+  test('repository sync rejects a different recovery check after a summary read error via ' + nextRead, async t => {
+    const { update, data, db, afterRelease, syncOwners, settle } = releaseSync(t);
+    const original = data.transaction = { id: 'original', phase: 'failed', action: 'apply' };
+    let result = { recovery: true };
+    update.transactionRecord = () => data.transaction;
+    update.resultRecord = () => result;
+    assert.equal(update.isWriteFrozen(), true);
+    update.onVerificationReleased(() => {}, undefined, afterRelease);
+    data.transaction = { id: 'first', action: 'recover', phase: 'releasing', previousTransaction: original };
+    t.mock.method(update, 'transactionRecord', () => { throw new Error('EIO'); }, { times: 1 });
+    update.summary();
+    // Matching the predecessor is insufficient if the recovery check itself changed.
+    data.transaction = { ...data.transaction, id: 'replacement' };
+    result = {};
+    if (nextRead === 'another summary') update.summary();
+    t.mock.timers.tick(250);
+    await update.releasing;
+    data.transaction = original;
+    result = { status: 'recovered', recoveredTxId: original.id };
+    await settle(0);
+    assert.equal(syncOwners.mock.callCount(), 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM project_repositories').get().n, 0);
+  });
+}
+
+test('repository sync cannot adopt a transaction that completed during plain boot', async t => {
+  const { update, data, afterRelease, syncOwners } = releaseSync(t);
+  update.onVerificationReleased(() => {
+    data.transaction = { id: 'later', phase: 'completed', action: 'apply' };
+  }, undefined, afterRelease);
+  await update.releasing;
+  t.mock.timers.tick(1000);
+  await nextTurn();
+  assert.equal(afterRelease.mock.callCount(), 0);
+  assert.equal(syncOwners.mock.callCount(), 0);
+  assert.equal(update.verificationTimer, undefined);
+});
+
+for (const when of ['during startup', 'between polls', 'before registration', 'by poll', 'by health', 'by summary', 'by status']) {
+  test('repository sync remembers a superseding transaction seen ' + when, async t => {
+    const { update, data, db, syncOwners, afterRelease, settle } = releaseSync(t);
+    const original = { id: 'original', phase: 'releasing', action: 'apply' };
+    const later = { id: 'later', phase: 'queued', action: 'apply' };
+    let seen;
+    data.transaction = original;
+    update.transactionRecord = () => {
+      if (data.transaction === later) {
+        // Only the public view can see the new ID if its follow-up read fails.
+        if (when === 'by summary' || when === 'by status') throw new Error('EIO');
+        seen = later.id;
+      }
+      return data.transaction;
+    };
+    update.resultRecord = () => {
+      if (data.transaction === later) throw new Error('EIO');
+      return {};
+    };
+    assert.equal(update.isWriteFrozen(), true);
+    if (when === 'before registration') data.transaction = later;
+    update.onVerificationReleased(() => {
+      if (when === 'during startup') {
+        data.transaction = later;
+        assert.equal(update.isWriteFrozen(), true);
+        data.transaction = original;
+      }
+    }, undefined, afterRelease);
+    if (when === 'before registration') {
+      data.transaction = original;
+      t.mock.timers.tick(250);
+    }
+    await update.releasing;
+    data.transaction = later;
+    if (when === 'between polls') assert.equal(update.isWriteFrozen(), true);
+    if (when === 'by poll') t.mock.timers.tick(250);
+    if (when === 'by health') update.verificationState();
+    if (when === 'by summary') seen = update.summary().activeTxId;
+    if (when === 'by status') seen = (await update.status()).transaction.id;
+    assert.equal(seen, later.id);
+    data.transaction = original;
+    original.phase = 'completed';
+    await settle(0);
+    assert.equal(syncOwners.mock.callCount(), 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM project_repositories').get().n, 0);
+  });
+}
+
+for (const [fault, busyReads = 0, failAfterWrite = false] of [
+  ['new transaction at poll'],
+  ['new transaction at write'],
+  ['busy policy read', 1],
+  ['busy snapshot twice', 2],
+  ['busy snapshot until retries run out', 3],
+  ['busy snapshot before and after writing', 1, true],
+]) {
+  test('repository sync handles a result read EIO with a ' + fault, async t => {
+    const { update, manager, db, afterRelease, syncOwners, settle, logged } = releaseSync(t);
+    const original = { id: 'original', phase: 'releasing', action: 'apply' };
+    const later = { id: 'later', phase: 'queued', action: 'apply' };
+    const busy = busyReads > 0;
+    let readErrors = 0;
+    manager.launchLock = true;
+    let inject = false, failed = false;
+    update.transactionRecord = () => inject && !busy ? later : original;
+    update.resultRecord = () => {
+      if (!inject) return {};
+      // Only this read can observe the newer transaction.
+      inject = false;
+      failed = true;
+      throw new Error('EIO token=hidden');
+    };
+    manager.workspaceRuntime.setWriteFreezeGuard(() => {
+      inject = !failed;
+      return update.writeFreezeReason();
+    });
+    if (busy) {
+      const prepare = db.prepare.bind(db);
+      db.prepare = sql => {
+        const statement = prepare(sql);
+        if (failed && /FROM org_repo_policies/.test(sql) &&
+            (readErrors < busyReads || failAfterWrite && syncOwners.mock.callCount())) {
+          statement.all = () => {
+            readErrors++;
+            const errcode = fault === 'busy policy read' ? 5 : 517;
+            throw Object.assign(new Error('SQLITE_BUSY token=hidden'), { errcode });
+          };
+        }
+        return statement;
+      };
+    }
+    update.onVerificationReleased(() => {}, undefined, afterRelease);
+    await update.releasing;
+    original.phase = 'completed';
+    inject = fault === 'new transaction at poll';
+    await settle(inject ? 0 : 1);
+    assert.match(logged(), /EIO/);
+    if (busy) assert.match(logged(), /SQLITE_BUSY/);
+    assert.doesNotMatch(logged(), /hidden/);
+    assert.equal(readErrors, busyReads + Number(failAfterWrite));
+    const expected = busy && busyReads < 3 ? 1 : 0;
+    assert.equal(syncOwners.mock.callCount(), expected);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM project_repositories').get().n, expected);
+  });
+}
+
+for (const [action, fault, name, errcode] of [
+  ['apply', 'read', 'SQLITE_IOERR_READ', 266],
+  ['recover', 'read', 'SQLITE_BUSY', 5],
+  ['apply', 'read', 'SQLITE_CORRUPT', 11],
+  ['recover', 'write', 'SQLITE_BUSY', 5],
+  ['apply', 'revision check after write', 'SQLITE_IOERR_READ', 266],
+  ['recover', 'persistent read failure', 'SQLITE_BUSY', 5],
+]) {
+  test(`repository sync on ${action} handles ${name} during ${fault} without replaying writes`, async t => {
+    const { update, data, db, manager, syncOwners, afterRelease, settle, logged } = releaseSync(t);
+    const original = { id: 'original', phase: 'failed' };
+    data.transaction = action === 'apply' ? { id: 'apply', action, phase: 'releasing' }
+      : { id: 'check', action, phase: 'releasing', previousTransaction: original };
+    const error = Object.assign(new Error(name + ' token=hidden'), { code: 'ERR_SQLITE_ERROR', errcode });
+    const persistent = fault === 'persistent read failure';
+    let failures = 0;
+    if (fault === 'write') {
+      syncOwners.mock.mockImplementationOnce(() => {
+        db.exec("INSERT INTO project_repositories VALUES('guessed', 1)");
+        throw error;
+      });
+    } else {
+      manager.launchLock = fault === 'revision check after write';
+      const prepare = db.prepare.bind(db);
+      db.prepare = sql => {
+        const statement = prepare(sql);
+        if (/FROM org_repo_policies/.test(sql) && (!manager.launchLock || syncOwners.mock.callCount())) {
+          if (!persistent) db.prepare = prepare;
+          statement.all = () => { failures++; throw error; };
+        }
+        return statement;
+      };
+    }
+    update.onVerificationReleased(() => {}, undefined, afterRelease);
+    await update.releasing;
+    if (action === 'apply') data.transaction.phase = 'completed';
+    else Object.assign(data, { transaction: original, recoveredTxId: original.id, lastResult: { status: 'recovered' } });
+    await settle();
+    const expected = persistent || name === 'SQLITE_CORRUPT' ? 0 : 1;
+    if (persistent) assert.equal(failures, 3);
+    assert.equal(syncOwners.mock.callCount(), expected);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM project_repositories').get().n, expected);
+    assert.match(logged(), new RegExp(name));
+    assert.doesNotMatch(logged(), /hidden/);
+  });
+}
 
 test('onVerificationReleased runs afterRelease only after write freeze clears, and skips on failure or early close', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

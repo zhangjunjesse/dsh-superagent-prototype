@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 const hash = data => createHash('sha256').update(data).digest('hex');
 const stat = file => lstatSync(file, { throwIfNoEntry: false });
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
-const invalid = () => new Error('共享依赖的文件或位置已改变，请检查后重新准备版本。');
+const invalid = () => Object.assign(new Error('共享依赖的文件或位置已改变，请检查后重新准备版本。'), { status: 409 });
 const safeId = id => typeof id === 'string' && /^(?!\.\.?$)[a-zA-Z0-9._-]{1,80}$/.test(id);
 const isKey = key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key);
 
@@ -257,6 +257,7 @@ export function verifyDependencyLease(rootDir, release) {
   const link = join(path, 'node_modules');
   if (!stat(link)?.isSymbolicLink() || realpathSync(link) !== join(entry, 'node_modules') ||
       validatePackages(entry, pkg) !== release.dependencyDigest) throw invalid();
+  return identity;
 }
 
 export function pruneDependencyStore(rootDir, protectedIds = new Set(), failedRelease) {

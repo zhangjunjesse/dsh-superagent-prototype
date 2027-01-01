@@ -22,6 +22,7 @@ import { OperationLogs, attachTimelineArtifacts } from '../operation-logs/index.
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 import { registerOriginalManagement } from './original-management.mjs';
 import { localShutdownState, registerLocalShutdown } from './local-shutdown.mjs';
+import { redactServerLog } from './server-log-filter.mjs';
 import { readRecentReports } from './recent-reports.mjs';
 import { TaskVisibility } from './task-visibility.mjs';
 import { workersIsolated } from '../process-runtime/model-isolation.mjs';
@@ -218,7 +219,7 @@ export async function apply(ctx, config) {
       executionHeld,
       rootDir: config.systemManagement?.rootDir ?? join(config.stateDir, 'superjarvis'),
       autoWakeChildren: config.systemManagement?.autoWakeChildren !== false,
-      capabilityCatalog: workspace => workerCatalog(ctx, workspace, config.workspace, config.preset || 'jarvis', !!modelVerification),
+      capabilityCatalog: (workspace, _organizationWorkspace, signal) => workerCatalog(ctx, workspace, config.workspace, config.preset || 'jarvis', !!modelVerification, signal),
       // Daily conversation settings are captured per user turn, independently of instance execution models.
       managerOptions: { getCredentials: () => runtime.credentials, preset: config.preset || 'jarvis', conversationModel: () => captureConversationModel(runtime.store),
         modelCatalog: () => runtime.modelCatalog(),
@@ -352,15 +353,7 @@ export async function apply(ctx, config) {
         await runtime.releaseExecutionHold();
         if (stopping) return;
         if (startupHold()) throw new Error('Verification release interrupted');
-        if (system) {
-          // Ordinary startup records individual child failures and continues.
-          // A candidate must report a failed restore before the watchdog commits it.
-          const previous = new Map(system.manager.status().instances.map(row => [row.instanceId, row.error]));
-          await system.releaseExecutionHold();
-          const failed = system.manager.status().instances.some(row => !row.explicitlyStopped &&
-            row.phase !== 'running' && row.error && row.error !== previous.get(row.instanceId));
-          if (failed) throw new Error('Organization recovery failed');
-        }
+        if (system) await verifyOrganizationRecovery(system);
         if (!stopping && startupHold()) throw new Error('Verification release interrupted');
         if (!stopping) await startMatterChecks();
       } catch (error) {
@@ -371,10 +364,10 @@ export async function apply(ctx, config) {
         }
         throw error;
       } finally { bindUpdateGuards(runtime, selfUpdate); }
-    }, undefined, () => {
+    }, undefined, isAuthorized => {
       if (stopping) return;
-      if (system?.manager) return system.manager.syncRepoRegistry();
-      if (runtime.repoOwners) return runtime.syncRepoRegistry(runtime.repoOwners);
+      if (system?.manager) return system.manager.syncRepoRegistry(isAuthorized);
+      if (runtime.repoOwners) return runtime.syncRepoRegistry(runtime.repoOwners, isAuthorized);
     });
   }
   const { tasks, handler } = createJarvisDshService(ctx, runtime, { csrf, system, systemError, get modelTests() { return modelTests; },
@@ -382,6 +375,16 @@ export async function apply(ctx, config) {
   if (!executionHeld) await startMatterChecks();
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler }));
   ctx.logger.info('Jarvis available at /jarvis/');
+}
+
+export async function verifyOrganizationRecovery(system) {
+  // Ordinary startup records individual child failures and continues.
+  // A candidate must report a failed restore before the watchdog commits it.
+  const previous = new Map(system.manager.status().instances.map(row => [row.instanceId, row.error]));
+  const failures = await system.releaseExecutionHold();
+  const failed = Array.isArray(failures) ? failures[0] : system.manager.status().instances.find(row => !row.explicitlyStopped &&
+    row.phase !== 'running' && row.error && row.error !== previous.get(row.instanceId));
+  if (failed) throw new Error(`Organization recovery failed: ${failed.instanceId} ${redactServerLog(failed.error)}`);
 }
 
 /** Bind the HTTP and tool readers to the same authenticated task and material owners. */

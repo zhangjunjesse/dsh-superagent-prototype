@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
+import fs, {
   existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
   symlinkSync, writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,10 +16,11 @@ import {
 } from './dsh/dependency-store.mjs';
 import {
   atomicSwitchReleaseLink, computeSnapshotIntegrity, createPrecisionBackup, createTransaction, detectRunningRelease,
-  pruneOldReleasesAndBackups, readJson, recoverInterruptedUpdate, registerStagedRelease, resolveSelfUpdatePaths, restorePrecisionBackup,
-  verifyPrecisionBackup, verifySnapshotIntegrity, writeJsonAtomic,
+  pruneOldReleasesAndBackups, readJson, readSelfUpdateState, recoverInterruptedUpdate, registerStagedRelease,
+  resolveSelfUpdatePaths, restorePrecisionBackup, verifyPrecisionBackup, verifySnapshotIntegrity, writeJsonAtomic,
 } from './dsh/self-update.mjs';
-import { assembleSnapshot } from './dsh/self-update-stage.mjs';
+import { SelfUpdateService } from './dsh/self-update-service.mjs';
+import { assembleSnapshot, checkLiveHomeCompatibility } from './dsh/self-update-stage.mjs';
 import { runUpdateTransaction, verifyService } from './dsh/self-update-worker.mjs';
 import { mutateMatter } from './projects-matters.mjs';
 import { Store } from './store.mjs';
@@ -448,6 +450,801 @@ function updateFixture(t) {
   const rollback = (restoreBackup, overrides) => run({ action: 'rollback', restoreBackup }, overrides);
   return { home, state, file, paths, original, snapshotPath, ops, apply, rollback };
 }
+
+async function pausedApply(t, { legacy = false, configured = false } = {}) {
+  const f = updateFixture(t);
+  if (configured) {
+    const patch = join(f.home, 'profiles/jarvis/cordis.patch.yml');
+    const entries = readJson(patch);
+    const rootDir = join(f.home, 'custom-organizations');
+    entries[0].config.systemManagement = { rootDir };
+    writeJsonAtomic(patch, entries);
+    writeJsonAtomic(join(rootDir, 'system-config.json'), { nodes: [] });
+  }
+  if (!legacy) assert.equal((await f.apply()).phase, 'completed');
+  const { home, paths } = f;
+  const fromReleaseId = detectRunningRelease(home).releaseId;
+  const stage = releaseId => {
+    const snapshotPath = join(paths.releasesDir, releaseId, 'snapshot');
+    writeJsonAtomic(join(snapshotPath, 'package.json'), { name: releaseId, packageManager: 'pnpm@11.7.0' });
+    writeFileSync(join(snapshotPath, 'pnpm-lock.yaml'), 'lock');
+    const lease = acquireDependencyLease({ rootDir: paths.rootDir, releaseId, install: entry => {
+      mkdirSync(join(entry, 'node_modules'));
+      writeFileSync(join(entry, 'node_modules/durable'), 'verified');
+    } });
+    const manifest = { releaseId, snapshotPath, ...lease, stagedFromReleaseId: fromReleaseId,
+      integritySha256: computeSnapshotIntegrity(snapshotPath), requiresUpdaterBootstrap: false,
+      checks: { typecheck: true, build: true, plainLanguage: true, packageHealth: true, smoke: true,
+        runningUpdater: legacy ? 'skipped' : true, liveCompatibility: true, chrome: 'passed' } };
+    writeJsonAtomic(join(dirname(snapshotPath), 'release-manifest.json'), manifest);
+    return registerStagedRelease(home, manifest);
+  };
+  stage('broken');
+  const tx = createTransaction(home, { mode: 'immediate', targetReleaseId: 'broken' });
+  const backupId = 'original-' + tx.id;
+  createPrecisionBackup(home, backupId, { fromReleaseId, isPidAlive: () => false });
+  setData(f.file, 'newer records');
+  const result = { txId: tx.id, status: 'failed', code: 'SELF_UPDATE_NEWER_RECORDS', needsRecovery: true };
+  const failed = { ...tx, backupId, phase: 'failed', interruptedPhase: 'rolling_back', candidateStartAttempted: true, result };
+  writeJsonAtomic(paths.transactionFile, failed);
+  writeJsonAtomic(paths.stateFile, { ...readJson(paths.stateFile), needsRecovery: true,
+    lastResult: { action: 'recover', status: 'failed', needsRecovery: true } });
+  const repair = stage('repair');
+  const recover = overrides => recoverInterruptedUpdate(home, { ...f.ops, keepCurrentData: true, repairReleaseId: 'repair', ...overrides });
+  return { ...f, tx: failed, repair, recover, links: [paths.currentLink, join(home, 'profiles/jarvis/node_modules/dsh-superagent')] };
+}
+
+test('recover --repair-release requires --keep-current-data and only accepts the option once on recover', t => {
+  const home = temporary(t);
+  const cli = (...args) => spawnSync(process.execPath, ['scripts/self-update-control.mjs', ...args, '--home', home, '--json'],
+    { encoding: 'utf8' });
+  const flag = ['--repair-release', 'repair'];
+  assert.match(JSON.parse(cli('recover', ...flag).stderr).error, /--keep-current-data/);
+  for (const args of [['status'], ['apply', '--release', 'repair'], ['rollback'], ['recover', '--keep-current-data', ...flag]]) {
+    const result = cli(...args, ...flag);
+    assert.equal(result.status, 1);
+    assert.match(JSON.parse(result.stderr).error, /--repair-release/);
+  }
+  assert.equal(JSON.parse(cli('recover', '--keep-current-data', '--repair-release', '../outside').stderr).status, 400);
+  const missing = cli('recover', '--keep-current-data', ...flag);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, '');
+  assert.equal(JSON.parse(missing.stderr).status, 409);
+  const status = cli('status');
+  assert.equal(status.status, 0);
+  assert.equal(status.stderr, '');
+  assert.equal(JSON.parse(status.stdout).available, true);
+});
+
+test('repair CLI emits one JSON error even after a SQLite backup worker runs', async t => {
+  const f = await pausedApply(t);
+  rmSync(join(f.home, 'runtime.json'));
+  // Exercise the real CLI, locks, backup and link switching. Replace just
+  // the platform launcher so this process never opens a service port.
+  const launcher = `
+    import { registerHooks } from 'node:module';
+    registerHooks({ load(url, context, next) {
+      const source = next(url, context);
+      if (url.endsWith('/macos-control.mjs')) source.source += \`
+        inspectState = () => ({ status: 'stopped' });
+        resolveNode24Executable = () => process.execPath;
+        startService = async () => {
+          await new Promise(resolve => setImmediate(resolve));
+          throw new Error('启动检查失败 token=hidden');
+        };
+      \`;
+      return source;
+    } });
+  `;
+  const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(launcher),
+    'scripts/self-update-control.mjs', 'recover', '--home', f.home, '--keep-current-data',
+    '--repair-release', 'repair', '--json'], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, '');
+  const { error } = JSON.parse(result.stderr);
+  assert.match(error, /启动检查失败/);
+  assert.doesNotMatch(error, /hidden/);
+  assert.ok(readJson(f.paths.stateFile).recovery.repairBackupId);
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+});
+
+test('repair rejects invalid options, unrelated interruptions, and any restore already in progress', async t => {
+  const f = await pausedApply(t);
+  const { tx, paths } = f;
+  const state = readJson(paths.stateFile);
+  for (const repairReleaseId of [null, true, 1, '', '../bad', ['repair']]) {
+    await assert.rejects(f.recover({ repairReleaseId }), { status: 400 });
+  }
+  for (const keepCurrentData of [false, 'true', 1]) {
+    await assert.rejects(f.recover({ keepCurrentData }), { status: 400 });
+  }
+  for (const change of [
+    { phase: 'completed' }, { action: 'rollback' }, { interruptedPhase: 'stopping' },
+    { result: { ...tx.result, code: 'OTHER' } }, { result: { ...tx.result, txId: 'other-tx' } },
+    { restoredBackupId: tx.backupId },
+  ]) {
+    writeJsonAtomic(paths.transactionFile, { ...tx, ...change });
+    await assert.rejects(f.recover(), { status: 409 });
+  }
+  writeJsonAtomic(paths.transactionFile, tx);
+  writeJsonAtomic(paths.stateFile, { ...state, recovery: { releaseId: tx.fromReleaseId, txId: tx.id,
+    backupId: tx.backupId, dataRestored: true } });
+  await assert.rejects(f.recover(), { status: 409 });
+  writeJsonAtomic(paths.stateFile, state);
+  const journal = { status: 'restoring', backupId: tx.backupId };
+  writeJsonAtomic(paths.restoreJournalFile, journal);
+  await assert.rejects(f.recover(), { status: 409 });
+  assert.deepEqual(readJson(paths.restoreJournalFile), journal);
+  assert.equal(data(f.file), 'newer records');
+  assert.equal(f.ops.isPidAlive(101), true);
+});
+
+test('repair checks the staged baseline, all required checks, snapshot and dependency lease before stopping', async t => {
+  const f = await pausedApply(t);
+  const { paths, repair } = f;
+  const state = readJson(paths.stateFile);
+  await assert.rejects(f.recover({ repairReleaseId: 'broken' }), { status: 404 }); // manifest exists but is no longer staged
+  for (const change of [
+    { isLegacyBaseline: true }, { stagedFromReleaseId: 'other' }, { stagedFromReleaseId: undefined },
+    { staging: true }, ...Object.keys(repair.checks).map(key => ({ checks: { ...repair.checks, [key]: 'skipped' } })),
+  ]) {
+    writeJsonAtomic(paths.stateFile, { ...state, staged: [{ ...repair, ...change }] });
+    await assert.rejects(f.recover(), { status: 409 }, JSON.stringify(change));
+  }
+  writeJsonAtomic(paths.stateFile, { ...state, staged: [{ ...state.current, stagedFromReleaseId: 'candidate', checks: repair.checks }] });
+  await assert.rejects(f.recover({ repairReleaseId: 'candidate' }), { status: 409 });
+  writeJsonAtomic(paths.stateFile, state);
+  const extra = join(repair.snapshotPath, 'changed');
+  writeFileSync(extra, 'tampered');
+  await assert.rejects(f.recover(), /完整性/);
+  rmSync(extra);
+  const manifest = join(dirname(repair.snapshotPath), 'release-manifest.json');
+  writeJsonAtomic(manifest, { ...repair, integritySha256: '0'.repeat(64) });
+  await assert.rejects(f.recover(), /清单/);
+  writeJsonAtomic(manifest, repair);
+  database(join(paths.rootDir, 'dependencies/leases.sqlite'), db =>
+    db.prepare('DELETE FROM dependencyLeases WHERE releaseId=?').run('repair'));
+  await assert.rejects(f.recover(), /共享依赖/);
+  assert.equal(f.ops.isPidAlive(101), true);
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+});
+
+function setRepairCompatibility({ paths, repair }, liveCompatibility) {
+  const staged = { ...repair, checks: { ...repair.checks, liveCompatibility } };
+  writeJsonAtomic(join(dirname(repair.snapshotPath), 'release-manifest.json'), staged);
+  writeJsonAtomic(paths.stateFile, { ...readJson(paths.stateFile), staged: [staged] });
+}
+
+for (const configured of [false, true]) {
+  test('repair requires a valid compatibility result ' + (configured ? 'with' : 'without') + ' system-config.json', async t => {
+    const f = await pausedApply(t, { configured });
+    for (const value of [false, 'failed', undefined, null, 'true', ...(configured ? ['skipped'] : [])]) {
+      setRepairCompatibility(f, value);
+      await assert.rejects(f.recover(), { status: 409, message: /尚未通过全部检查/ }, String(value));
+      assert.equal(f.ops.isPidAlive(101), true);
+      for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+    }
+    const result = configured ? true : checkLiveHomeCompatibility(f.home, f.repair.snapshotPath).status;
+    if (!configured) assert.equal(result, 'skipped');
+    setRepairCompatibility(f, result);
+    assert.equal((await f.recover()).activeReleaseId, f.repair.releaseId);
+    assert.equal(data(f.file), 'newer records');
+  });
+}
+
+test('repair rechecks skipped compatibility if an organization config appears before switching', async t => {
+  const f = await pausedApply(t);
+  setRepairCompatibility(f, 'skipped');
+  const config = join(dirname(f.state), 'superjarvis/system-config.json');
+  await assert.rejects(f.recover({
+    createPrecisionBackup(...args) {
+      const saved = createPrecisionBackup(...args);
+      writeJsonAtomic(config, { nodes: [{ id: 'root' }] });
+      return saved;
+    },
+  }), { status: 409, message: /尚未通过全部检查/ });
+  assert.equal(existsSync(config), true);
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+  assert.equal(data(f.file), 'newer records');
+});
+
+test('repair checks must agree with the whole manifest and reject invalid browser and updater results', async t => {
+  const f = await pausedApply(t);
+  const { paths, repair } = f;
+  const state = readJson(paths.stateFile);
+  const manifest = join(dirname(repair.snapshotPath), 'release-manifest.json');
+  for (const change of [
+    { chrome: false }, { chrome: 'failed' }, { chrome: undefined },
+    { runningUpdater: false }, { runningUpdater: 'skipped' },
+  ]) {
+    const invalid = { ...repair, checks: { ...repair.checks, ...change } };
+    writeJsonAtomic(paths.stateFile, { ...state, staged: [invalid] });
+    writeJsonAtomic(manifest, invalid);
+    await assert.rejects(f.recover(), { status: 409 }, JSON.stringify(change));
+  }
+  writeJsonAtomic(paths.stateFile, state);
+  for (const change of [{ chrome: 'skipped' }, { liveCompatibility: undefined }, { extra: true }]) {
+    writeJsonAtomic(manifest, { ...repair, checks: { ...repair.checks, ...change } });
+    await assert.rejects(f.recover(), /清单/, JSON.stringify(change));
+  }
+  assert.equal(f.ops.isPidAlive(101), true);
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+});
+
+test('repair accepts a skipped updater check only on a legacy installation without that updater', async t => {
+  const f = await pausedApply(t, { legacy: true });
+  const repair = { ...f.repair, checks: { ...f.repair.checks, chrome: 'unavailable' } };
+  writeJsonAtomic(join(dirname(repair.snapshotPath), 'release-manifest.json'), repair);
+  writeJsonAtomic(f.paths.stateFile, { ...readJson(f.paths.stateFile), staged: [repair] });
+  const result = await f.recover();
+  assert.equal(result.activeReleaseId, repair.releaseId);
+  assert.equal(result.restoredReleaseId, f.tx.fromReleaseId);
+  assert.equal(readJson(f.paths.stateFile).previous.isLegacyBaseline, true);
+  assert.equal(data(f.file), 'newer records');
+});
+
+test('a repair cannot drop its registered dependencies and fall back to pre-store checks', async t => {
+  const f = await pausedApply(t);
+  const { paths, repair } = f;
+  const stripped = { ...repair, dependencyKey: undefined, dependencyDigest: undefined, dependencyIdentity: undefined };
+  rmSync(join(repair.snapshotPath, 'node_modules'));
+  writeJsonAtomic(join(dirname(repair.snapshotPath), 'release-manifest.json'), stripped);
+  writeJsonAtomic(paths.stateFile, { ...readJson(paths.stateFile), staged: [stripped] });
+  await assert.rejects(f.recover(), /依赖/);
+  assert.equal(f.ops.isPidAlive(101), true);
+});
+
+test('repair checks the complete dependency identity against the manifest and lease before stopping', async t => {
+  const f = await pausedApply(t);
+  const { paths, repair } = f;
+  const state = readJson(paths.stateFile);
+  const manifest = join(dirname(repair.snapshotPath), 'release-manifest.json');
+  const identity = repair.dependencyIdentity;
+  for (const invalid of [undefined, null, { ...identity, nodeAbi: 'wrong' }, { ...identity, nodeAbi: undefined },
+    { ...identity, lockHash: '0'.repeat(64) }]) {
+    for (const [disk, staged] of [[invalid, identity], [identity, invalid], [invalid, invalid]]) {
+      writeJsonAtomic(manifest, { ...repair, dependencyIdentity: disk });
+      writeJsonAtomic(paths.stateFile, { ...state, staged: [{ ...repair, dependencyIdentity: staged }] });
+      await assert.rejects(f.recover(), { status: 409 });
+      assert.equal(f.ops.isPidAlive(101), true);
+      for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+    }
+  }
+});
+
+test('a failed repair preserves the interruption code when only the original result recorded it', async t => {
+  const f = await pausedApply(t);
+  const { paths, tx } = f;
+  const original = { ...tx, result: { ...tx.result, code: undefined } };
+  writeJsonAtomic(paths.transactionFile, original);
+  writeJsonAtomic(paths.stateFile, { ...readJson(paths.stateFile), lastResult: tx.result });
+  await assert.rejects(f.recover({ startService() { throw new Error('startup interrupted'); } }), /startup interrupted/);
+  const failed = readJson(paths.stateFile);
+  assert.equal(failed.needsRecovery, true);
+  writeJsonAtomic(paths.stateFile, { ...failed, recovery: { ...failed.recovery, txId: 'unrelated' } });
+  await assert.rejects(f.recover(), { status: 409 });
+  writeJsonAtomic(paths.stateFile, failed);
+  assert.equal((await f.recover()).activeReleaseId, 'repair');
+});
+
+test('recovery boots the staged repair, keeps the original evidence and can restore the fresh backup on rollback', async t => {
+  const f = await pausedApply(t);
+  const { home, paths, tx, repair } = f;
+  const handovers = [];
+  const result = await f.recover({
+    atomicSwitchReleaseLink(home, target, options) {
+      assert.equal(readJson(join(home, 'runtime.json')), null);
+      const { repairBackupId } = readJson(paths.stateFile).recovery;
+      assert.notEqual(repairBackupId, tx.backupId);
+      assert.equal(verifyPrecisionBackup(home, repairBackupId).fromReleaseId, 'candidate');
+      return atomicSwitchReleaseLink(home, target, options);
+    },
+    fetchImpl: async url => {
+      if (url.endsWith('api/health')) handovers.push([readJson(paths.transactionFile), readJson(paths.stateFile)]);
+      return f.ops.fetchImpl(url);
+    },
+  });
+  assert.equal(result.activeReleaseId, 'repair');
+  assert.ok(handovers.length >= 3);
+  for (const [check, state] of handovers) {
+    assert.equal(check.action, 'recover');
+    assert.equal(check.phase, 'releasing');
+    assert.equal(check.targetReleaseId, 'repair');
+    assert.deepEqual(check.previousTransaction, tx);
+    assert.ok(!state.needsRecovery && !state.lastResult.needsRecovery);
+  }
+  assert.notEqual(result.backupId, tx.backupId);
+  assert.deepEqual(result, { id: result.id, resultId: result.id, status: 'recovered', action: 'recover',
+    activeReleaseId: 'repair', restoredReleaseId: 'candidate', repairedReleaseId: 'repair', backupId: result.backupId,
+    keptCurrentData: true, needsRecovery: false, finishedAt: result.finishedAt, dismissed: false });
+  for (const link of f.links) assert.equal(realpathSync(link), repair.snapshotPath);
+  const state = readJson(paths.stateFile);
+  assert.equal(state.recoveredTxId, tx.id);
+  assert.equal(state.previousReleaseId, 'candidate');
+  assert.equal(state.previous.releaseId, 'candidate');
+  assert.equal(state.previous.backupId, result.backupId);
+  assert.equal(state.currentReleaseId, 'repair');
+  assert.equal(state.current.appliedAt, result.finishedAt);
+  assert.deepEqual(state.staged, []);
+  assert.equal(state.recovery, null);
+  assert.equal(state.history.at(-1).releaseId, 'repair');
+  assert.deepEqual(state.lastResult, result);
+  assert.deepEqual(readJson(paths.transactionFile), tx);
+  assert.equal(readSelfUpdateState(home).needsRecovery, false);
+  assert.equal(existsSync(paths.restoreJournalFile), false);
+  assert.equal(data(f.file), 'newer records');
+  assert.equal(verifyPrecisionBackup(home, result.backupId).fromReleaseId, 'candidate');
+  assert.equal(data(join(paths.backupsDir, result.backupId, 'hub/hub.sqlite')), 'newer records');
+  assert.equal(data(join(paths.backupsDir, tx.backupId, 'hub/hub.sqlite')), 'original hub');
+  await assert.rejects(f.recover(), { status: 409 });
+  assert.deepEqual(readJson(paths.stateFile), state);
+  setData(f.file, 'after repair');
+  const rollback = await f.rollback(true);
+  assert.equal(rollback.phase, 'completed', rollback.error);
+  assert.equal(data(f.file), 'newer records');
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+});
+
+test('a failed repair restores both links, stops the candidate and retries against the latest data', async t => {
+  const f = await pausedApply(t);
+  const { home, paths, repair, tx } = f;
+  const stopped = [];
+  const stopService = async () => {
+    stopped.push([readJson(join(home, 'runtime.json')).pid, detectRunningRelease(home).releaseId]);
+    return f.ops.stopService();
+  };
+  await assert.rejects(f.recover({ stopService, atomicSwitchReleaseLink(home, target, options) {
+    if (target !== repair.snapshotPath) return atomicSwitchReleaseLink(home, target, options);
+    rmSync(paths.currentLink);
+    symlinkSync(target, paths.currentLink, dependencyLinkType());
+    throw new Error('partial switch');
+  } }), /partial switch/);
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+  await assert.rejects(f.recover({
+    stopService, fetchImpl: async () =>
+      Response.json({ ready: false, releaseId: 'repair', pid: 102, verificationState: 'failed' }, { status: 503 }),
+  }), /服务未能恢复/);
+  assert.deepEqual(stopped, [[101, 'candidate'], [102, 'repair']]);
+  assert.equal((await f.ops.inspectState()).status, 'stopped');
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+  const state = readJson(paths.stateFile);
+  assert.equal(state.needsRecovery, true);
+  assert.equal(state.recovery.releaseId, 'candidate');
+  assert.equal(state.lastResult.failedPhase, 'recovering');
+  assert.deepEqual(readJson(paths.transactionFile), tx);
+  assert.equal(existsSync(paths.restoreJournalFile), false);
+  assert.equal(data(f.file), 'newer records');
+  setData(f.file, 'before retry');
+  const retired = join(dirname(f.state), 'retired');
+  mkdirSync(retired);
+  writeFileSync(join(retired, 'unrelated.sqlite'), 'workspace file');
+  writeJsonAtomic(paths.transactionFile, { ...tx, workspaceDirs: [retired] });
+  const result = await f.recover();
+  assert.equal(result.activeReleaseId, 'repair');
+  assert.notEqual(result.backupId, state.recovery.repairBackupId);
+  const saved = verifyPrecisionBackup(home, result.backupId);
+  assert.ok(saved.workspaceDirs.includes(retired));
+  assert.ok(!saved.files.some(item => item.path.includes('unrelated.sqlite')));
+  assert.equal(readFileSync(join(retired, 'unrelated.sqlite'), 'utf8'), 'workspace file');
+  assert.equal(data(join(paths.backupsDir, result.backupId, 'hub/hub.sqlite')), 'before retry');
+  assert.deepEqual(readJson(paths.transactionFile), { ...tx, workspaceDirs: [retired] });
+});
+
+test('repair retry keeps the previous verified backup through creation, verification and pruning', async t => {
+  const f = await pausedApply(t);
+  const { home, paths } = f;
+  await assert.rejects(f.recover({ startService() { throw new Error('launch failed'); } }), /launch failed/);
+  const prior = readJson(paths.stateFile).recovery.repairBackupId;
+  const prune = () => pruneOldReleasesAndBackups(home, { keepBackups: 0 });
+  const checkPrior = () => {
+    prune();
+    assert.equal(readJson(paths.stateFile).recovery.repairBackupId, prior);
+    assert.equal(verifyPrecisionBackup(home, prior).fromReleaseId, 'candidate');
+    assert.equal(data(join(paths.backupsDir, prior, 'hub/hub.sqlite')), 'newer records');
+  };
+  checkPrior();
+  setData(f.file, 'next retry');
+  const originalHash = join(paths.backupsDir, f.tx.backupId, 'backup-manifest.sha256');
+  const hash = readFileSync(originalHash);
+  writeFileSync(originalHash, 'corrupt');
+  await assert.rejects(f.recover(), /备份清单校验失败/);
+  checkPrior();
+  writeFileSync(originalHash, hash);
+  await assert.rejects(f.recover({ createPrecisionBackup() { throw new Error('backup I/O failure'); } }), /backup I\/O failure/);
+  checkPrior();
+  await assert.rejects(f.recover({ createPrecisionBackup(home, id, options) {
+    createPrecisionBackup(home, id, options);
+    checkPrior();
+    verifyPrecisionBackup(home, id);
+    writeFileSync(join(paths.backupsDir, id, 'backup-manifest.sha256'), 'corrupt');
+  } }), /备份清单校验失败/);
+  checkPrior();
+  const result = await f.recover();
+  prune();
+  assert.notEqual(result.backupId, prior);
+  assert.equal(existsSync(join(paths.backupsDir, prior)), false);
+  assert.equal(data(join(paths.backupsDir, result.backupId, 'hub/hub.sqlite')), 'next retry');
+});
+
+test('repair retains verified backups across failed state writes and later disk failures until replacement', async t => {
+  const f = await pausedApply(t);
+  const { home, paths } = f;
+  const prune = () => pruneOldReleasesAndBackups(home, { keepBackups: 0 });
+  const pending = () => readJson(paths.stateFile).recovery.pendingRepairBackupId;
+  const retained = [];
+  const rename = fs.renameSync;
+  const hook = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === paths.stateFile && readJson(from).recovery?.repairBackupId) throw new Error('EIO');
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const value of ['first repair', 'second repair']) {
+      setData(f.file, value);
+      await assert.rejects(f.recover(), /EIO/);
+      retained.push(pending());
+      prune();
+      assert.equal(verifyPrecisionBackup(home, pending()).fromReleaseId, 'candidate');
+      assert.equal(data(join(paths.backupsDir, pending(), 'hub/hub.sqlite')), value);
+      await assert.rejects(f.recover({ createPrecisionBackup() { throw new Error('disk full'); } }), /disk full/);
+      prune();
+      assert.equal(existsSync(join(paths.backupsDir, pending())), false);
+      for (const id of retained) assert.equal(verifyPrecisionBackup(home, id).fromReleaseId, 'candidate');
+    }
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await assert.rejects(f.recover({ startService() { throw new Error('launch failed'); } }), /launch failed/);
+  prune();
+  const replacement = readJson(paths.stateFile).recovery.repairBackupId;
+  assert.equal(verifyPrecisionBackup(home, replacement).fromReleaseId, 'candidate');
+  for (const id of retained) assert.equal(existsSync(join(paths.backupsDir, id)), false);
+});
+
+test('repair refuses to switch while a tracked writer is live or the fresh backup cannot be verified', async t => {
+  const f = await pausedApply(t);
+  const { paths, tx } = f;
+  writeJsonAtomic(paths.transactionFile, { ...tx, trackedPids: [200] });
+  await assert.rejects(f.recover({ writerGraceMs: 0, isPidAlive: id => id === 200 || f.ops.isPidAlive(id),
+    readPsCommand: () => '', readPsStartedAt: () => '' }), /200/);
+  assert.equal((await f.ops.inspectState()).status, 'stopped');
+  const noSwitch = () => assert.fail('cannot switch before a verified backup');
+  await assert.rejects(f.recover({ atomicSwitchReleaseLink: noSwitch,
+    createPrecisionBackup() { throw new Error('backup failed'); } }), /backup failed/);
+  writeFileSync(f.state, 'not a SQLite database');
+  await assert.rejects(f.recover({ atomicSwitchReleaseLink: noSwitch }), /数据库/);
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+  assert.equal((await f.ops.inspectState()).status, 'stopped');
+  assert.equal(readJson(paths.stateFile).needsRecovery, true);
+  assert.equal(existsSync(paths.restoreJournalFile), false);
+});
+
+test('failed recovery signals its own child when startup fails before runtime.json is published', async t => {
+  const f = await pausedApply(t);
+  const signals = [];
+  let alive = false;
+  await assert.rejects(f.recover({
+    isPidAlive: id => id === 200 ? alive : f.ops.isPidAlive(id),
+    startService: async (_, { onSpawn }) => {
+      alive = true;
+      onSpawn({ pid: 200, kill(signal) { signals.push(signal); alive = false; } });
+      throw new Error('startup interrupted');
+    },
+  }), /startup interrupted/);
+  assert.deepEqual(signals, ['SIGTERM']);
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+});
+
+for (const mode of ['completed update', 'failed update', 'initial read error', 'summary read error']) {
+  test('recovery releases the new service exactly once after restoring the transaction: ' + mode, async t => {
+    const ordinary = mode === 'completed update';
+    const f = ordinary ? updateFixture(t) : await pausedApply(t);
+    if (ordinary) {
+      assert.equal((await f.apply()).phase, 'completed');
+      await f.ops.stopService();
+    }
+    const original = readJson(f.paths.transactionFile);
+    let service, check;
+    const sync = t.mock.fn();
+    const failOnce = method => t.mock.method(service, method, () => { throw new Error('EIO'); }, { times: 1 });
+    const ops = {
+      ...f.ops,
+      // Advance verification independently of the service's polling clock.
+      delay: () => new Promise(resolve => setImmediate(resolve)),
+      async startService(...args) {
+        const owner = await f.ops.startService(...args);
+        service = new SelfUpdateService({ homePath: f.home, deferInspection: true });
+        t.after(() => service.close());
+        if (mode === 'initial read error') failOnce('resultRecord');
+        assert.equal(service.isWriteFrozen(), true);
+        return owner;
+      },
+      async fetchImpl(url) {
+        // Ordinary recovery probes the stopped host before starting a new one.
+        if (!service) throw new Error('ECONNREFUSED');
+        if (!check) {
+          check = readJson(f.paths.transactionFile);
+          t.mock.timers.enable({ apis: ['setTimeout'] });
+          if (mode === 'summary read error') failOnce('transactionRecord');
+          service.startInspection();
+          service.onVerificationReleased(() => {}, undefined, sync);
+          await service.releasing;
+        }
+        return f.ops.fetchImpl(url);
+      },
+    };
+    const result = await (ordinary ? recoverInterruptedUpdate(f.home, ops) : f.recover(ops));
+    assert.equal(check.action, 'recover');
+    assert.equal(check.previousTransaction.id, original.id);
+    assert.equal(result.status, 'recovered');
+    assert.equal(readJson(f.paths.transactionFile).id, original.id);
+    assert.equal(readJson(f.paths.stateFile).recoveredTxId, original.id);
+    assert.equal(sync.mock.callCount(), 0);
+    t.mock.timers.tick(500);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sync.mock.callCount(), 1);
+    assert.equal(service.isWriteFrozen(), false);
+    assert.equal(service.verificationTimer, undefined);
+  });
+}
+
+async function readCliStatus(home) {
+  // Run the same entry point against the recovery fixture, including when
+  // the filesystem is local to this process.
+  const { argv, exitCode } = process, log = console.log;
+  const output = [];
+  try {
+    process.argv = [process.execPath, 'self-update-control.mjs', 'status', '--home', home, '--json'];
+    console.log = line => output.push(line);
+    await import('../scripts/self-update-control.mjs?status=' + encodeURIComponent(home));
+    assert.equal(output.length, 1);
+    return JSON.parse(output[0]);
+  } finally {
+    process.argv = argv;
+    process.exitCode = exitCode;
+    console.log = log;
+  }
+}
+
+for (const [kind, message, expected] of [
+  ['token', 'start token=TEST_A', 'start token=<REDACTED>'],
+  ['raw header', 'start Authorization: Basic TEST_A', 'start Authorization: <REDACTED>'],
+  ['partial authorization', 'start Authorization:[REDACTED AUTHORIZATION] TEST_B', 'start Authorization:<REDACTED>'],
+  ['partial folded cookie', 'start Cookie:[REDACTED] \r\n  sid=TEST_B', 'start Cookie:<REDACTED>\r\n<REDACTED>'],
+  ['quoted folded cookie', 'Error "Cookie": [REDACTED] \r\n  sid=TEST_B', 'Error "Cookie": <REDACTED>\r\n<REDACTED>'],
+  ['quoted folded authorization', 'Error "Authorization":[REDACTED AUTHORIZATION]\r\n  TEST_B',
+    'Error "Authorization":<REDACTED>\r\n<REDACTED>'],
+  ['quoted cookie placeholder', 'Error "Cookie": "[REDACTED]" \r\n  sid=TEST_B',
+    'Error "Cookie": <REDACTED>\r\n<REDACTED>'],
+  ['quoted authorization placeholder', 'Error "Authorization":"[REDACTED AUTHORIZATION]" \r\n  TEST_B',
+    'Error "Authorization":<REDACTED>\r\n<REDACTED>'],
+  ['prose in a cookie', 'Cookie: [REDACTED] 登录失败。sid=TEST_B', 'Cookie: <REDACTED>'],
+  ['prose before a cookie pair', 'Cookie: [REDACTED] 登录失败。; sid=TEST_B', 'Cookie: <REDACTED>'],
+  ['joined shell word', "password='foo'bar token='TEST_B'", 'password=<REDACTED> token=<REDACTED>'],
+  ['joined exported shell word', "export password='foo'TEST_A GITHUB_TOKEN='TEST_B'",
+    'export password=<REDACTED> GITHUB_TOKEN=<REDACTED>'],
+  ['possessive before Bearer', "Error user1's request: Bearer 'TEST_B' next", "Error user1's request: <REDACTED> next"],
+  ['possessive before Basic', "Error user1's request: Basic 'TEST_B' next", "Error user1's request: <REDACTED> next"],
+  ['possessive before JSON', `Error user1's request: {"message":"Missing Bearer ","status":503} retry`,
+    `Error user1's request: {"message":"Missing Bearer ","status":503} retry`],
+  ['contraction before a credential', "Can't connect: Bearer ',TEST_B' next", "Can't connect: <REDACTED> next"],
+  ['contraction before JSON', `Can't connect: {"message":"Missing Bearer ","status":503} retry`,
+    `Can't connect: {"message":"Missing Bearer ","status":503} retry`],
+  ['empty scheme before retry', 'Error "Missing Bearer " retry\nOk: 1', 'Error "Missing Bearer " retry\nOk: 1'],
+  ['header ending in newline', 'start Authorization: Basic TEST_B\n', 'start Authorization: <REDACTED>\n'],
+  ['cookie on next line', 'start Cookie:\r\n sid=TEST_B', 'start Cookie:<REDACTED>\r\n <REDACTED>'],
+  ['escaped Lark ticket', 'start {"lark-app-ticket":["Bearer a\\" ] TEST_B",\n"TEST_C"],"status":503} retry',
+    'start {"lark-app-ticket":<REDACTED>\n<REDACTED>,"status":503} retry'],
+  ['doubled quote', 'start password="first""TEST_B" done', 'start password=<REDACTED> done'],
+  ['escaped quote', 'start $env:GITHUB_TOKEN = "foo\x60" TEST_A"; echo done', 'start $env:GITHUB_TOKEN = <REDACTED>; echo done'],
+  ['JSON header', 'start {"authorization":"x","status":503} retry', 'start {"authorization":<REDACTED>,"status":503} retry'],
+  ['null header', 'start {"authorization":null,"status":503} retry', 'start {"authorization":<REDACTED>,"status":503} retry'],
+  ['null followed by cookie', 'start {"authorization":null,"cookie":\n"TEST_B","status":503} retry',
+    'start {"authorization":<REDACTED>,"cookie":<REDACTED>\n<REDACTED>,"status":503} retry'],
+  ['partial cookie', 'start Cookie: [REDACTED]; sid=TEST_A', 'start Cookie: <REDACTED>'],
+  ['quoted cookie', 'start "Cookie":\n a=1; sid=TEST_B', 'start "Cookie":<REDACTED>\n <REDACTED>'],
+  ['folded cookie', 'start Cookie: a=1;\r\n  sid=TEST_C', 'start Cookie: <REDACTED>\r\n<REDACTED>'],
+  ['array containing a scheme', 'start {"token":["Bearer a\\" ] TEST_A","TEST_B"],"status":503} retry',
+    'start {"token":<REDACTED>,"status":503} retry'],
+  ['app ticket', 'start {"app_ticket":["x",\n"TEST_A"],"status":503} retry',
+    'start {"app_ticket":<REDACTED>\n<REDACTED>,"status":503} retry'],
+  ['Bearer assignment', 'start token=Bearer "with spaces TEST_A" next', 'start token=<REDACTED> next'],
+  ['multiline array', 'start {"token":["x",\n"TEST_C"],"status":503} retry',
+    'start {"token":<REDACTED>\n<REDACTED>,"status":503} retry'],
+]) {
+  test('repair cleanup redacts the aggregate, nested errors, cause and stored result for ' + kind, async t => {
+    const f = await pausedApply(t);
+    await assert.rejects(f.recover({
+      async startService(...args) {
+        await f.ops.startService(...args);
+        throw new Error(message, { cause: new Error('token=TEST_C') });
+      },
+      stopService() {
+        if (f.ops.isPidAlive(102)) throw new Error('stop token=TEST_B');
+        return f.ops.stopService();
+      },
+    }), error => {
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.message, expected + ' 未能正常停止服务。stop token=<REDACTED>');
+      assert.equal(error.cause.message, expected);
+      assert.equal(error.errors[0].message, expected);
+      for (const failure of [error, ...error.errors, error.cause]) {
+        assert.doesNotMatch(failure.message, /TEST_[ABC]/);
+        assert.doesNotMatch(failure.stack, /TEST_[ABC]/);
+        assert.doesNotMatch(failure.cause?.message ?? '', /TEST_[ABC]/);
+      }
+      assert.equal(readJson(f.paths.stateFile).lastResult.error, error.message);
+      return true;
+    });
+    const status = await readCliStatus(f.home);
+    assert.doesNotMatch(status.lastResult.error, /TEST_[ABC]/);
+    if (message === expected) assert.ok(status.lastResult.error.startsWith(expected));
+    assert.match(status.lastResult.error, /未能正常停止服务。stop token=(?:<REDACTED>|\[REDACTED\])$/);
+    if (message.includes('"status":503')) assert.match(status.lastResult.error, /"status":503} retry/);
+  });
+}
+
+for (const [kind, reason] of [
+  ['identity', '无法确认原服务进程身份，操作已中止。'],
+  ['safe shutdown timeout', '原服务（PID 102）尚未确认安全停止，已保留进程及运行记录，请查看状态后重试。'],
+  ['restart timeout', '原服务（PID 102）尚未退出，已中止重启，请稍后重试。'],
+  ['exit timeout', '服务（PID 102）尚未确认退出，请核查运行状态。'],
+  ['port conflict', '4318 端口被非 SuperJarvis 进程占用，已拒绝停止外部进程。'],
+]) {
+  test('repair cleanup keeps the stop ' + kind + ' error after a masked cookie in storage and CLI status', async t => {
+    const f = await pausedApply(t);
+    const diagnostic = ' 未能正常停止服务。' + reason;
+    const expected = 'Error "Cookie": <REDACTED>' + diagnostic;
+    await assert.rejects(f.recover({
+      async startService(...args) {
+        await f.ops.startService(...args);
+        throw new Error('Error "Cookie": "[REDACTED]" 登录失败。; sid=TEST_B');
+      },
+      stopService() {
+        if (f.ops.isPidAlive(102)) throw new Error(reason);
+        return f.ops.stopService();
+      },
+    }), { name: 'AggregateError', message: expected });
+    assert.equal(readJson(f.paths.stateFile).lastResult.error, expected);
+    assert.equal((await readCliStatus(f.home)).lastResult.error, 'Error "Cookie": [REDACTED]' + diagnostic);
+  });
+}
+
+test('repair cleanup still returns both links when writing the failure progress temporarily fails', async t => {
+  const f = await pausedApply(t);
+  let saved;
+  await assert.rejects(f.recover({
+    fetchImpl() {
+      saved = readJson(f.paths.stateFile);
+      writeFileSync(f.paths.stateFile, '{');
+      return Response.json({ pid: 102, releaseId: 'repair', verificationState: 'failed' }, { status: 503 });
+    },
+    stopService() {
+      if (saved) writeJsonAtomic(f.paths.stateFile, saved);
+      return f.ops.stopService();
+    },
+  }), /未能恢复正常运行.*无法记录恢复进度/);
+  assert.match(readJson(f.paths.stateFile).lastResult.error, /无法记录恢复进度/);
+  assert.equal((await f.ops.inspectState()).status, 'stopped');
+  for (const link of f.links) assert.equal(realpathSync(link), f.snapshotPath);
+  assert.equal(readJson(f.paths.stateFile).needsRecovery, true);
+});
+
+for (const mode of ['read once', 'stop error', 'persistent read error']) {
+  test('repair cleanup preserves the failure and switches back only after confirming writers stopped: ' + mode, async t => {
+    const f = await pausedApply(t);
+    const { home, paths } = f;
+    const processes = join(dirname(f.state), 'superjarvis/processes.json');
+    const read = fs.readFileSync;
+    let failed = false, reads = 0, stopAttempts = 0;
+    const hook = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+      if (failed && file === processes && mode !== 'stop error') {
+        reads++;
+        if (mode === 'persistent read error' || reads === 1) throw new Error('EIO token=secretRead');
+      }
+      return read(file, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(f.recover({
+        fetchImpl() {
+          failed = true;
+          return Response.json({ pid: 102, releaseId: 'repair', verificationState: 'failed' }, { status: 503 });
+        },
+        stopService() {
+          if (failed) {
+            stopAttempts++;
+            if (mode === 'stop error') throw new Error('stop failed token=secretStop');
+          }
+          return f.ops.stopService();
+        },
+      }), error => {
+        assert.match(error.message, /服务未能恢复正常运行/);
+        assert.match(error.message, mode === 'stop error' ? /stop failed/ : /EIO/);
+        assert.ok(error instanceof AggregateError);
+        for (const failure of [error, ...error.errors]) assert.doesNotMatch(failure.message, /secretRead|secretStop/);
+        if (mode === 'persistent read error') assert.match(error.message, /恢复清理未完成/);
+        assert.equal(readJson(paths.stateFile).lastResult.error, error.message);
+        return true;
+      });
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(stopAttempts, 1);
+    assert.equal((await f.ops.inspectState()).status, 'stopped');
+    if (mode !== 'stop error') assert.ok(reads >= 2);
+    const expected = mode === 'persistent read error' ? f.repair.snapshotPath : f.snapshotPath;
+    for (const link of f.links) assert.equal(realpathSync(link), expected);
+    assert.equal(readJson(paths.stateFile).needsRecovery, true);
+    assert.equal(data(f.file), 'newer records');
+    assert.equal(existsSync(join(home, 'runtime.json')), false);
+  });
+}
+
+test('a replacement owner blocks repair rollback and never receives a stop for the failed launch', async t => {
+  for (const replaced of ['before launch', 'same PID']) {
+    const f = await pausedApply(t);
+    const runtime = join(f.home, 'runtime.json'), stopped = [];
+    let replacement;
+    const replace = () => {
+      replacement = { pid: 102, startedAt: '2026-12-31T20:01:00Z' };
+      writeJsonAtomic(runtime, replacement);
+    };
+    await assert.rejects(f.recover({
+      writerGraceMs: 0, candidateGraceMs: 0,
+      isPidAlive: id => id === 102 || f.ops.isPidAlive(id),
+      stopService() {
+        stopped.push(readJson(runtime).pid);
+        return f.ops.stopService();
+      },
+      startService(home, options) {
+        if (replaced === 'before launch') {
+          replace();
+          return { status: 'already-running', pid: 102 };
+        }
+        const child = { pid: 102, kill(signal) { stopped.push(signal); } };
+        options.onSpawn(child);
+        writeJsonAtomic(runtime, { pid: 102, startedAt: '2026-12-31T20:00:00Z' });
+        return { status: 'started', pid: 102 };
+      },
+      fetchImpl() {
+        replace();
+        return Response.json({ ...replacement, ready: true, releaseId: 'repair' });
+      },
+    }), /其他程序启动|服务身份/);
+    assert.deepEqual(stopped, [101]);
+    assert.deepEqual(readJson(runtime), replacement);
+    for (const link of f.links) assert.equal(realpathSync(link), f.repair.snapshotPath);
+    assert.equal(readJson(f.paths.stateFile).needsRecovery, true);
+  }
+});
+
+test('failed ordinary recovery stops its own server and spares a running owner it did not start', async t => {
+  const f = await pausedApply(t);
+  const stopped = [];
+  const stopService = async (home, options) => {
+    stopped.push(readJson(join(home, 'runtime.json')).pid);
+    assert.equal(options.graceMs, 30_000);
+    assert.equal(options.restarting, true);
+    return f.ops.stopService();
+  };
+  const fetchImpl = async url => {
+    const res = await f.ops.fetchImpl(url);
+    return url.endsWith('api/health') ? Response.json({ ...await res.json(), verificationState: 'failed' }) : res;
+  };
+  await assert.rejects(f.recover({ repairReleaseId: undefined, stopService, fetchImpl }), /服务未能恢复/);
+  assert.deepEqual(stopped, [101, 102]);
+  assert.equal((await f.ops.inspectState()).status, 'stopped');
+  assert.equal(readJson(f.paths.stateFile).needsRecovery, true);
+  const healthy = updateFixture(t);
+  assert.equal((await healthy.apply()).phase, 'completed');
+  await assert.rejects(recoverInterruptedUpdate(healthy.home, { ...healthy.ops, stopService,
+    fetchImpl: async () => Response.json({ ready: true, pid: 101, releaseId: 'other' }) }), /版本/);
+  assert.deepEqual(stopped, [101, 102]);
+  assert.equal((await healthy.ops.inspectState()).status, 'running');
+});
 
 test('Store.clear() after switching blocks the final restore and interrupted recovery', async t => {
   const f = updateFixture(t);

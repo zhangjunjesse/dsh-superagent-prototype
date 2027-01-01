@@ -1,4 +1,5 @@
 import { UserError, parseName } from '../config.mjs';
+import { releaseAuthorization } from '../process-runtime/release-sync.mjs';
 import { Store, assertChatSubmission, replaysChatTurn } from '../store.mjs';
 import { ModelDiscovery } from './model-discovery.mjs';
 import { DesktopModels } from './desktop-model-client.mjs';
@@ -464,9 +465,12 @@ export class JarvisRuntime {
     }, orgNodes);
     return exportBinding ? { ...receipt, exportBinding } : receipt;
   }
-  async syncRepoRegistry(owners) {
+  async syncRepoRegistry(owners, isAuthorized = releaseAuthorization(),
+    retryAfterRelease = () => this.syncRepoRegistry(this.repoOwners, isAuthorized)) {
     this.repoOwners = owners;
-    if (!this.workspaceHub || this.closing || this.writeFreezeReason()) return;
+    if (!this.workspaceHub || this.closing) return;
+    // A failed guard read also freezes writes. Only a skipped sync is safe to retry.
+    if (this.writeFreezeReason() || (isAuthorized && !isAuthorized())) return { retryAfterRelease };
     await this.workspaceHub.repositories.syncOwners(owners);
     this.githubSubscriptions?.rememberOwners(owners);
   }

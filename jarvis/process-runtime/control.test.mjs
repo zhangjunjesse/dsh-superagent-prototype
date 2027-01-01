@@ -1,11 +1,16 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Context, Service } from '@deepseek-ai/cordis';
+import { createScope } from '@deepseek-ai/dsh-scope';
+import { SkillRegistry } from '@deepseek-ai/dsh-skill';
 import { SystemControl, SystemControlError } from './control.mjs';
+import { workerCatalog } from './worker-catalog.mjs';
 
-const artifacts = resolve('.artifacts/system-control/unit');
-mkdirSync(artifacts, { recursive: true });
+const artifacts = mkdtempSync(join(realpathSync.native(tmpdir()), 'system-control-'));
+after(() => rmSync(artifacts, { recursive: true, force: true, maxRetries: 3 }));
 const entry = join(artifacts, 'control-fixture-child.mjs');
 writeFileSync(entry, `
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -670,6 +675,95 @@ test('save and start validate fresh capabilities even when a page read is pendin
   await rejectsStatus(control.action('root', 'start', saved.revision), 400);
   assert.equal(control.revision, saved.revision);
   assert.equal(control.manager.status().instances[0].pid, null);
+});
+
+const dsh = process.env.JARVIS_DSH_PACKAGE ?? resolve('.artifacts/dsh-runtime/lib/node_modules/@deepseek-ai/dsh');
+test('managed catalogs share one inspection through scoped skill provider disposal across organizations', {
+  skip: !existsSync(join(dsh, 'package.json')) && 'requires an isolated DSH package',
+}, async t => {
+  const host = new Context(), opened = [], disposing = Promise.withResolvers(), finish = Promise.withResolvers();
+  new SkillRegistry(host);
+  class Profile extends Service {
+    constructor() { super(host, 'profileContext'); this.installAnchor = join(dsh, 'package.json'); }
+  }
+  class Agents extends Service {
+    constructor() { super(host, 'agents'); }
+    async create({ meta, setup }) {
+      opened.push(meta.cwd);
+      const scope = createScope(host, {});
+      try { await setup(scope.ctx.extend({ tools: { get: () => true } }), {}); }
+      finally {
+        if (meta.cwd === first) { disposing.resolve(); await finish.promise; }
+        await scope.dispose();
+      }
+    }
+  }
+  new Profile();
+  new Agents();
+  const ctx = { get agents() { return host.agents; }, agentPresets: { async mount() {} } };
+  const config = options({ capabilityCatalog: () => assert.fail('unexpected fallback') });
+  config.managerOptions.preset = 'fixture';
+  const control = new SystemControl(ctx, config);
+  t.after(async () => { finish.resolve(); await control.close(); await host.fiber.dispose(); });
+  const [first, second] = ['first', 'second'].map(name => {
+    const workspace = join(config.rootDir, name), directory = join(workspace, '.dsh', 'skills', name);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: local\n---\nOnly in ${name}.\n`);
+    return workspace;
+  });
+  const a = control.catalog(first, true), b = control.catalog(second, true);
+  await Promise.race([disposing.promise, a]);
+  const beforeDisposal = [...opened];
+  finish.resolve();
+  const catalogs = await Promise.all([a, b]);
+  assert.deepEqual(beforeDisposal, [first]);
+  assert.deepEqual(opened, [first, second]);
+  assert.ok(catalogs.every(catalog => catalog.complete));
+  assert.deepEqual(catalogs.map(({ skills }) => skills.map(skill => skill.name).filter(name => ['first', 'second'].includes(name))),
+    [['first'], ['second']]);
+});
+
+test('worker catalog retries only incomplete snapshots within one timeout and never accepts persistent incompleteness', async t => {
+  const host = new Context(), signals = new Set();
+  new SkillRegistry(host);
+  t.after(() => host.fiber.dispose());
+  let changes = 4;
+  host.skills.registerProvider(control => ({ name: 'changing', async list({ signal }) {
+    signals.add(signal);
+    if (changes-- > 0) control.invalidate();
+    return [];
+  } }));
+  const ctx = { agents: { async create({ setup }) {
+    const scope = createScope(host, {});
+    try { await setup(scope.ctx.extend({ tools: { get: () => true } }), {}); }
+    finally { await scope.dispose(); }
+  } } };
+  const result = await workerCatalog(ctx, artifacts);
+  assert.equal(result.complete, true);
+  assert.equal(result.inspection.attempts, 3);
+  assert.equal(signals.size, 1);
+  changes = Infinity;
+  const incomplete = await workerCatalog(ctx, artifacts);
+  assert.equal(incomplete.complete, false);
+  assert.equal(incomplete.inspection.attempts, 3);
+  assert.equal(incomplete.inspection.timedOut, false);
+  assert.equal(incomplete.inspection.aborted, false);
+});
+
+test('worker catalog aborts and timeouts are never retried and leave later inspections usable', async () => {
+  let calls = 0;
+  const ctx = { agents: { create: ({ setup }) => setup({ tools: { get: () => true }, skills: {
+    async snapshot() {
+      if (++calls <= 2) throw new DOMException('interrupted', calls === 1 ? 'TimeoutError' : 'AbortError');
+      return { complete: true, skills: [] };
+    },
+  } }, {}) } };
+  for (const timedOut of [true, false]) {
+    await assert.rejects(workerCatalog(ctx, artifacts), error => error.catalog?.attempts === 1
+      && error.catalog.timedOut === timedOut && error.catalog.aborted);
+  }
+  assert.equal((await workerCatalog(ctx, artifacts)).complete, true);
+  assert.equal(calls, 3);
 });
 
 test('a failed shared capability read remains retryable and never substitutes a fabricated catalog', async t => {
@@ -1345,6 +1439,449 @@ test('idle management teardown survives failed event and status writes', { timeo
     event.mock.restore();
     record.mock.restore();
   }
+});
+
+async function recoveryFixture(t, extras = [child()], changes = {}) {
+  const control = new SystemControl({}, options({ autoWakeChildren: true, ...changes }));
+  t.after(() => control.close());
+  const saved = await setup(control, extras);
+  await control.action('root', 'start', saved.revision);
+  t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+  const stderr = t.mock.method(console, 'error', () => {});
+  const events = () => readFileSync(join(control.stateDirectory('research'), 'lifecycle.jsonl'), 'utf8')
+    .trim().split('\n').map(row => JSON.parse(row)).filter(row => row.event === 'recovery-failed');
+  return { control, item: control.manager.instance('research'), stderr, events };
+}
+
+function incompleteCatalog() {
+  return Object.assign(new Error('技能目录尚未完整读取'), { code: 'INCOMPLETE_SKILL_CATALOG' });
+}
+
+test('restoreRuntime reports a required organization interrupted by an exclusive save during retry', async t => {
+  const { control, item } = await recoveryFixture(t);
+  const gate = Promise.withResolvers(), saving = Promise.withResolvers();
+  const check = t.mock.method(control, 'checkExecution', async () => {
+    setImmediate(() => saving.resolve(control.capabilities.exclusive(() => gate.promise)));
+    throw incompleteCatalog();
+  });
+  try {
+    const failed = await control.restoreRuntime();
+    assert.equal(control.saving, true);
+    assert.equal(item.phase, 'stopped');
+    assert.equal(failed[0].instanceId, 'research');
+    assert.ok(failed[0].error);
+  } finally {
+    gate.resolve();
+    await saving.promise;
+    check.mock.restore();
+  }
+  assert.deepEqual(await control.restoreRuntime(), []);
+  assert.equal(item.phase, 'running');
+});
+
+test('restoreRuntime waits for newly woken idle organizations and checks failures even after their actions finish', async t => {
+  const { control } = await recoveryFixture(t, [child(), child({ id: 'other', name: '测试' }), child({ id: 'later', name: '复核' })]);
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers(), later = Promise.withResolvers();
+  t.after(() => { gate.resolve(); later.resolve(); });
+  const check = control.checkExecution.bind(control);
+  let wake;
+  t.mock.method(control, 'checkExecution', async (node, ...args) => {
+    if (node.id === 'research') wake = assert.rejects(control.autoWakeInstance('other'), /other failed/);
+    if (node.id === 'other') {
+      entered.resolve();
+      await gate.promise;
+      control.manager.instance('later').autoWakePromise = later.promise;
+      throw new Error('other failed');
+    }
+    return check(node, ...args);
+  });
+  let returned = false;
+  const restoring = control.restoreRuntime().finally(() => { returned = true; });
+  await entered.promise;
+  await t.waitFor(() => assert.equal(control.manager.instance('research').startup?.state, 'ready'), { timeout: 5000 });
+  await new Promise(setImmediate);
+  const early = returned;
+  gate.resolve();
+  await wake;
+  await new Promise(setImmediate);
+  const missedLater = returned;
+  later.resolve();
+  const failures = await restoring;
+  assert.equal(early, false);
+  assert.equal(missedLater, false);
+  assert.deepEqual(failures.map(row => row.instanceId).sort(), ['later', 'other']);
+  assert.match(failures.find(row => row.instanceId === 'other').error, /other failed/);
+});
+
+test('restoreRuntime includes a queued wake even when no child was initially required', async t => {
+  const { control } = await recoveryFixture(t);
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  let wake, finished = false;
+  t.mock.method(control, 'hasInFlightWork', () => false);
+  t.mock.method(control.parentRepositories, 'repairMissingCaches', () => {
+    queueMicrotask(() => { wake = assert.rejects(control.autoWakeInstance('research'), /queued wake failed/); });
+  });
+  t.mock.method(control, 'checkExecution', async () => {
+    entered.resolve();
+    await gate.promise;
+    throw new Error('queued wake failed');
+  });
+  const restoring = control.restoreRuntime().finally(() => { finished = true; });
+  await entered.promise;
+  await new Promise(setImmediate);
+  const early = finished;
+  gate.resolve();
+  const [failed] = await Promise.all([restoring, wake]);
+  assert.equal(early, false);
+  assert.equal(failed[0].instanceId, 'research');
+  assert.match(failed[0].error, /queued wake failed/);
+});
+
+function expireDelegationWake(control) {
+  const stale = new Error('stale caller');
+  let current = true;
+  const wake = control.autoWakeInstance('research', () => { if (!current) throw stale; });
+  current = false;
+  return assert.rejects(wake, error => error === stale);
+}
+
+test('restoreRuntime excludes a stale delegation wake of an idle organization', async t => {
+  const { control, item } = await recoveryFixture(t);
+  t.mock.method(control, 'hasInFlightWork', () => false);
+  const start = t.mock.method(control.manager, 'start');
+  const record = t.mock.method(control.manager, 'record');
+  let wake;
+  t.mock.method(control.parentRepositories, 'repairMissingCaches', () => { wake = expireDelegationWake(control); });
+  const failures = await control.restoreRuntime();
+  await wake;
+  assert.deepEqual(failures, []);
+  assert.equal(item.phase, 'stopped');
+  assert.equal(item.error, undefined);
+  assert.equal(start.mock.callCount(), 0);
+  assert.equal(record.mock.callCount(), 0);
+});
+
+test('restoreRuntime reports a failed child close when the delegation expires after initialization', async t => {
+  const { control, item } = await recoveryFixture(t);
+  const { manager } = control;
+  t.mock.method(control, 'hasInFlightWork', () => false);
+  const expired = Object.assign(new Error('stale caller'), { code: 'STALE_CALLER' });
+  let current = true, delegation;
+  t.mock.method(control.healthInspector, 'checkStartup', async () => {
+    current = false;
+    const call = item.peer.call.bind(item.peer);
+    const rpc = t.mock.method(item.peer, 'call', async (method, ...args) => {
+      if (method !== 'close') return call(method, ...args);
+      rpc.mock.restore();
+      throw new Error('close failed');
+    });
+    return { ok: true };
+  });
+  t.mock.method(control.parentRepositories, 'repairMissingCaches', () => {
+    delegation = manager.ensureRunningForDelegation(manager.instance('root'), item, () => {
+      if (!current) throw expired;
+    }).catch(error => error);
+  });
+  control.executionHeld = true;
+  const { verifyOrganizationRecovery } = await import('../dsh/index.mjs');
+  const release = t.mock.method(control, 'releaseExecutionHold');
+  await assert.rejects(verifyOrganizationRecovery(control), /Organization recovery failed: research .*close failed/);
+  const failures = await release.mock.calls[0].result;
+  const failure = await delegation;
+  assert.equal(item.cleanupPending, true);
+  assert.equal(item.child.connected, true);
+  assert.deepEqual(failures.map(row => row.instanceId), ['research']);
+  assert.match(failures[0].error, /close failed/);
+  assert.notEqual(failure, expired);
+  assert.equal(expired.message, 'stale caller');
+  assert.equal(failure.code, expired.code);
+  assert.match(failure.cause.message, /close failed/);
+});
+
+test('restoreRuntime checks pending cleanup even when a stale caller is the only wake error', async t => {
+  const { control, item } = await recoveryFixture(t);
+  t.mock.method(control, 'hasInFlightWork', () => false);
+  t.mock.method(control, 'checkExecution', async () => { item.cleanupPending = true; });
+  let wake;
+  t.mock.method(control.parentRepositories, 'repairMissingCaches', () => { wake = expireDelegationWake(control); });
+  const failures = await control.restoreRuntime();
+  await wake;
+  assert.deepEqual(failures.map(row => row.instanceId), ['research']);
+});
+
+test('restoreRuntime retries a required organization independently after a stale delegation wake', async t => {
+  const { control, item } = await recoveryFixture(t, [child({ id: 'alpha', name: '测试' }), child()]);
+  t.mock.method(control, 'hasInFlightWork', () => true);
+  const start = control.manager.start.bind(control.manager);
+  const starts = t.mock.method(control.manager, 'start', async (id, ...args) => {
+    if (id === 'alpha') await expireDelegationWake(control);
+    return start(id, ...args);
+  });
+  assert.deepEqual(await control.restoreRuntime(), []);
+  assert.deepEqual(starts.mock.calls.map(call => call.arguments[0]), ['alpha', 'research']);
+  assert.equal(item.phase, 'running');
+  assert.equal(item.error, undefined);
+});
+
+test('restoreRuntime keeps a genuine wake failure when a later delegation expires', async t => {
+  const { control } = await recoveryFixture(t);
+  t.mock.method(control, 'hasInFlightWork', () => false);
+  const check = t.mock.method(control, 'checkExecution', async () => {});
+  check.mock.mockImplementationOnce(async () => { throw new Error('catalog unavailable'); });
+  t.mock.method(control.parentRepositories, 'repairMissingCaches', async () => {
+    await assert.rejects(control.autoWakeInstance('research'), /catalog unavailable/);
+    await expireDelegationWake(control);
+  });
+  const failures = await control.restoreRuntime();
+  await control.parentRepositoryRecovery;
+  assert.deepEqual(failures.map(row => row.instanceId), ['research']);
+  assert.match(failures[0].error, /catalog unavailable/);
+});
+
+test('restoreRuntime retries held root checks on the same read-only owner without opening management', async t => {
+  const { control } = await recoveryFixture(t);
+  await control.manager.stop('root');
+  control.executionHeld = true;
+  const validate = t.mock.method(control, 'validateExecution', async (node, execution) => {
+    assert.equal(node.id, 'root');
+    assert.equal(execution.directory, node.workspace);
+    if (validate.mock.callCount() === 0) throw incompleteCatalog();
+  });
+  const management = t.mock.method(control.manager, 'management', () => assert.fail('unexpected owner'));
+  const start = t.mock.method(control.manager, 'start', async (id, options) => {
+    assert.equal(id, 'root');
+    assert.equal(options.executionHeld, true);
+    await options.verifyExecution({ directory: control.nodes.find(node => node.id === 'root').workspace });
+  });
+  await control.restoreRuntime();
+  assert.equal(start.mock.callCount(), 1);
+  assert.equal(validate.mock.callCount(), 2);
+  assert.equal(management.mock.callCount(), 0);
+});
+
+test('restoreRuntime and standalone wake share the final retry result with every caller', async t => {
+  const { control, item } = await recoveryFixture(t);
+  const check = control.checkExecution.bind(control);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let attempts = 0;
+  t.mock.method(control, 'checkExecution', async (node, purpose) => {
+    assert.equal(purpose, 'recovery');
+    if (++attempts === 1) {
+      entered.resolve();
+      await release.promise;
+      throw incompleteCatalog();
+    }
+    return check(node, purpose);
+  });
+  const restoring = control.restoreRuntime();
+  await entered.promise;
+  const first = control.autoWakeInstance('research');
+  release.resolve();
+  const retry = new Promise(setImmediate).then(() => control.autoWakeInstance('research'));
+  const [failures] = await Promise.all([restoring, first, retry]);
+  assert.equal(attempts, 2);
+  assert.deepEqual(failures, []);
+  assert.equal(item.phase, 'running');
+  await control.manager.stop('research');
+  control.manager.saveChildIntent(item, false);
+  attempts = 0;
+  await control.autoWakeInstance('research');
+  assert.equal(attempts, 2);
+  assert.equal(item.phase, 'running');
+});
+
+test('restoreRuntime retries root preflight and records failed children even when root fails', async t => {
+  const control = new SystemControl({}, options({ autoWakeChildren: true }));
+  t.after(() => control.close());
+  await setup(control);
+  control.saveRootIntent(true, true);
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(control, 'hasInFlightWork', id => id === 'research');
+  let attempts = 0;
+  t.mock.method(control, 'checkExecution', async (node, purpose) => {
+    assert.equal(purpose, 'recovery');
+    if (node.id !== 'root') throw new Error('child could not start');
+    if (++attempts < 3) throw incompleteCatalog();
+    if (attempts === 3) throw new Error('root could not start');
+  });
+  await assert.rejects(control.restoreRuntime(), /root could not start/);
+  assert.equal(attempts, 3);
+  assert.match(control.manager.instance('research').error, /child could not start/);
+  await control.restoreRuntime();
+  assert.equal(control.manager.instance('root').phase, 'running');
+});
+
+test('restoreRuntime reports a running organization’s blocked reason instead of an earlier incomplete catalog', async t => {
+  const { control, item } = await recoveryFixture(t);
+  t.mock.method(control, 'checkExecution', async () => {
+    await control.manager.start('research');
+    item.startup.state = 'blocked';
+    item.error = 'runtime blocked';
+    throw incompleteCatalog();
+  });
+  assert.deepEqual(await control.restoreRuntime(), [{ instanceId: 'research', error: 'runtime blocked' }]);
+});
+
+test('restoreRuntime retries transient preflight failures and preserves the first incomplete inspection after success', async t => {
+  let incomplete = 0;
+  const { control, item, events } = await recoveryFixture(t, [child({ workerSkills: ['review'] })], {
+    capabilityCatalog: async () => ({
+      tools: ['read', 'glob', 'grep'].map(name => ({ name, available: true })), skills: [{ name: 'review' }],
+      complete: incomplete-- <= 0, inspection: { attempts: 3, timedOut: false, aborted: false },
+    }),
+  });
+  incomplete = 2;
+  const failures = await control.restoreRuntime();
+  assert.equal(item.phase, 'running');
+  assert.equal(item.error, undefined);
+  assert.deepEqual(failures, []);
+  assert.equal(incomplete, -1);
+  const [first] = events();
+  assert.equal(first.instanceId, 'research');
+  assert.equal(first.trigger, 'restoreRuntime');
+  assert.equal(first.step, 'checkExecution');
+  assert.equal(first.attempt, 1);
+  assert.equal(first.code, 'INCOMPLETE_SKILL_CATALOG');
+  assert.deepEqual(first.catalog, { attempts: 3, complete: false, timedOut: false, aborted: false });
+});
+
+test('restoreRuntime retries an actual management transition but bounds persistent preflight failures', async t => {
+  const { control, item, events } = await recoveryFixture(t);
+  writeFileSync(join(item.config.stateDir, 'orchestrator.sqlite'), 'managed by test');
+  const read = t.mock.method(control.manager, 'management', async () => { throw new Error('Instance changed while managing configuration'); });
+  const failures = await control.restoreRuntime();
+  assert.equal(read.mock.callCount(), 3);
+  assert.equal(failures[0].instanceId, 'research');
+  assert.match(failures[0].error, /任务引擎设置/);
+  assert.equal(item.phase, 'stopped');
+  assert.equal(events()[0].message, 'Instance changed while managing configuration');
+});
+
+test('restoreRuntime never retries or exposes a timed-out inspection', async t => {
+  const { control, item, events, stderr } = await recoveryFixture(t);
+  const check = t.mock.method(control, 'checkExecution', async () => {
+    throw Object.assign(new Error('Timeout token=private-value Cookie: a=private-cookie; b=hidden'), {
+      code: 'ETIMEDOUT', catalog: { complete: null, attempts: 1, timedOut: true, aborted: true, secret: 'private-field' },
+    });
+  });
+  const failures = await control.restoreRuntime();
+  assert.equal(check.mock.callCount(), 1);
+  assert.equal(failures[0].instanceId, 'research');
+  assert.equal(events()[0].code, 'ETIMEDOUT');
+  assert.equal(events()[0].catalog.timedOut, true);
+  assert.match(JSON.stringify(stderr.mock.calls[0].arguments), /Timeout/);
+  assert.doesNotMatch(JSON.stringify([stderr.mock.calls[0].arguments, events(), item.error, failures]), /private-|hidden/);
+});
+
+test('restoreRuntime reuses a completed wake timeout until a new recovery round', async t => {
+  const { control, item, events } = await recoveryFixture(t, [child({ id: 'alpha', name: '测试' }), child()]);
+  t.mock.method(control, 'hasInFlightWork', () => true);
+  const workspace = control.nodes.find(node => node.id === 'research').workspace;
+  let inspections = 0;
+  control.capabilityCatalog = async (_, target) => {
+    if (target === workspace && ++inspections === 1) throw Object.assign(new Error('inspection timed out'), { code: 'ETIMEDOUT' });
+    return { complete: true, tools: ['read', 'glob', 'grep'].map(name => ({ name, available: true })), skills: [] };
+  };
+  const start = control.manager.start.bind(control.manager);
+  const starts = t.mock.method(control.manager, 'start', async (id, ...args) => {
+    if (id === 'alpha') await assert.rejects(control.autoWakeInstance('research'), { code: 'ETIMEDOUT' });
+    return start(id, ...args);
+  });
+  const failures = await control.restoreRuntime();
+  assert.equal(inspections, 1);
+  assert.deepEqual(starts.mock.calls.map(call => call.arguments[0]), ['alpha']);
+  assert.deepEqual(failures.map(row => row.instanceId), ['research']);
+  assert.match(failures[0].error, /inspection timed out/);
+  assert.equal(item.phase, 'stopped');
+  assert.equal(events()[0].code, 'ETIMEDOUT');
+
+  assert.deepEqual(await control.restoreRuntime(), []);
+  assert.equal(inspections, 2);
+  assert.equal(item.phase, 'running');
+});
+
+test('restoreRuntime accepts a new independent wake after exhausting a same-round retry', async t => {
+  const { control, item } = await recoveryFixture(t, [child({ id: 'alpha', name: '测试' }), child()]);
+  t.mock.method(control, 'hasInFlightWork', () => true);
+  let attempts = 0;
+  const check = control.checkExecution.bind(control);
+  t.mock.method(control, 'checkExecution', async (node, ...args) => {
+    if (node.id === 'research' && ++attempts <= 3) throw incompleteCatalog();
+    if (node.id === 'alpha') {
+      await assert.rejects(control.autoWakeInstance('research'), { code: 'INCOMPLETE_SKILL_CATALOG' });
+      await control.autoWakeInstance('research');
+    }
+    return check(node, ...args);
+  });
+  assert.deepEqual(await control.restoreRuntime(), []);
+  assert.equal(attempts, 4);
+  assert.equal(item.phase, 'running');
+});
+
+test('an unavailable lifecycle log does not replace the first automatic wake failure', async t => {
+  const { control, stderr } = await recoveryFixture(t);
+  const cause = new Error('Credentials unavailable token=private-value');
+  t.mock.method(control, 'checkExecution', async () => { throw cause; });
+  const write = t.mock.method(control.manager, 'event', () => { throw new Error('ENOSPC token=private-log'); });
+  try {
+    await assert.rejects(control.autoWakeInstance('research'), error => error === cause);
+    const messages = JSON.stringify(stderr.mock.calls.map(call => call.arguments));
+    assert.match(messages, /autoWakeInstance/);
+    assert.match(messages, /Credentials unavailable/);
+    assert.match(messages, /ENOSPC/);
+    assert.doesNotMatch(messages, /private-/);
+  } finally { write.mock.restore(); }
+});
+
+test('restoreRuntime waits for a later wake of an earlier required child before reporting its final state', async t => {
+  const { control, item, events } = await recoveryFixture(t, [child({ parent: 'parent' }), child({ name: '管理', id: 'parent' })]);
+  const gate = Promise.withResolvers(), parentReady = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const check = control.checkExecution.bind(control);
+  let wake, attempts = 0;
+  t.mock.method(control, 'checkExecution', async (node, ...args) => {
+    if (node.id === 'research') {
+      if (++attempts === 1) throw new Error('first failure');
+      await gate.promise;
+    }
+    if (node.id === 'parent') wake = control.autoWakeInstance('research');
+    return check(node, ...args);
+  });
+  const start = control.manager.start.bind(control.manager);
+  t.mock.method(control.manager, 'start', async (id, ...args) => {
+    const status = await start(id, ...args);
+    if (id === 'parent') parentReady.resolve();
+    return status;
+  });
+  let returned = false;
+  const restoring = control.restoreRuntime().finally(() => { returned = true; });
+  await parentReady.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  const early = returned;
+  gate.resolve();
+  const [failures] = await Promise.all([restoring, wake]);
+  assert.equal(early, false);
+  assert.deepEqual(failures, []);
+  assert.equal(item.phase, 'running');
+  assert.equal(item.error, undefined);
+  assert.equal(events()[0].message, 'first failure');
+});
+
+test('restoreRuntime rejects a required child left stopped without an error but respects a later explicit stop', async t => {
+  const { control, item } = await recoveryFixture(t);
+  t.mock.method(control.manager, 'start', async () => {});
+  const failures = await control.restoreRuntime();
+  assert.equal(failures[0].instanceId, 'research');
+  assert.ok(failures[0].error);
+  item.explicitlyStopped = true;
+  assert.deepEqual(await control.restoreRuntime(), []);
+});
+
+test('restoreRuntime reports a required running child that still has an error, even if unchanged', async t => {
+  const { control, item } = await recoveryFixture(t);
+  await control.manager.start('research');
+  item.error = 'worker not ready';
+  assert.deepEqual(await control.restoreRuntime(), [{ instanceId: 'research', error: 'worker not ready' }]);
 });
 
 test('restoreRuntime serializes with concurrent autoWakeInstance on the same child organization', async t => {

@@ -446,6 +446,33 @@ test('verification defaults to ten seconds from the first healthy observation an
   }
 });
 
+test('verification retains the original startup identity even if shutdown metadata disappears', async t => {
+  const f = fixture(t), pid = 56780;
+  const release = { releaseId: f.fromReleaseId, isLegacyBaseline: true };
+  for (const status of [200, 503]) {
+    for (const initial of [{ startedAt: 't', localShutdown: 1 }, { startedAt: 't' }, { localShutdown: 1 }]) {
+      writeJsonAtomic(f.runtimeFile, { pid, ...initial });
+      await assert.rejects(verifyService(f.home, release, { pid }, false, {
+        ...f.deps, fetchImpl: () => {
+          writeJsonAtomic(f.runtimeFile, { pid, startedAt: initial.startedAt });
+          return Response.json({ pid, ready: status === 200, verificationState: status === 200 ? 'ready' : 'failed' }, { status });
+        },
+      }), /无法确认正在运行的服务身份/);
+    }
+  }
+  writeJsonAtomic(f.runtimeFile, { pid });
+  await verifyService(f.home, release, { pid }, false, f.deps);
+  rmSync(f.runtimeFile);
+  let samples = 0;
+  await assert.rejects(verifyService(f.home, release, { pid }, false, {
+    ...f.deps, fetchImpl: async (url, opts) => {
+      if (url.endsWith('health')) writeJsonAtomic(f.runtimeFile, { pid, ...(!samples++ && { startedAt: 'first' }) });
+      return f.deps.fetchImpl(url, opts);
+    },
+  }), /无法确认正在运行的服务身份/);
+  assert.equal(samples, 2);
+});
+
 test('verification without a release callback fails immediately on either service recovery signal', async t => {
   const f = fixture(t), release = detectRunningRelease(f.home);
   for (const health of [{ verificationState: 'failed' }, { verificationState: 'ready', needsRecovery: true }]) {
@@ -454,7 +481,7 @@ test('verification without a release callback fails immediately on either servic
       ...f.deps,
       fetchImpl: async () => {
         requests++;
-        return Response.json({ ready: true, pid: 56780, ...health }, { status: health.needsRecovery ? 200 : 503 });
+        return Response.json({ ...readJson(f.runtimeFile), ready: true, ...health }, { status: health.needsRecovery ? 200 : 503 });
       },
     }), /未能恢复正常运行/);
     assert.equal(requests, 1);
@@ -1319,6 +1346,17 @@ test('managedRecovery defaults verifyTimeoutMs to 180s while keeping non-managed
 
 test('mid-soak transient TimeoutError allows one uninterrupted soak reset while failing immediately on stalled 503, external abort, flapping, and real drops', async t => {
   const f = fixture(t);
+  // A real socket keeps Node alive while AbortSignal.timeout() is unref'ed.
+  // Model a slow response and propagate the probe's own timeout reason.
+  const probeTimeouts = [];
+  const stalledProbe = async signal => {
+    try { await delay(1000, undefined, { signal }); }
+    catch (error) {
+      probeTimeouts.push(signal.reason?.name);
+      throw signal.reason ?? error;
+    }
+    throw new Error('Probe did not abort within one second');
+  };
   const managedRelease = { releaseId: f.targetReleaseId, isLegacyBaseline: false };
   const htmlOk = () => new Response('<html></html>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
   const healthOk = () => Response.json({
@@ -1386,7 +1424,7 @@ test('mid-soak transient TimeoutError allows one uninterrupted soak reset while 
           if (kind === 'flapping-timeout' && (healthCalls === 2 || healthCalls === 4)) throw new DOMException('timed out', 'TimeoutError');
           if (kind === 'stalled-503' && healthCalls === 2) {
             return new Response(new ReadableStream({
-              start(controller) { signal.addEventListener('abort', () => controller.error(signal.reason), { once: true }); },
+              start: () => stalledProbe(signal),
             }), { status: 503 });
           }
           if (kind === 'json-503' && healthCalls === 2) return Response.json({ ready: true }, { status: 503 });
@@ -1448,12 +1486,11 @@ test('mid-soak transient TimeoutError allows one uninterrupted soak reset while 
     const started = performance.now();
     await assert.rejects(verifyService(f.home, managedRelease, { pid: 56780 }, false, {
       isPidAlive: f.deps.isPidAlive, verifyTimeoutMs: 25, probeTimeoutMs: 5000, pollMs: 5,
-      fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-      }),
+      fetchImpl: (_url, { signal }) => stalledProbe(signal),
     }), /验证超时/);
     assert.ok(performance.now() - started < 1000);
   }
+  assert.deepEqual(probeTimeouts, ['TimeoutError', 'TimeoutError']);
 });
 
 test('restorableExpectedChildren matches SystemControl restoreRuntime and recoverRestarts semantics', t => {

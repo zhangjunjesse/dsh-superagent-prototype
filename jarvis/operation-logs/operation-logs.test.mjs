@@ -82,6 +82,118 @@ test('redacts common authentication headers, env secrets, tokens, embedded JSON/
   const stored=ui.logs.store.db.prepare('SELECT log_detail(detail) AS detail FROM entries').all().map(row=>row.detail).join();assert.equal(stored.includes('env-canary'),false);
 });
 
+test('structured credentials in diagnostic text are removed from LogStore summaries and details', t => {
+  const store = new LogStore(':memory:');
+  t.after(() => store.close());
+  const inputs = [
+    'Error {"token":["x","TEST_C"]}',
+    'Error {"password":{"x":["}]",{"a":"TEST_D"}]},"status":503}',
+    'Error {\\"token\\":[\\"x\\",\n{\\"field\\":\\"TEST_E\\"}]}',
+    'Authorization:["x",\n"TEST_C"]',
+    'Error {"secret":"first\x60\\" TEST_D"}',
+    'Error {"password":"x\x60","token":"TEST_E"}',
+    'Error {"token":["x\\" ]","TEST_F"]}',
+    'Error secret="first""TEST_G" password=\'first\x60\'TEST_H\'',
+    'Error @{"password" = "foo\x60" TEST_X"; code=503}',
+    'Error {"token":\n"some\x60", "status":503}',
+    'Error {"authorization":null,"status":503}',
+    'Error {"authorization":null,"cookie":\n"TEST_K","status":503}',
+    'Error {"cookie":false,"authorization":true,"set-cookie":-1.2e3,"status":503}',
+    'Error {"token":["Bearer a\\" ] TEST_F","TEST_G"],"status":503}',
+    'Error {"app_ticket":["x",\n"TEST_H"],"status":503}',
+    'Error token=Bearer "with spaces TEST_I" next',
+    'Error token=Basic "with spaces TEST_J" next',
+    'Error Bearer "with spaces TEST_I" next',
+    'Error "org-a" Bearer ",TEST_B" next',
+    'Error "label" Basic ":TEST_C" next',
+    "Can't connect: Bearer ',TEST_B' next",
+    "Can't connect: Basic ':TEST_B' next",
+    "Can't connect: Bearer '\nTEST_B' next",
+  ];
+  assert.equal(redactText('Authorization: Basic first; second TEST'), 'Authorization: [REDACTED]');
+  let sequence = 0;
+  const assertStored = text => {
+    store.append({ at: new Date().toISOString(), organizationId: 'root', organizationName: 'Root', role: 'worker',
+      level: 'error', event: 'tool/result', title: 'Test', summary: text, traceId: 'test', refs: {}, detail: { text } }, String(sequence++));
+    const clean = redactText(text);
+    assert.doesNotMatch(clean, /TEST_/);
+    assert.equal(redactText(clean), clean);
+    const row = store.db.prepare('SELECT summary,log_detail(detail) AS detail FROM entries ORDER BY id DESC LIMIT 1').get();
+    assert.equal(row.summary, clean);
+    assert.equal(JSON.parse(row.detail).text, clean);
+    return clean;
+  };
+  for (const input of inputs) {
+    const clean = assertStored(input + ' retry');
+    assert.match(clean, /\[REDACTED\].* retry$/);
+    if (input.includes('"status":503')) assert.match(clean, /"status":503} retry$/);
+    if (input.endsWith(' next')) assert.match(clean, /\[REDACTED\] next retry$/);
+  }
+  for (const scheme of ['Basic', 'Bearer']) {
+    const message = '{"message":"Missing ' + scheme + ' ","status":503} retry';
+    const account = "Error user1's request: ";
+    assert.equal(assertStored(account + scheme + " 'TEST_B' next"), account + '[REDACTED] next');
+    for (const prefix of ['Error ', "Can't connect: Error ", account]) {
+      assert.equal(assertStored(prefix + message), prefix + message);
+    }
+    const retry = 'Error "Missing ' + scheme + ' " retry\nOk: 1';
+    assert.equal(assertStored(retry), retry);
+  }
+  assert.equal(assertStored("password='foo'bar token='TEST_B'"), 'password=[REDACTED] token=[REDACTED]');
+  assert.equal(assertStored("export password='foo'bar GITHUB_TOKEN='TEST_B'"), 'export password=[REDACTED] GITHUB_TOKEN=[REDACTED]');
+  for (const tail of ['登录失败。; sid=TEST_B', '登录失败。sid=TEST_B', '未能正常停止服务。TEST_B',
+    '未能正常停止服务。stop token=TEST_A; sid=TEST_B', '; sid=TEST_B 未能正常停止服务。stop token=TEST_A']) {
+    assert.equal(assertStored('Cookie: [REDACTED] ' + tail), 'Cookie: [REDACTED]');
+  }
+  assert.equal(assertStored('Error "Cookie": "[REDACTED]" \r\n  sid=TEST_B'), 'Error "Cookie": [REDACTED]\r\n[REDACTED]');
+  assert.equal(assertStored('Error "Authorization":"[REDACTED AUTHORIZATION]" \r\n  TEST_B'),
+    'Error "Authorization":[REDACTED]\r\n[REDACTED]');
+  assert.equal(assertStored('Error {"Cookie":"<REDACTED>","status":503} retry'),
+    'Error {"Cookie":[REDACTED],"status":503} retry');
+  assert.equal(assertStored('Error GET /path?authorization=TEST_C&page=2 HTTP 503 retry'),
+    'Error GET /path?authorization=[REDACTED]&page=2 HTTP 503 retry');
+  assert.equal(assertStored('start Cookie: <REDACTED> 未能正常停止服务。stop token=<REDACTED>'),
+    'start Cookie: [REDACTED] 未能正常停止服务。stop token=[REDACTED]');
+  assert.equal(assertStored('start Authorization:[REDACTED AUTHORIZATION] TEST_A 未能正常停止服务。stop token=TEST_B'),
+    'start Authorization:[REDACTED] 未能正常停止服务。stop token=[REDACTED]');
+  for (const start of ['start Cookie: sid=TEST_B\n ', 'start Authorization: Basic TEST_B\n ', 'start Cookie:<REDACTED>\r\n <REDACTED> ']) {
+    const clean = assertStored(start + '未能正常停止服务。stop token=TEST_C');
+    assert.match(clean, /\[REDACTED\]\r?\n.*未能正常停止服务。stop token=\[REDACTED\]$/);
+  }
+  for (const padding of ['', ' ', '\t']) {
+    assert.equal(assertStored('Authorization:' + padding + '[REDACTED AUTHORIZATION] TEST_A'),
+      'Authorization:' + padding + '[REDACTED]');
+    assert.equal(assertStored('Cookie:[REDACTED]' + padding + '\r\n  sid=TEST_B'),
+      'Cookie:[REDACTED]\r\n[REDACTED]');
+    assert.equal(assertStored('Error "Cookie": [REDACTED]' + padding + '\r\n  sid=TEST_B'),
+      'Error "Cookie": [REDACTED]\r\n[REDACTED]');
+    assert.equal(assertStored('Error "Authorization":[REDACTED AUTHORIZATION]' + padding + '\r\n  TEST_B'),
+      'Error "Authorization":[REDACTED]\r\n[REDACTED]');
+  }
+  for (const input of [
+    'Cookie: [REDACTED]; sid=TEST_A',
+    'Cookie:[REDACTED]\r\n  sid=TEST_A',
+    'Error "Cookie":\n [REDACTED]\n\tsid=TEST_G',
+    'Cookie: "first" sid=TEST_D',
+    'Error "Cookie":\n a=1; sid=TEST_B\n\tmore=TEST_C',
+    'Cookie: a=1;\r\n  sid=TEST_C',
+    'Set-Cookie: <REDACTED>; sid=TEST_D',
+    'Authorization: [REDACTED AUTHORIZATION] TEST_E',
+    'Proxy-Authorization: [REDACTED JWT]\n  TEST_F',
+    'Error Cookie: [REDACTED PRIVATE KEY]; sid=TEST_G',
+  ]) {
+    const clean = assertStored(input + '\nOk: 1');
+    assert.doesNotMatch(clean, /sid=|a=1/);
+    assert.match(clean, /\[REDACTED\]\nOk: 1$/);
+  }
+  for (const name of ['app_ticket', 'app_secret', 'encrypt_key', 'verification_token', 'tenant_access_token',
+    'app_access_token', 'user_access_token', 'feishu.app_ticket', 'lark-app-ticket', 'lark_app_ticket', 'lark.tenant_access_token']) {
+    assert.equal(redactText(JSON.stringify({ [name]: ['TEST_H'] })), JSON.stringify({ [name]: '[REDACTED]' }));
+    const trace = '组织-a {"' + name + '":["Bearer a\\" ] TEST_F",\n"TEST_G"],"status":503} retry';
+    assert.match(assertStored(trace), /^组织-a .*[\s\S]*"status":503} retry$/);
+  }
+});
+
 test('Keychain command passwords and environment suffixes are masked in the full archived tool event', async t => {
   const commands = [
     "security add-generic-password -s service -a user -w 'canary-one extra' -U",

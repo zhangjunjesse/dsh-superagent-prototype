@@ -1,12 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { hasRecoverableWork, selectRestorableChildren } from './delegation-activity.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { WORKSPACE_MARKER, ensureWorkspaceBoundary } from './workspace-boundary.mjs';
 import { ProcessManager } from './manager.mjs';
 import { organizationSkillProvider, registerPromptWorkspace } from './native-host.mjs';
-import { workerCatalog } from './worker-catalog.mjs';
+import { skillCatalogUnavailable, withCatalogSignal, workerCatalog } from './worker-catalog.mjs';
+import { redactServerLog } from '../dsh/server-log-filter.mjs';
 import { CapabilityApplications, assertWorkspaceDrained } from './capability-applications.mjs';
 import { HealthInspector } from './health-inspector.mjs';
 import { WorkspaceReclaimer, undoWorkspaceReclaim } from '../workspace-hub/workspace-reclaimer.mjs';
@@ -179,14 +181,84 @@ function ensureWorkspaceProjectBoundary(workspaceDir, legacyCatalog, source) {
 
 // Inspect the same sealed preset used by the real Worker. The daily chat
 // preset has its own skill search policy and must never inspect an org cwd.
-async function managedCatalog(ctx, workspace, skillDirectory, modelVerification) {
+async function managedCatalog(ctx, workspace, skillDirectory, modelVerification, signal) {
   const agentPresets = { async mount(scope, id) {
     await ctx.agentPresets.mount(scope, id);
+    signal?.throwIfAborted();
     // The temporary Agent owns the provider. Use DSH's normal registry for
     // precedence, invocation policy, discovery errors and scope disposal.
-    scope.get('skills').registerProvider(control => organizationSkillProvider(scope, control, { workspace, skillDirectory, includeRoleSkills: true }, false));
+    const registry = scope.get?.('skills');
+    if (typeof registry?.registerProvider !== 'function') throw skillCatalogUnavailable();
+    registry.registerProvider(control => organizationSkillProvider(scope, control, { workspace, skillDirectory, includeRoleSkills: true }, false));
   } };
-  return workerCatalog({ agents: ctx.agents, agentPresets }, skillDirectory, workspace, 'dsh-superagent-worker', !!modelVerification);
+  return workerCatalog({ agents: ctx.agents, agentPresets }, skillDirectory, workspace, 'dsh-superagent-worker', !!modelVerification, signal);
+}
+
+function retryablePreflight(error) {
+  if (error?.catalog?.aborted || error?.catalog?.timedOut) return false;
+  const cause = error?.cause ?? error;
+  if (['TimeoutError', 'AbortError'].includes(cause?.name) || ['ABORT_ERR', 'ETIMEDOUT'].includes(cause?.code)) return false;
+  return error?.code === 'INCOMPLETE_SKILL_CATALOG' || /技能目录尚未完整读取|正在启动或停止|正在重启或切换状态/.test(cause?.message)
+    || ['Instance must be fully stopped for offline management', 'Instance changed while managing configuration',
+      'Runtime configuration is changing or closing'].includes(cause?.message);
+}
+
+async function retryPreflight(operation, run) {
+  for (operation.attempt = 1; ; operation.attempt++) {
+    try { return await run(); }
+    catch (error) {
+      if (operation.attempt >= 3 || operation.step !== 'checkExecution' ||
+          error === operation.callerCheckError || !retryablePreflight(error)) throw error;
+      await delay(100);
+    }
+  }
+}
+
+function recordRecoveryFailure(manager, item, operation, error) {
+  const cause = error?.cause ?? error, catalog = error?.catalog;
+  const code = cause?.code ?? error?.status;
+  const detail = {
+    trigger: operation.trigger, step: operation.step, attempt: operation.attempt,
+    message: redactServerLog(cause?.message ?? String(cause)),
+    code: typeof code === 'number' ? code : code == null ? null : redactServerLog(code),
+    ...(catalog && { catalog: {
+      complete: typeof catalog.complete === 'boolean' ? catalog.complete : null,
+      attempts: Number.isSafeInteger(catalog.attempts) ? catalog.attempts : null,
+      timedOut: catalog.timedOut === true, aborted: catalog.aborted === true,
+    } }),
+  };
+  console.error('[system] organization recovery failed:', { instanceId: operation.instanceId, ...detail });
+  if (!item) return; // A read-only verification owner cannot append lifecycle records.
+  // A later successful start clears item.error. Preserve the original failure
+  // with the existing per-organization lifecycle, even for a transient retry.
+  try { manager.event(item, 'recovery-failed', detail); }
+  catch (writeError) { console.error('[system] recovery log unavailable:', redactServerLog(writeError.message)); }
+}
+
+// A parent can wake a previously idle organization and finish after the wake
+// has already left the action table. Retain each result until final verification.
+class RecoveryRound {
+  wakes = [];
+  observe(id, operation) {
+    const { promise } = operation;
+    let wake = this.wakes.find(entry => entry.id === id && entry.operation.promise === promise);
+    if (!wake) {
+      wake = { id, operation, result: promise.then(() => undefined, error => error) };
+      this.wakes.push(wake);
+    }
+    return wake;
+  }
+  latest(id) {
+    return this.wakes.findLast(wake => wake.id === id);
+  }
+  collect(control) {
+    for (const [id, item] of control.manager.instances) {
+      if (item.explicitlyStopped) continue;
+      const action = control.pendingAction(id);
+      if (action?.autoWake && action.promise) this.observe(id, action);
+      if (item.autoWakePromise) this.observe(id, { promise: item.autoWakePromise });
+    }
+  }
 }
 
 function atomicConfig(file, value) {
@@ -251,7 +323,7 @@ export class SystemControl {
     this.autoWakeChildren = Boolean(autoWakeChildren ?? managerOptions?.autoWakeChildren);
     this.legacyCatalog = !!capabilityCatalog && !ctx.agents;
     this.capabilityCatalog = capabilityCatalog && managerOptions?.preset && ctx.agents && ctx.agentPresets
-      ? (directory, workspace) => managedCatalog(ctx, workspace, directory, managerOptions.modelVerification)
+      ? (directory, workspace, signal) => managedCatalog(ctx, workspace, directory, managerOptions.modelVerification, signal)
       : capabilityCatalog;
     this.catalogCache = new Map(); this.catalogRequests = new Map();
     this.repoRegistry = repoRegistry;
@@ -309,7 +381,7 @@ export class SystemControl {
       this.initializationError = error;
       if (this.closing || this.manager.closing || this.rootIntent?.desiredRunning === false) return;
       const root = this.manager.instances.get('root');
-      if (root) { root.error = `集团自动恢复失败：${error.message}`; this.manager.record(); }
+      if (root) { root.error = `集团自动恢复失败：${redactServerLog(error.message)}`; this.manager.record(); }
     });
   }
   canRecoverInstance(id, { manual = false } = {}) {
@@ -350,33 +422,73 @@ export class SystemControl {
       if (this.closing) return;
       this.executionHeld = false;
       this.invalidateExecutionView();
-      await this.restoreRuntime();
+      return this.restoreRuntime();
     })().finally(() => { this.releasing = undefined; });
   }
-  async restoreRuntime() {
-    if (this.executionHeld) {
-      // Only an explicitly confirmed root can be started for verification.
-      // No automatic maintenance, management owners or child wakeups yet.
-      if (!this.closing && this.rootIntent?.desiredRunning && this.rootIntent.confirmed) {
-        const root = this.nodes?.find(node => node.id === 'root');
-        await this.manager.start('root', { executionHeld: true,
-          verifyExecution: execution => this.validateExecution(root, execution) });
-      }
-      return;
-    }
-    await this.capabilities.recover();
-    const root = this.manager.instances.get('root');
-    if (this.closing || this.manager.closing) return;
-    // Parent settings reads can queue behind lifecycle work. Never hold startup or a child wake on Git.
-    this.parentRepositoryRecovery = this.parentRepositories.repairMissingCaches();
-    const intent = this.rootIntent, node = this.nodes?.find(item => item.id === 'root');
-    if (this.closing || !node || !intent?.desiredRunning || !intent.confirmed || this.capabilities.affected('root')) return;
-    if (this.autoWakeChildren && Array.isArray(this.nodes)) {
-      const byId = new Map(this.nodes.map(item => [item.id, item]));
+  restoreRuntime() {
+    if (this.recoveryRound) return this.recoveryRound.promise;
+    const round = this.recoveryRound = new RecoveryRound();
+    return round.promise = this.recoverOrganizations(round);
+  }
+  async verifyHeldRoot() {
+    // Retry the checks on the same read-only child. Reopening the owner or
+    // reading settings through management would break the verification hold.
+    const intent = this.rootIntent;
+    if (this.closing || !intent?.desiredRunning || !intent.confirmed) return;
+    const root = this.nodes?.find(node => node.id === 'root');
+    const operation = { instanceId: 'root', trigger: 'restoreRuntime', step: 'checkExecution' };
+    await this.manager.start('root', { executionHeld: true,
+      verifyExecution: execution => retryPreflight(operation, async () => {
+        if (this.closing || this.manager.closing || this.rootIntent !== intent || !this.executionHeld)
+          throw new SystemControlError(409, '集团启动检查已中止，请重新检查运行状态。');
+        try { return await this.validateExecution(root, execution); }
+        catch (error) {
+          recordRecoveryFailure(this.manager, undefined, operation, error);
+          throw error;
+        }
+      }) });
+  }
+  async recoverOrganizations(round) {
+    try {
+      if (this.executionHeld) return await this.verifyHeldRoot();
+      round.collect(this);
+      await this.capabilities.recover();
+      if (this.closing || this.manager.closing) return [];
+      // Parent settings reads can queue behind lifecycle work. Never hold startup or a child wake on Git.
+      this.parentRepositoryRecovery = this.parentRepositories.repairMissingCaches();
+      const intent = this.rootIntent, required = await this.startRequiredOrganizations(round, intent);
+      // Drain callbacks queued by the last startup or wake, even when no
+      // child was originally needed. Verify and close in the final scan's turn.
+      const causes = new Map();
+      let settled = 0;
+      do {
+        round.collect(this);
+        while (settled < round.wakes.length) {
+          const wake = round.wakes[settled++];
+          const error = await wake.result;
+          // A rejected delegation alone neither requires the target nor
+          // replaces an earlier failure of the organization itself.
+          if (error && error === wake.operation.callerCheckError && !wake.operation.independent &&
+              !this.manager.instances.get(wake.id)?.cleanupPending) continue;
+          causes.set(wake.id, error);
+        }
+        await nextTurn();
+        round.collect(this);
+      } while (settled < round.wakes.length);
+      if (this.closing || this.manager.closing || this.rootIntent !== intent) return [];
+      return this.verifyRecoveredOrganizations(required, causes);
+    } finally { this.recoveryRound = undefined; }
+  }
+  async startRequiredOrganizations(round, intent) {
+    const byId = new Map(this.nodes?.map(item => [item.id, item]));
+    const restoreRoot = byId.has('root') && intent?.desiredRunning && intent.confirmed && !this.capabilities.affected('root');
+    let orderedChildren = [];
+    if (restoreRoot && this.autoWakeChildren) {
       const toRestore = selectRestorableChildren({
         nodes: this.nodes,
         isExplicitlyStopped: id => this.manager.instances.get(id)?.explicitlyStopped === true,
         hasWork: id => this.hasInFlightWork(id),
+        isBlocked: id => this.capabilities.affected(id) || existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE)),
       });
       const depthOf = id => {
         let depth = 0, current = byId.get(id);
@@ -388,76 +500,55 @@ export class SystemControl {
         }
         return depth;
       };
-      const orderedChildren = [...toRestore].sort((a, b) => depthOf(b) - depthOf(a) || a.localeCompare(b));
-      for (const childId of orderedChildren) {
-        if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent) return;
-        const recordFailure = (childInst, error) => {
-          if (!this.closing && !this.saving && !this.manager.closing && this.rootIntent === intent
-            && !childInst.explicitlyStopped && !this.capabilities.affected(childId) && childInst.phase !== 'running') {
-            childInst.error = `实例自动恢复失败：${error.message}`;
-            this.manager.record();
-          }
-        };
-        for (let attempt = 0; attempt < 3; attempt++) {
-          if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent) return;
-          if (this.capabilities.affected(childId)) break;
-          const childNode = byId.get(childId), childInst = this.manager.instances.get(childId);
-          if (!childNode || !childInst || childInst.explicitlyStopped || (childInst.phase === 'running' && !childInst.cleanupPending)) break;
-          if (existsSync(join(this.stateDirectory(childId), COPY_SEED_FAILED_FILE))) break;
-          const existing = this.actions.get(childId);
-          if (existing) {
-            if (!existing.autoWake || !existing.promise) break;
-            existing.independent = true;
-            let callerCheckAbort = false;
-            try {
-              await existing.promise;
-            } catch (error) {
-              if (error !== undefined && error === existing.callerCheckError) callerCheckAbort = true;
-              else recordFailure(childInst, error);
-            }
-            if (!callerCheckAbort) break;
-            continue;
-          }
-          const operation = {
-            action: 'start',
-            autoWake: true,
-            independent: true,
-            sourceChecks: new Set(),
-            callerCheckError: undefined,
-            promise: null,
-          };
-          this.actions.set(childId, operation);
-          operation.promise = (async () => {
-            try {
-              await this.checkExecution(childNode);
-              if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent) return;
-              const guard = () => {
-                if (this.closing || this.saving || this.manager.closing || this.rootIntent !== intent || this.actions.get(childId) !== operation ||
-                  this.manager.instances.get(childId) !== childInst ||
-                  childInst.explicitlyStopped || this.capabilities.affected(childId) ||
-                  existsSync(join(this.stateDirectory(childId), COPY_SEED_FAILED_FILE))) throw new SystemControlError(409, '自动恢复已被配置或停止请求取代');
-              };
-              guard();
-              await this.manager.start(childId, { guard });
-            } finally {
-              this.invalidateExecutionView(childId);
-              if (this.actions.get(childId) === operation) this.actions.delete(childId);
-            }
-          })();
-          try {
-            await operation.promise;
-          } catch (error) {
-            recordFailure(childInst, error);
-          }
-          break;
-        }
-      }
+      orderedChildren = toRestore.sort((a, b) => depthOf(b) - depthOf(a) || a.localeCompare(b));
     }
-    if (root.phase === 'running' && !root.cleanupPending) return;
-    await this.checkExecution(node);
-    // A stop accepted during model/catalog checks owns the newer durable intent.
-    if (this.closing || this.manager.closing || this.rootIntent !== intent) return;
-    await this.manager.start('root');
+    const required = restoreRoot ? [...orderedChildren, 'root'] : [];
+    for (const id of required) {
+      if (this.closing || this.manager.closing || this.rootIntent !== intent || this.saving) break;
+      const item = this.manager.instances.get(id);
+      if (!item || item.explicitlyStopped || this.capabilities.affected(id)) continue;
+      const active = this.pendingAction(id);
+      let wake = round.latest(id);
+      if (active?.autoWake && active.promise) {
+        active.independent = true;
+        wake = round.observe(id, active);
+      } else if (item.autoWakePromise) {
+        round.observe(id, { promise: item.autoWakePromise });
+        continue;
+      }
+      // The action table forgets completed wakes. A required start shares the
+      // latest wake's entire retry budget, even if another child awaited it.
+      if (wake) {
+        const error = await wake.result;
+        // A caller that went away before we joined cannot cancel a required start.
+        if (!error || error !== wake.operation.callerCheckError) continue;
+      }
+      if (item.autoWakePromise || this.pendingAction(id) || (item.phase === 'running' && !item.cleanupPending)) continue;
+      const operation = this.startAutomatic(byId.get(id), item, intent);
+      await round.observe(id, operation).result;
+    }
+    return required;
+  }
+  verifyRecoveredOrganizations(required, causes) {
+    // A settings save may prevent a start, but cannot waive verification.
+    const failed = [];
+    for (const instanceId of new Set([...required, ...causes.keys()])) {
+      const item = this.manager.instances.get(instanceId);
+      if (item?.explicitlyStopped) continue;
+      if (!this.pendingAction(instanceId)?.autoWake && item?.phase === 'running' && item.startup?.state === 'ready' && !item.cleanupPending && !item.executionHeld &&
+          !item.error && !item.managementError) continue;
+      const cause = item?.phase !== 'running' && causes.get(instanceId);
+      const error = redactServerLog(cause?.message ? `实例自动恢复失败：${cause.message}` :
+        item?.error || item?.managementError || '组织未能恢复正常运行，请检查启动日志。');
+      if (item && !this.saving && item.phase !== 'running') item.error = error;
+      failed.push({ instanceId, error });
+    }
+    if (failed.length && !this.saving) this.manager.record();
+    if (causes.get('root') && this.manager.instances.get('root')?.phase !== 'running') throw causes.get('root');
+    return failed;
+  }
+  pendingAction(id) {
+    return this.actions.get(id) ?? this.automaticStarts?.get(id);
   }
   retryParentRepository(node) {
     if (this.executionHeld || this.closing || node.id === 'root' || node.kind === 'worker') return;
@@ -468,7 +559,7 @@ export class SystemControl {
   async autoWakeInstance(id, checkSource) {
     this.assertExecutionAllowed();
     checkSource?.();
-    const existing = this.actions.get(id);
+    const existing = this.pendingAction(id);
     if (this.closing || this.saving || (existing && (!existing.autoWake || !existing.promise)) || this.capabilities.affected(id)) {
       throw new SystemControlError(409, '目标组织正在变更或启停，暂不能自动唤醒');
     }
@@ -480,59 +571,76 @@ export class SystemControl {
     if (existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
       throw new SystemControlError(409, '复制配置未生效，暂不能自动唤醒');
     }
-    if (existing) {
-      if (checkSource) existing.sourceChecks.add(checkSource);
-      try {
-        await existing.promise;
-      } finally {
-        if (checkSource) existing.sourceChecks.delete(checkSource);
-      }
-      checkSource?.();
-      return;
-    }
-    const operation = {
-      action: 'start',
-      autoWake: true,
-      independent: false,
-      sourceChecks: new Set(checkSource ? [checkSource] : []),
-      callerCheckError: undefined,
-      promise: null,
-    };
-    this.actions.set(id, operation);
-    operation.promise = (async () => {
-      try {
-        await this.checkExecution(node);
-        const guard = () => {
-          if (this.closing || this.saving || this.actions.get(id) !== operation || this.manager.instances.get(id) !== inst
-            || this.capabilities.affected(id) || inst.explicitlyStopped || existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
-            throw new SystemControlError(409, '自动唤醒已被保存或停止请求取代');
-          }
-          if (!operation.independent && operation.sourceChecks.size > 0) {
-            let passed = 0, lastError;
-            for (const check of operation.sourceChecks) {
-              try { check(); passed++; }
-              catch (error) { lastError = error; }
-            }
-            if (!passed) {
-              operation.callerCheckError = lastError;
-              throw lastError;
-            }
-          }
-        };
-        guard();
-        this.retryParentRepository(node);
-        await this.manager.start(id, { guard });
-      } finally {
-        this.invalidateExecutionView(id);
-        if (this.actions.get(id) === operation) this.actions.delete(id);
-      }
-    })();
+    const operation = existing ?? this.startAutomatic(node, inst);
+    if (checkSource) operation.sourceChecks.add(checkSource);
     try {
       await operation.promise;
     } finally {
       if (checkSource) operation.sourceChecks.delete(checkSource);
     }
     checkSource?.();
+  }
+  startAutomatic(node, inst, intent) {
+    const id = node.id;
+    const operation = {
+      instanceId: id,
+      action: 'start',
+      autoWake: true,
+      independent: !!intent,
+      trigger: intent ? 'restoreRuntime' : 'autoWakeInstance',
+      step: 'checkExecution',
+      sourceChecks: new Set(),
+      callerCheckError: undefined,
+      promise: null,
+    };
+    // Joiners share the final result across retries, but the lifecycle lock
+    // belongs only to an active attempt so a save or stop can supersede it.
+    this.automaticStarts ??= new Map();
+    this.automaticStarts.set(id, operation);
+    operation.promise = retryPreflight(operation, () => this.runAutomatic(node, inst, intent, operation))
+      .finally(() => this.automaticStarts.delete(id));
+    this.recoveryRound?.observe(id, operation);
+    return operation;
+  }
+  async runAutomatic(node, inst, intent, operation) {
+    const id = node.id;
+    const guard = () => {
+      if (this.closing || this.saving || this.manager.closing || (intent && this.rootIntent !== intent)
+        || this.actions.get(id) !== operation || this.manager.instances.get(id) !== inst || !this.nodes.includes(node)
+        || this.capabilities.affected(id) || inst.explicitlyStopped || existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
+        throw new SystemControlError(409, '自动唤醒已被保存或停止请求取代');
+      }
+      if (!operation.independent && operation.sourceChecks.size > 0) {
+        let passed = 0, lastError;
+        for (const check of operation.sourceChecks) {
+          try { check(); passed++; }
+          catch (error) { lastError = error; }
+        }
+        if (!passed) {
+          operation.callerCheckError = lastError;
+          throw lastError;
+        }
+      }
+    };
+    if (this.actions.has(id)) throw new SystemControlError(409, '目标组织正在变更或启停，暂不能自动唤醒');
+    this.actions.set(id, operation);
+    try {
+      guard();
+      if (inst.phase === 'running' && !inst.cleanupPending) return;
+      await this.checkExecution(node, 'recovery');
+      operation.step = 'start';
+      guard();
+      if (!intent) this.retryParentRepository(node);
+      await this.manager.start(id, { guard });
+    } catch (error) {
+      if (!this.closing && !this.saving && !this.manager.closing && (!intent || this.rootIntent === intent)
+        && !inst.explicitlyStopped && !this.capabilities.affected(id) && error !== operation.callerCheckError)
+        recordRecoveryFailure(this.manager, inst, operation, error);
+      throw error;
+    } finally {
+      this.invalidateExecutionView(id);
+      if (this.actions.get(id) === operation) this.actions.delete(id);
+    }
   }
   commitConfiguration({ revision, nodes, identities, capabilityApplications = this.capabilities.records }) {
     this.assertExecutionAllowed();
@@ -824,10 +932,14 @@ export class SystemControl {
           const response = await this.manager.management(node.id, { method: 'GET', path: 'settings' },
             { inspection: false, revision, purpose });
           const value = response.body, executor = value?.blocks?.executor, evaluation = value?.blocks?.eval;
+          if (response.status !== 200 && purpose === 'recovery') {
+            throw Object.assign(new Error(value?.error ?? 'Incomplete original settings'), { code: value?.code ?? response.status });
+          }
           if (response.status !== 200 || !Number.isSafeInteger(executor?.value?.maxWorkers) || executor.value.maxWorkers < 1 || !evaluation || typeof value.environment?.root !== 'string') throw new Error('Incomplete original settings');
           return { execution: { evalModel: clone(evaluation.value.model), workerModel: clone(executor.value.model), maxWorkers: executor.value.maxWorkers,
             directory: value.environment.root, revisions: { eval: evaluation.revision, executor: executor.revision } } };
-        } catch {
+        } catch (cause) {
+          if (purpose === 'recovery') throw new SystemControlError(503, '任务引擎设置暂未同步，请重新读取。', { cause });
           return { execution: null, executionError: '任务引擎设置暂未同步，请重新读取。' };
         }
       })();
@@ -1077,13 +1189,15 @@ export class SystemControl {
   previewPrompts(id, input) {
     throw new SystemControlError(410, '旧五段提示词预览已停用，请进入当前组织的任务引擎 → 提示词查看原 Superagent 完整提示词。');
   }
-  async catalog(directory, fresh = false, workspace = directory) {
+  async catalog(directory, fresh = false, workspace = directory, signal) {
+    signal?.throwIfAborted();
     const key = JSON.stringify([directory, workspace]);
     const old = this.catalogCache.get(key);
     if (!fresh && old && Date.now() - old.at < 120000) return clone(old.value);
     // Save/start validation always performs a fresh inspection; concurrent page reads may share their own in-flight scan.
-    if (fresh) {
-      const value = await this.capabilityCatalog(directory, workspace);
+    if (fresh || signal) {
+      const value = await withCatalogSignal(signal, () => this.capabilityCatalog(directory, workspace, signal));
+      signal?.throwIfAborted();
       this.catalogCache.set(key, { at: Date.now(), value: clone(value) });
       return value;
     }
@@ -1117,10 +1231,15 @@ export class SystemControl {
       if (node.workerTools.some(name => !tools.includes(name)) || node.workerSkills?.length) throw new SystemControlError(400, '宿主未提供 Worker 能力目录');
       return;
     }
-    const catalog = await this.catalog(execution?.directory ?? node.workspace, true, node.workspace);
+    const catalog = await this.catalog(execution?.directory ?? node.workspace, true, node.workspace, signal);
     signal?.throwIfAborted();
+    if (typeof catalog?.complete !== 'boolean') throw skillCatalogUnavailable(catalog?.inspection?.attempts);
+    if (!catalog.complete) {
+      throw Object.assign(new SystemControlError(400, '技能目录尚未完整读取，请稍后再试'), {
+        code: 'INCOMPLETE_SKILL_CATALOG', catalog: { ...catalog.inspection, complete: false },
+      });
+    }
     for (const name of node.workerTools) if (!catalog.tools.some(tool => tool.name === name && tool.available)) throw new SystemControlError(400, `Worker 工具 ${name} 在当前宿主不可用`);
-    if (node.workerSkills?.length && !catalog.complete) throw new SystemControlError(400, '技能目录尚未完整读取，请稍后再试');
     for (const name of node.workerSkills ?? []) if (!catalog.skills.some(skill => skill.name === name)) throw new SystemControlError(400, `Worker 技能 ${name} 在当前工作目录不可用`);
     return catalog;
   }
@@ -1181,7 +1300,7 @@ export class SystemControl {
       // Reuse the fresh scan of the actual execution directory, which may
       // differ from the organization's working directory.
       ...(this.capabilityCatalog && { capabilityCatalog: (directory, workspace) =>
-        catalogs.get(workspace) ?? this.catalog(directory, true, workspace) }),
+        catalogs.get(workspace) ?? this.catalog(directory, true, workspace, signal) }),
       ...(this.healthInspector.options?.modelCatalog == null && {
         modelCatalog: () => this.resolveSelectedModels(changes, signal, checked),
         validateModel: model => checked.has(JSON.stringify(model)),
