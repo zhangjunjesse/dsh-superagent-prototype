@@ -1674,10 +1674,14 @@ export function getMatterById(store, matterId) {
 export function workMatterLookup(store) {
   const index = new Map();
   const byId = new Map();
+  const ambiguousIds = new Set();
   try {
     const matters = store?.setting?.(PROJECTS_MATTERS_SETTING_ID)?.value?.matters;
     if (Array.isArray(matters)) for (const matter of matters) {
       if (!Array.isArray(matter?.workRefs) || typeof matter.id !== 'string' || typeof matter.title !== 'string') continue;
+      // An ID repeated in stored settings cannot identify a single matter, even
+      // when filtering by conversation would leave just one of its records.
+      if (byId.has(matter.id)) ambiguousIds.add(matter.id);
       byId.set(matter.id, matter);
       for (const ref of new Set(matter.workRefs)) {
         if (!index.has(ref)) index.set(ref, []);
@@ -1700,7 +1704,7 @@ export function workMatterLookup(store) {
   // Existing single-target consumers must never silently pick a shared owner.
   return Object.assign((workRef, conversationId) => {
     const owners = all(workRef, conversationId);
-    return owners.length === 1 ? owners[0] : null;
+    return owners.length === 1 && !ambiguousIds.has(owners[0].id) ? owners[0] : null;
   }, { all });
 }
 

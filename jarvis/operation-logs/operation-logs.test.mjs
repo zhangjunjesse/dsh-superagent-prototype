@@ -3985,6 +3985,31 @@ function recordUsage(logs,binding,...events) {
   for (const row of events) assert.ok(logs.sessionEvent(binding,row,false)?.inserted,logs.storageFailure || row.type);
 }
 
+test('a conflicting matter identity cannot label a work trace or change its Token drill-down', async t => {
+  const { logs, db, runtime } = await fixture(t);
+  const workRef = 'JW-scope', trace = 'work:root:' + workRef;
+  const command = { id: 'cmd', operation: 'new', workRef, origin: { conversationId: 'here' } };
+  db.prepare('INSERT INTO commands VALUES (?,?,?,?,?,?)').run(command.id, JSON.stringify(command),
+    'recorded', 1, null, JSON.stringify({ outcome: 'applied', ticketId: 't' }));
+  logs.sources.gateway(db, { organizationId: 'root', organizationName: 'Root' }, 'gateway:root');
+  recordUsage(logs, usageOwner('scope', { org: 'root', refs: { workRef, ticketId: 't' } }), settlement(0, reportedUsage));
+  const current = { id: 'm-1', title: '当前事项', workRefs: [workRef], conversationId: 'here' };
+  const foreign = { ...current, title: '其他事项', conversationId: 'elsewhere' };
+  let matters = [current];
+  runtime.store.setting = () => ({ value: { matters } });
+  const label = async () => (await logs.list({ trace })).traces.find(row => row.traceId === trace).matter;
+  const requests = async () => (await logs.usage({ trace, groupBy: 'request' })).items;
+  assert.equal((await label()).title, current.title);
+  const before = await requests();
+  assert.deepEqual(before.map(row => row.usage.totalTokens), [20]);
+  for (matters of [[current, foreign], [foreign, current]]) {
+    assert.equal(await label(), undefined);
+    assert.deepEqual(await requests(), before);
+  }
+  matters = [current, { ...foreign, id: 'm-2' }];
+  assert.equal((await label()).title, current.title);
+});
+
 test('usage views reuse offline accounting for retries, separate session histories, compaction and shared works',async t=>{
   const {logs}=await fixture(t);
   const worker=usageOwner('first',{session:'again',refs:{ticketId:'case',workRef:'primary'}});
