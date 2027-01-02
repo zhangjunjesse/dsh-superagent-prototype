@@ -23,7 +23,7 @@ import { bridgeShellJournal } from './shell-recovery.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 import * as runtimeApi from '../../lib/process-runtime.js';
-import { inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary, ProcessRuntime, sameDelegationParent,
+import { delegationRpcFailure, unwrapDelegationReply, inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary, ProcessRuntime, sameDelegationParent,
   verifiedCurrentLineages, verifiedDelegationArtifacts, verifiedProducerLineages } from '../../lib/process-runtime.js';
 import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewGrantSet, reviewRecovering, withReviewTransport } from '../../lib/index.js';
 import { z } from 'zod';
@@ -2202,13 +2202,18 @@ export class ProcessManager {
     } finally { db.close(); }
   }
 
+  #ownerError(item, message) {
+    const error = new Error(message);
+    return this.closing || item.phase === 'stopping' ? Object.assign(error, { code: 'LIFECYCLE_STOPPING' }) : error;
+  }
+
   #checkOwner(item, child, generation) {
     const id = item.config.instanceId;
     if (this.closing || this.executionHeld || this.instances.get(id) !== item || item.generation !== generation ||
         item.child !== child || !child.connected || item.cleanupPending || item.explicitlyStopped ||
         !['starting', 'running'].includes(item.phase) || this.topologyTransitions.has(id) ||
         this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen)
-      throw new Error('工作已停止或权限已变化，请重新核对。');
+      throw this.#ownerError(item, '工作已停止或权限已变化，请重新核对。');
   }
 
   #ownerTicket(instanceId, ticketId) {
@@ -2285,7 +2290,7 @@ export class ProcessManager {
         response = JSON.stringify({ seq, value: value ?? null });
         if (response.length > 8 * 1024 * 1024) throw new Error('资料清单过大，请分批核对。');
       } catch (error) {
-        const code = error?.code === 'MATERIAL_DENIED' || error?.code === 'TICKET_STOP_FENCED' ? error.code : undefined;
+        const code = ['MATERIAL_DENIED', 'TICKET_STOP_FENCED', 'LIFECYCLE_STOPPING'].includes(error?.code) ? error.code : undefined;
         response = JSON.stringify({ seq, error: String(error.message ?? '未能核实权限。').slice(0, 500), ...(code && { code }) });
       } finally { busy = false; }
       if (!socket.destroyed) socket.write(response + '\n');
@@ -3834,7 +3839,7 @@ export class ProcessManager {
             !['starting', 'running'].includes(item.phase)) return null;
         return bridge.preparationReceipt?.(input) ?? null;
       },
-      'delegation.catalog': () => this.delegationCatalog(item, generation),
+      'delegation.catalog': () => this.delegationCatalog(item, generation).catch(delegationRpcFailure),
       cancelMaterial: ({ id }) => {
         transfers.get(id)?.abort();
         this.#supplyReceipts.get(child)?.delete(id);
@@ -3875,7 +3880,7 @@ export class ProcessManager {
         return this.workspaceRuntime?.recordWorkspaceOrigin(item.config, triggerId,
           ticketId && assignmentId ? { ticketId, assignmentId } : undefined, this.#orgTree());
       },
-      'delegation.inspect': input => this.inspectDelegation(item, generation, input?.githubSourceVersion === 1),
+      'delegation.inspect': input => this.inspectDelegation(item, generation, input?.githubSourceVersion === 1).catch(delegationRpcFailure),
       'githubNotifications.mode': async input => {
         if (this.closing || item.generation !== generation || item.child !== child ||
             !['starting', 'running'].includes(item.phase) || item.cleanupPending) throw new Error('组织正在停止。');
@@ -3961,7 +3966,7 @@ export class ProcessManager {
         return value ?? null;
       },
       'delegation.historyIndex': input => this.delegationHistoryIndex(item, generation, input),
-      'delegation.send': input => this.delegate(item, generation, input),
+      'delegation.send': input => this.delegate(item, generation, input).catch(delegationRpcFailure),
       'githubDraft.deliver': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.deliver(item, generation, GithubDraftRequestSchema.parse(input))),
       'githubDraft.prepare': async input => GithubDraftSeedSchema.parse(await this.githubDrafts.prepare(item, generation, GithubDraftInspectionRequestSchema.parse(input))),
       'githubDraft.deliverLocal': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.deliverLocal(item, generation, GithubDraftRequestSchema.parse(input))),
@@ -4188,7 +4193,7 @@ export class ProcessManager {
   async inspectDelegation(source, generation, includeGithub = false) {
     const parent = source.config.instanceId;
     if (this.closing || this.instances.get(parent) !== source || source.generation !== generation || !['starting', 'running'].includes(source.phase))
-      throw new Error('Delegation source generation is no longer active');
+      throw this.#ownerError(source, 'Delegation source generation is no longer active');
     const original = source.config, sourcePeer = source.peer, epoch = source.stopEpoch, guards = new Map();
     const facts = await Promise.all(source.config.delegationTargets.map(async ({ instanceId, tools }) => {
       const target = this.instances.get(instanceId);
@@ -4220,7 +4225,7 @@ export class ProcessManager {
     }));
     if (this.closing || this.reconfiguring || this.instances.get(parent) !== source || source.config !== original
       || source.peer !== sourcePeer || source.stopEpoch !== epoch || source.generation !== generation || !['starting', 'running'].includes(source.phase))
-      throw new Error('Delegation source generation changed during inspection');
+      throw this.#ownerError(source, 'Delegation source generation changed during inspection');
     // A second target may have delayed the response after the first one released its grant.
     return facts.map(fact => guards.get(fact.instanceId)?.() === false ? { instanceId: fact.instanceId, tools: [],
       lifecycle: 'unknown', parent_repository: { state: 'unknown' }, github_source: { state: 'unknown' },
@@ -4252,7 +4257,7 @@ export class ProcessManager {
   async delegationCatalog(source, generation, { recordMetadata = true } = {}) {
     const ownsSource = () => !this.closing && this.instances.get(source.config.instanceId) === source
       && source.generation === generation && ['starting', 'running'].includes(source.phase);
-    if (!ownsSource()) throw new Error('Delegation source generation is no longer active');
+    if (!ownsSource()) throw this.#ownerError(source, 'Delegation source generation is no longer active');
     const ready = await Promise.all(source.config.delegationTargets.map(async capability => {
       const id = capability.instanceId, target = this.instances.get(id);
       if (!capability.tools.length || !target) return;
@@ -4275,7 +4280,7 @@ export class ProcessManager {
       }
       if (this.isActivatableTarget(source, target)) return id;
     }));
-    if (!ownsSource()) throw new Error('Delegation source generation is no longer active');
+    if (!ownsSource()) throw this.#ownerError(source, 'Delegation source generation is no longer active');
     const targets = ownerTargets(source.config, source.runtimeMetadata);
     if (recordMetadata && source.runtimeMetadata) source.runtimeMetadata.delegationTargets = targets.map(({ instanceId, organizationName, description }) => ({ instanceId, organizationName, description }));
     return { targets, readyInstanceIds: ready.filter(Boolean) };
@@ -4327,7 +4332,9 @@ export class ProcessManager {
   async delegate(source, sourceGeneration, input, { managementOwner } = {}) {
     const request = DelegationRequestSchema.parse(input), control = ['query', 'stop'].includes(request.operation);
     const current = (item, generation, peer) => {
-      if (item.generation !== generation || !item.peer || peer && item.peer !== peer || (this.closing || item.phase !== 'running') && !(control && ['running', 'stopping', 'failed'].includes(item.phase))) throw new Error('Delegation instance generation is no longer active');
+      if (item.generation !== generation || !item.peer || peer && item.peer !== peer ||
+          (this.closing || item.phase !== 'running') && !(control && ['running', 'stopping', 'failed'].includes(item.phase)))
+        throw this.#ownerError(item, 'Delegation instance generation is no longer active');
     };
     if (managementOwner) {
       if (!control || source.management !== managementOwner || !managementOwner.active || managementOwner.ended) throw new Error('Management-only delegation permits bound cleanup controls only');
@@ -4348,7 +4355,7 @@ export class ProcessManager {
         || source.peer !== sourceOwner || source.generation !== sourceGeneration || source.stopEpoch !== sourceEpoch
         || this.instances.get(request.targetInstanceId) !== target || target.stopEpoch !== targetEpoch
         || (fencing ? !target.explicitlyStopped || target.phase !== 'stopped' || target.cleanupPending : target.explicitlyStopped))
-        throw new Error('Delegation instance generation is no longer active');
+        throw this.#ownerError(source, 'Delegation instance generation is no longer active');
       if ([sourceId, request.targetInstanceId].some(id => this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen)
         || request.operation === 'submit' && this.capabilityHolds.has(request.targetInstanceId))
         throw capabilityConflict('Worker 配置正在切换，请稍后再派工');
@@ -4374,7 +4381,7 @@ export class ProcessManager {
           guard(true);
           if (request.taskContext?.materialMode === 'pull' && owner.pullProtocol !== 1)
             throw new Error('The stopped recipient does not support on-demand material requests');
-          const result = await owner.peer.call('lifecycle.fenceMissing', { sourceInstanceId: sourceId, request }, 30000);
+          const result = await owner.peer.call('lifecycle.fenceMissing', { sourceInstanceId: sourceId, request }, 30000).then(unwrapDelegationReply);
           guard(true);
           return result;
         } finally { await this.releaseReader(target, owner); }
@@ -4425,7 +4432,7 @@ export class ProcessManager {
       result = await this.exclusive(target, async () => {
         // A query queued behind a restart must use the replacement live owner, not stop that newly ready generation.
         if (target.phase === 'running' && target.peer && !target.cleanupPending)
-          return target.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000);
+          return target.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000).then(unwrapDelegationReply);
         if (target.phase !== 'stopped' || target.child || target.bridge || target.native || target.cleanupPending) {
           // A passive read after a crash must preserve the dead owner's children.
           // Only a previously recorded destructive cleanup may drain those bindings.
@@ -4438,7 +4445,7 @@ export class ProcessManager {
         const owner = await this.managementOwner(target);
         let snapshot;
         try {
-          snapshot = await owner.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000);
+          snapshot = await owner.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000).then(unwrapDelegationReply);
           return snapshot;
         } finally {
           // After a host restart a finished recipient can stay stopped without an
@@ -4478,8 +4485,8 @@ export class ProcessManager {
           ticketId: request.parentTicketId, assignmentId: request.parentAssignmentId }))
           throw new Error('无法核实必须使用的原件，请核对任务要求后再派工。');
       }
-      result = await (control ? targetPeer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000)
-        : target.native ? target.native.wire.call('delegation', { sourceInstanceId: sourceId, request }) : targetPeer.call('delegation', { sourceInstanceId: sourceId, request }));
+      result = unwrapDelegationReply(await (control ? targetPeer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000)
+        : target.native ? target.native.wire.call('delegation', { sourceInstanceId: sourceId, request }) : targetPeer.call('delegation', { sourceInstanceId: sourceId, request })));
       current(target, targetGeneration, targetPeer);
       if (result?.ticketId && result.assignmentId && request.operation === 'submit') {
         const hub = this.#materials();
@@ -4833,7 +4840,7 @@ export class ProcessManager {
         if (item.management !== owner || !owner.active || owner.ended) throw new Error('Obsolete management stop owner');
         return this.operationStops.change(item.config.instanceId, input, ticket => this.operationPermits.revoke(item, ticket));
       },
-      'delegation.send': input => this.delegate(item, item.generation, input, { managementOwner: owner }),
+      'delegation.send': input => this.delegate(item, item.generation, input, { managementOwner: owner }).catch(delegationRpcFailure),
       'runtime.restart': () => ({ running: false, effect: 'next-start' }) });
     try {
       this.#notifyProcessObservers(item, child, 'management');

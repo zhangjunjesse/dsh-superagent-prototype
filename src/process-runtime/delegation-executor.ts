@@ -135,6 +135,7 @@ type HelpResolution = ReturnType<ParentHelp['resolve']>
 type PendingSupply = Promise<HelpResolution> & { [field in keyof HelpResolution]?: never }
 type Config = VerificationHost & Pick<ConstructorParameters<typeof ParentHelp>[0], 'supplyAction' | 'missingMaterial'> & {
   instanceId: string; workerTools: string[]; delegationTargets?: Capability[]; materialContractRequired?: boolean
+  lifecycleStopping?: () => boolean
   delegatedWork?: (ticket: Ticket, assignment: Assignment, target: string) => DelegatedWork | undefined
   inspectSubmission?: (ticket: Ticket, target: string) => Promise<InspectedTools | undefined>
   resolveJoinBarrier?: (ticket: Ticket) => readonly VerificationTarget[] | undefined
@@ -258,6 +259,10 @@ function unconsumedAnswer(row: Binding, ticket: Ticket): boolean {
       || row.snapshot?.receipts[id] !== 'applied' || !!row.snapshot.awaitingWorker?.includes(id)
   }
   return true
+}
+
+export function isLifecycleStopError(error: unknown): error is { code: 'LIFECYCLE_STOPPING' } {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'LIFECYCLE_STOPPING'
 }
 
 /** Keeps one parent Assignment bound to one child and reconciles its commands and evidence. */
@@ -1361,7 +1366,12 @@ export class DelegationExecutor {
       this.saveBinding(name, row)
     })
   }
+  // The remote owner can reject a poll before the local stop notification arrives.
+  private isLifecycleStopping(error?: unknown): boolean {
+    return this.config.lifecycleStopping?.() === true || isLifecycleStopError(error)
+  }
   private failedHandoff(name: ReturnType<DelegationExecutor['name']>, error: unknown): void {
+    if (this.isLifecycleStopping(error)) return
     const row = this.store.get(name)!, handoff = row.handoff
     if (!handoff || row.stopped || !this.current(row)) return
     const failures = (handoff.failures ?? 0) + 1
@@ -2420,7 +2430,7 @@ export class DelegationExecutor {
     const progress: ProgressPoll[] = []
     let next = 0
     const run = async () => {
-      while (next < queue.length) await this.pollBinding(queue[next++]!, progress)
+      while (next < queue.length && !this.isLifecycleStopping()) await this.pollBinding(queue[next++]!, progress)
     }
     const outcomes = await Promise.allSettled(Array.from({ length: Math.min(4, queue.length) }, run))
     // A later sibling may acknowledge the common submission or update the waiting report.
@@ -2438,6 +2448,7 @@ export class DelegationExecutor {
     if (row.handoff && (!row.handoff.superseded || disputedReviewInput(row))
       && this.current(row) && !row.stopped) {
       try { await this.recoverHandoff(name) } catch (error) {
+        if (this.isLifecycleStopping(error)) return
         if ((this.store.get(name)?.handoff?.retryAt ?? 0) <= Date.now()) this.failedHandoff(name, error)
       }
       return
@@ -2653,6 +2664,7 @@ export class DelegationExecutor {
         }
       }
     } catch (error) {
+      if (this.isLifecycleStopping(error)) return
       const latest = this.store.get(name)!
       if (superseded(latest)) return
       const message = String(error), ticket = this.current(latest)

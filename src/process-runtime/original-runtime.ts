@@ -41,7 +41,7 @@ import { hasOpenPull, pollSecondaryPulls, type PullContext } from '../sources/gi
 import * as feishu from '../sources/feishu.ts'
 import { delegationScanVersion, InboundDelegations, type DelegationLimit, type PreparationHost } from './delegation-ingress.ts'
 import { localLinks, localLinkText, reviewView } from './delegation-history.ts'
-import { DelegationExecutor } from './delegation-executor.ts'
+import { DelegationExecutor, isLifecycleStopError } from './delegation-executor.ts'
 import { CapabilitySchema, DelegationCatalogSchema, GithubDraftFileVerificationSchema, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type GithubDraftFileVerification, type Capability, type VerifiedArtifact } from './delegation-contract.ts'
 import { deliveredGithubFileTool, DeliveredGithubFileSchema } from './github-draft-file.ts'
 import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
@@ -176,6 +176,7 @@ export interface ProcessMaterialHost extends Omit<VerificationHost, 'instanceId'
 }
 
 export interface ProcessRuntimeOptions {
+  lifecycleStopping?: () => boolean
   routerOwnerActive?(): boolean;
   /** The owner reads the committed organization tree, separately from model-visible task data. */
   roleContextFor?(channel: ChannelProfile, role: RepoRole, available: ReadonlySet<string>): RoleContext | undefined
@@ -1352,6 +1353,7 @@ export class OriginalProcess {
       // The runtime replaces both arrays on catalog refresh and grant changes.
       // Keep the executor on the current verified catalog, including revocations.
       this.delegated = new DelegationExecutor({
+        lifecycleStopping: () => this.draining || !!this.closing || this.options.lifecycleStopping?.() === true,
         delegatedWork: scoped?.delegatedWork.bind(scoped),
         ...materials, verificationOutputs, materialContractRequired: !host.taskMaterials,
         supplyAction: host.supplyAction, missingMaterial: host.missingMaterial?.bind(host),
@@ -2022,8 +2024,9 @@ export class OriginalProcess {
       })
       this.readinessFacts = normalized
       return normalized
-    } catch {
+    } catch (error) {
       this.readinessFacts = []
+      if (isLifecycleStopError(error)) throw error
       return []
     } // Absent evidence never establishes access.
   }

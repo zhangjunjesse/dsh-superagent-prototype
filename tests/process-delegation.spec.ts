@@ -30,6 +30,7 @@ function configuration(id: string): ProcessRuntimeConfig {
 }
 type Context = { runtime: ProcessRuntime; call(name: string, args: unknown): Promise<any> }
 function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentWorker?: (request: ProcessRun, context: Context) => Promise<void>; beforeReview?: () => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean | (() => boolean); dropAck?: boolean; materials?: TaskMaterialProvider;
+  lifecycleStopping?: () => boolean
   acceptedReview?: (turn: NativeTurn, native: ReturnType<typeof controlledNative>) => Promise<void>
   onChildReview?: (turn: NativeTurn, native: ReturnType<typeof controlledNative>) => boolean | Promise<boolean>
   materialGrants?: ProcessHost['materialGrants']; blockedRouter?: (turn: NativeTurn) => Promise<void> } = {}) {
@@ -120,7 +121,9 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
       }
     }, { cancel: sessionId => { if (sessionId.startsWith('worker-')) { const sessionKey = `worker:${sessionId.slice('worker-'.length)}`; stops.push(sessionKey); waits.get(sessionKey)?.() } } })
     nativePorts[id] = native.native; nativeErrors[id] = native.errors; nativePolicies[id] = native.policies
-    const runtime = createProcessRuntime(configs[id], host, { native: native.native }); nodes[id] = runtime; runtimes.push(runtime); return runtime
+    const runtime = createProcessRuntime(configs[id], host, { native: native.native,
+      lifecycleStopping: id === 'parent' ? options.lifecycleStopping : undefined })
+    nodes[id] = runtime; runtimes.push(runtime); return runtime
   }
   open('child'); open('parent')
   const current = () => nodes.parent.state()
@@ -1341,6 +1344,94 @@ describe('single-hop SuperJarvis delegation', () => {
     const settled = await h.until(state => state.tickets[0]?.ended?.outcome === 'stopped')
     expect(settled.delegations.outgoing[0]?.snapshot?.executionStopped).toBe(true)
   }, 15000)
+
+  describe('outbound delegation during host shutdown', () => {
+    it.each(['local stop', 'early stop code', 'transport failure'])('handles an in-flight query with %s', async mode => {
+      let stopping = false
+      const h = pair({ holdWorker: true, lifecycleStopping: () => stopping })
+      const { parent, child } = h.nodes
+      await parent.chat({ id: 'poll', text: 'Read the bound child marker.' })
+      const before = await h.until(state => state.delegations.outgoing[0]?.accepted === true
+        && state.tickets[0]?.assignments.at(-1)?.report?.state === 'waiting')
+      const binding = before.delegations.outgoing[0]!
+      const report = before.tickets[0]!.assignments.at(-1)!.report
+      // The same message can also mean a real permission change. Only the code or the live owner can distinguish it.
+      const failure = new Error('工作已停止或权限已变化，请重新核对。')
+      if (mode === 'early stop code') Object.assign(failure, { code: 'LIFECYCLE_STOPPING' })
+      const started = Date.now()
+      const query = vi.spyOn(child, 'lifecycleDelegation').mockImplementationOnce(async () => {
+        stopping = mode === 'local stop'
+        throw failure
+      })
+      const tick = () => parent.gatewayRequest({ operation: 'events', conversationId: 'process:parent' })
+      await vi.waitFor(async () => {
+        await tick()
+        expect(query).toHaveBeenCalled()
+      }, { timeout: 4000 })
+      expect(query.mock.calls[0]![0].request).toMatchObject({ operation: 'query', delegationId: binding.request.delegationId })
+      const after = await parent.state({ readOnly: true })
+      const saved = after.delegations.outgoing[0]!, current = after.tickets[0]!.assignments.at(-1)!.report
+      if (mode === 'transport failure') {
+        expect(saved).toMatchObject({ error: String(failure), failures: 1 })
+        expect(saved.retryAt).toBeGreaterThanOrEqual(started + 1000)
+        expect(saved.retryAt).toBeLessThanOrEqual(Date.now() + 1000)
+        expect(current).toMatchObject({ state: 'blocked',
+          summary: 'Child connection or command outcome is unavailable. The fixed task will be queried again; no replacement task was created.' })
+        return
+      }
+      expect.soft(saved.error).toBeUndefined()
+      expect.soft(saved.failures).toBeUndefined()
+      expect.soft(saved.retryAt).toBeUndefined()
+      expect.soft(current).toEqual(report)
+      expect(saved).toEqual(binding)
+      stopping = true
+      const count = h.transport.length
+      await tick()
+      expect(h.transport).toHaveLength(count)
+      await parent.close()
+      expect(h.transport.slice(count).map(request => request.operation)).toEqual(['query', 'stop'])
+    })
+
+    it('does not turn a shutdown during pre-submit inspection into a lost grant', async () => {
+      const inspect = vi.fn(async () => [{ instanceId: 'child', lifecycle: 'running', tools: ['read'],
+        parent_repository: { state: 'missing', revision: 0 }, dual_checkout: 'unverified', ci_logs: 'unverified' }])
+      const h = pair({ holdQuery: true, inspect })
+      try {
+        await h.nodes.parent.chat({ id: 'inspect', text: 'Read the bound child marker.' })
+        const before = await h.until(() => h.waits.has('transport'))
+        const failure = Object.assign(new Error('Inspection interrupted'), { code: 'LIFECYCLE_STOPPING' })
+        inspect.mockClear().mockRejectedValue(failure)
+        h.waits.get('transport')!()
+        await h.nodes.parent.gatewayRequest({ operation: 'events', conversationId: 'process:parent' })
+        expect(inspect).toHaveBeenCalled()
+        const after = await h.nodes.parent.state({ readOnly: true })
+        expect(after.delegations.outgoing).toEqual(before.delegations.outgoing)
+        expect(after.tickets[0]!.assignments.at(-1)?.report).toEqual(before.tickets[0]!.assignments.at(-1)?.report)
+        expect(h.transport.map(request => request.operation)).toEqual(['query'])
+      } finally { h.waits.get('transport')?.() }
+    })
+
+    it('keeps the original result and pending handoff when stop interrupts verification', async () => {
+      const h = pair({ deferReview: true })
+      const { parent, child } = h.nodes
+      await parent.chat({ id: 'handoff', text: 'Read the bound child marker and finish.' })
+      const before = await h.until(state => !!state.delegations.outgoing[0]?.reviewId)
+      const { request, reviewId, snapshot } = before.delegations.outgoing[0]!
+      const failure = Object.assign(new Error('Interrupted query'), { code: 'LIFECYCLE_STOPPING' })
+      const query = vi.spyOn(child, 'lifecycleDelegation').mockRejectedValue(failure)
+      try {
+        await expect(parent['delegated'].prepareReview(request.parentTicketId, request.parentAssignmentId, reviewId!)).rejects.toBe(failure)
+        await parent.gatewayRequest({ operation: 'events', conversationId: 'process:parent' })
+        expect.soft(query).toHaveBeenCalledTimes(2)
+      } finally { query.mockRestore() }
+      const saved = (await parent.state({ readOnly: true })).delegations.outgoing[0]!
+      expect(saved.snapshot).toEqual(snapshot)
+      expect(saved.handoff).toMatchObject({ reviewId, stopping: true })
+      expect(saved.handoff!.error).toBeUndefined()
+      expect(saved.handoff!.failures).toBeUndefined()
+      expect(saved.handoff!.retryAt).toBeUndefined()
+    })
+  })
 
   it('keeps foreground conversation and state available while a child IPC query is pending', async () => {
     const h = pair({ holdQuery: true })

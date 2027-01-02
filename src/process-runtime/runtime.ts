@@ -28,7 +28,7 @@ export { HistoryQuerySchema, HistoryPageSchema } from './delegation-history.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { PREPARATION_WINDOW_MS, PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
 export { PROCESS_RUN_TIMEOUT_MS, PREPARATION_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS, MAX_PREPARATION_ATTEMPTS, preparationInvocation } from './delegation-preparation.ts'
-import type { DelegationBinding, DelegationExecutor } from './delegation-executor.ts'
+import { isLifecycleStopError, type DelegationBinding, type DelegationExecutor } from './delegation-executor.ts'
 import { WorkerToolSchema, WorkerSkillsSchema } from './worker-capabilities.ts'
 import { EngineConfigSchema, type EngineConfig } from './engine-config.ts'
 import type { TaskFiles } from './task-files.ts'
@@ -91,9 +91,24 @@ export {
 
 export type ProcessRole = 'jarvis' | 'router' | 'worker'
 export interface ProcessRuntimeOptions extends OriginalRuntimeOptions {
+  /** The parent can announce shutdown before it asks this process to close. */
+  lifecycleStopping?: () => boolean
   /** Open only the read side until the parent confirms the candidate release. */
   executionHeld?: boolean
 }
+
+// ProcessPeer forwards only the message of a thrown error. Carry this one
+// failure as a value on both delegation hops, never as a business snapshot.
+export function delegationRpcFailure(error: unknown) {
+  if (!(error instanceof Error) || !isLifecycleStopError(error)) throw error
+  return { code: error.code, error: error.message.slice(0, 1000) }
+}
+export function unwrapDelegationReply<T>(reply: T): T {
+  if (isLifecycleStopError(reply) && 'error' in reply && typeof reply.error === 'string')
+    throw Object.assign(new Error(reply.error), { code: reply.code })
+  return reply
+}
+
 export interface ProcessRuntimeConfig {
   instanceId: string; organizationName: string; brainName: string; stateDir: string; workspace: string
   model: { provider: string; model: string; reasoningEffort?: string }; workerTools: string[]; maxWorkers: number
@@ -422,6 +437,7 @@ export class ProcessRuntime {
     if (!options.roleContextFor) this.readRoleContext('standalone', 'none')
     Store.ensureDirectory(config.stateDir)
     this.original = new OriginalProcess(config, host, { ...options,
+      lifecycleStopping: () => this.stopping || this.options.lifecycleStopping?.() === true,
       routerOwnerActive: () => !this.stopping && !this.closed && !this.lostHost && !this.executionHeld &&
         !this.original?.capabilityDrain?.frozen && options.routerOwnerActive?.() !== false,
       roleContextFor: (channel, role, available) => this.readRoleContext(channel, role, available),
