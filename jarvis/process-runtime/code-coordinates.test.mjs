@@ -10,7 +10,8 @@ import test from 'node:test';
 import { DelegationRequestSchema } from '../../lib/process-runtime.js';
 import { CODE_COORDINATES_MAX_BYTES, CodeCoordinatesSchema, repositoryHandoffError } from '../../src/process-runtime/artifact-contract.ts';
 import { taskMaterialBundleForTarget } from '../../src/process-runtime/task-materials.ts';
-import { ensureBareHub, gitRun, RepoRegistry, SharedTaskStore, syncLocalRepo, WarmSlotPool } from '../workspace-hub/index.mjs';
+import { ensureBareHub, ExternalOperationLedger, gitRun, RepoRegistry, SharedTaskStore, syncLocalRepo, syncRemoteRepo,
+  WarmSlotPool } from '../workspace-hub/index.mjs';
 import { HostRepoBroker } from './host-repo-broker.mjs';
 import { WorkspaceAllocator, resolveTicketWorkspace } from './slot-workspace-mount.mjs';
 import { executeWorkerTool, leaseFile, workerShellAccess } from './worker-execution.mjs';
@@ -812,6 +813,527 @@ test('R6-P1-09/10 releasing a committed preview saves a return to base A and the
     const handoff = JSON.parse(store.db.prepare('SELECT coordinates FROM workspace_code_handoffs').get().coordinates);
     assert.deepEqual(handoff.codeCoordinates, next.codeCoordinates);
   } finally { await allocator.close(); store.close(); }
+});
+
+async function rebaseWorkspace(t, settings = {}) {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'sj-rebase-')));
+  const store = new SharedTaskStore({ dataRoot: join(root, 'hub'), tmutil: false });
+  const allocator = new WorkspaceAllocator({ store, maxSlots: 1 });
+  t.after(async () => {
+    try { await allocator.close(); }
+    finally { store.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+  const repo = { ...await source(root, store, 'system'), defaultBranch: 'main', ...settings };
+  const { repoId, alias, commitSha } = repo;
+  const request = { instanceId: 'dev', ticketId: 'T', assignmentId: 'A', workRef: 'JW-94',
+    ticketDir: join(root, 'dev'), repositories: [repo],
+    codeCoordinates: [{ repoId, alias, baseSha: commitSha, headSha: commitSha }] };
+  const observe = async (kind, expectedAfter, { reportedPull, ...overrides } = {}) => {
+    const ledger = new ExternalOperationLedger(store.db);
+    const { operationId } = ledger.prepareOperation({ kind, orgId: request.instanceId, workRef: request.workRef,
+      assignmentId: request.assignmentId, repoId, runId: 'run', executionEpoch: 1, authorityRevision: 1,
+      idempotencyKey: kind, targetRef: 'refs/heads/feature', expectedBefore: { headSha: null }, expectedAfter, ...overrides });
+    ledger.markSubmitted(operationId);
+    if (reportedPull) ledger.recordReportedPull(operationId, reportedPull);
+    ledger.clearSending(operationId);
+    const remote = reportedPull ? { snapshot: expectedAfter, evidence: { number: reportedPull } } : expectedAfter;
+    assert.equal((await ledger.reconcileOperation(operationId, () => remote)).state, 'observed');
+    return operationId;
+  };
+  return { repo, store, allocator, request, observe };
+}
+
+async function addFileCommit(dir, file) {
+  put(join(dir, file), file);
+  await git(dir, 'add', file);
+  await git(dir, ...author, 'commit', '-qm', file);
+  return git(dir, 'rev-parse', 'HEAD');
+}
+
+function assertRebasedPublication(store, request, baseSha, headSha) {
+  const { workRef, assignmentId } = request;
+  const row = store.db.prepare('SELECT coordinates FROM workspace_code_handoffs WHERE workRef=? AND assignmentId=?')
+    .get(workRef, assignmentId);
+  const [handoff] = delegatedVersions(JSON.parse(row.coordinates).codeCoordinates);
+  assert.equal(handoff.baseSha, baseSha);
+  assert.equal(handoff.headSha, headSha);
+  const revision = store.listRevisions(workRef).at(-1);
+  assert.equal(revision.baseSha, baseSha);
+  assert.equal(revision.taskBaseSha, baseSha);
+  assert.equal(revision.parentRevSha, baseSha);
+  assert.equal(revision.headSha, headSha);
+  assert.deepEqual(revision.changedFiles, ['feature.txt']);
+}
+
+test('PR #94 publishes the observed rebased PR base and excludes files added on main', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  await addFileCommit(checkout, 'feature.txt');
+  const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+  // The worker fetch does not refresh the host's cached main.
+  await git(checkout, 'fetch', repo.userLocalPath, 'main');
+  await git(checkout, ...author, 'rebase', 'FETCH_HEAD');
+  const headSha = await git(checkout, 'rev-parse', 'HEAD');
+  await observe('git_push', { base: 'refs/heads/main', baseSha, headSha });
+  await observe('gh_pr_create', { base: 'main', baseSha, headSha });
+  const staged = await allocator.stageTicketWorkspacePublication(request);
+  assert.equal(staged.codeCoordinates[0].baseSha, baseSha);
+  await allocator.commitTicketWorkspacePublication(staged);
+  await allocator.commitTicketWorkspacePublication(staged);
+  assert.equal(store.listRevisions(request.workRef).length, 1);
+  assertRebasedPublication(store, request, baseSha, headSha);
+});
+
+for (const registered of [false, true]) {
+  test('rebase uses the host-fetched main of a ' + (registered ? 'registered' : 'URL-scoped') + ' remote without operations', async t => {
+    const { repo, store, allocator, request } = await rebaseWorkspace(t, { registered, writable: true });
+    repo.remoteUrl = pathToFileURL(repo.userLocalPath).href;
+    const { repo: checkout } = await allocator.mountTicketSlots(request);
+    await addFileCommit(checkout, 'feature.txt');
+    const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+    if (registered) {
+      const key = createHash('sha256').update(JSON.stringify(repo.repoId)).digest('hex');
+      await git(repo.hubDir, 'fetch', repo.remoteUrl, '+refs/heads/*:refs/sj-upstream/' + key + '/*');
+    } else {
+      assert.equal((await syncRemoteRepo(repo.hubDir, repo.remoteUrl, { branch: 'main' })).headSha, baseSha);
+    }
+    await git(checkout, ...author, 'rebase', baseSha);
+    const headSha = await git(checkout, 'rev-parse', 'HEAD');
+    await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+    assertRebasedPublication(store, request, baseSha, headSha);
+  });
+}
+
+test('a similarly named local branch cannot replace a missing registered upstream ref', async t => {
+  const { repo, store, allocator, request } = await rebaseWorkspace(t, { registered: true, writable: true });
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const key = createHash('sha256').update(JSON.stringify(repo.repoId)).digest('hex');
+  const ref = 'refs/sj-upstream/' + key + '/main';
+  await addFileCommit(checkout, 'local-change.txt');
+  await git(checkout, 'branch', ref);
+  await addFileCommit(checkout, 'feature.txt');
+  const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assert.equal(result.codeCoordinates[0].baseSha, repo.commitSha);
+  assert.deepEqual(store.listRevisions(request.workRef)[0].changedFiles, ['feature.txt', 'local-change.txt']);
+});
+
+for (const reset of [false, true]) {
+  test('resuming a rebased preview ' + (reset ? 'at the original checkout' : 'with private edits'), async t => {
+    const { repo, store, allocator, request } = await rebaseWorkspace(t);
+    const { repo: checkout } = await allocator.mountTicketSlots(request);
+    await addFileCommit(checkout, 'feature.txt');
+    const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+    await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+    await git(checkout, ...author, 'rebase', baseSha);
+    const first = await allocator.stageTicketWorkspacePublication(request);
+    await allocator.commitTicketWorkspacePublication({ ...first, keepMounted: true });
+    if (reset) await git(checkout, 'reset', '--hard', repo.commitSha);
+    else put(join(checkout, 'feature.txt'), 'private edit');
+    await allocator.commitTicketWorkspacePublication({ ...first, keepMounted: false });
+    assertRebasedPublication(store, request, baseSha, first.codeCoordinates[0].headSha);
+
+    await allocator.remountTicketSlots({ ...request, codeCoordinates: first.codeCoordinates });
+    const next = await allocator.stageTicketWorkspacePublication(request);
+    await allocator.commitTicketWorkspacePublication(next);
+    const [coordinate] = next.codeCoordinates;
+    if (reset) {
+      assert.equal(coordinate.headSha, repo.commitSha);
+      assert.equal(coordinate.baseSha, repo.commitSha);
+      assert.equal(store.listRevisions(request.workRef).length, 1);
+    } else {
+      assert.equal(await git(repo.hubDir, 'show', coordinate.headSha + ':feature.txt'), 'private edit');
+      assertRebasedPublication(store, request, baseSha, coordinate.headSha);
+    }
+  });
+}
+
+test('rework rebase replaces the previous commit without changing the first published revision', async t => {
+  const { repo, store, allocator, request } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const firstHead = await addFileCommit(checkout, 'feature.txt');
+  const first = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assertRebasedPublication(store, request, repo.commitSha, firstHead);
+  const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+  const rework = { ...request, assignmentId: 'A2', codeCoordinates: first.codeCoordinates };
+  await allocator.mountTicketSlots(rework);
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), firstHead);
+  await git(checkout, ...author, 'rebase', baseSha);
+  const headSha = await git(checkout, 'rev-parse', 'HEAD');
+  await assert.rejects(git(checkout, 'merge-base', '--is-ancestor', firstHead, headSha), { code: 1 });
+  await allocator.commitTicketWorkspacePublication(await allocator.stageTicketWorkspacePublication(rework));
+  assertRebasedPublication(store, rework, baseSha, headSha);
+  assert.deepEqual(store.listRevisions(request.workRef).map(r => [r.taskBaseSha, r.headSha]),
+    [[repo.commitSha, firstHead], [baseSha, headSha]]);
+});
+
+test('merging main into a task excludes upstream files even when main advances again', async t => {
+  const { repo, store, allocator, request } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  await addFileCommit(checkout, 'feature.txt');
+  const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await addFileCommit(repo.userLocalPath, 'later.txt');
+  await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+  await git(checkout, ...author, 'merge', '--no-edit', baseSha);
+  const headSha = await git(checkout, 'rev-parse', 'HEAD');
+  await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assertRebasedPublication(store, request, baseSha, headSha);
+});
+
+test('an incremental revision and a corrected task base for the same diff survive staged publication and retry', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await git(repo.hubDir, 'fetch', repo.userLocalPath, 'main');
+  request.codeCoordinates[0].headSha = baseSha;
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const headSha = await addFileCommit(checkout, 'feature.txt');
+  const stage = async () => allocator.commitTicketWorkspacePublication({
+    ...await allocator.stageTicketWorkspacePublication(request), keepMounted: true,
+  });
+  const first = await stage();
+  assert.equal(first.codeCoordinates[0].baseSha, repo.commitSha);
+  const [incremental] = store.listRevisions(request.workRef);
+  assert.equal(incremental.baseSha, baseSha);
+  assert.equal(incremental.parentRevSha, baseSha);
+  assert.equal(incremental.taskBaseSha, repo.commitSha);
+  assert.deepEqual(incremental.changedFiles, ['feature.txt']);
+  await observe('gh_pr_edit', { base: 'main', baseSha, headSha });
+  await stage();
+  await stage();
+  assert.deepEqual(store.listRevisions(request.workRef).map(r => r.taskBaseSha), [repo.commitSha, baseSha]);
+  assertRebasedPublication(store, request, baseSha, headSha);
+});
+
+test('an exact push on the granted branch outranks newer operations for other heads and the local tip', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t, {
+    remoteGrant: { role: 'branch-write', baseBranch: 'refs/heads/stable' }, birthRepoGrant: 'branch-write',
+  });
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  await git(repo.userLocalPath, 'switch', '-c', 'stable');
+  const older = await addFileCommit(repo.userLocalPath, 'older.txt');
+  await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+  const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await git(checkout, 'fetch', repo.userLocalPath, 'stable');
+  await git(checkout, ...author, 'rebase', baseSha);
+  const headSha = await addFileCommit(checkout, 'feature.txt');
+  await observe('git_push', { base: 'refs/heads/stable', baseSha, headSha });
+  await observe('gh_pr_edit', { base: 'stable', baseSha: older, headSha: baseSha });
+  await observe('gh_pr_create', { base: 'main', baseSha: older, headSha });
+  await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assertRebasedPublication(store, request, baseSha, headSha);
+});
+
+test('the most recent valid observed base still applies after a follow-up local commit', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const older = await addFileCommit(repo.userLocalPath, 'older.txt');
+  const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await git(checkout, 'fetch', repo.userLocalPath, 'main');
+  await git(checkout, ...author, 'rebase', baseSha);
+  const pushed = await addFileCommit(checkout, 'feature.txt');
+  await observe('git_push', { base: 'main', baseSha: older, headSha: pushed });
+  await observe('gh_pr_edit', { base: 'main', baseSha, headSha: pushed });
+  put(join(checkout, 'feature.txt'), 'follow-up');
+  await git(checkout, ...author, 'commit', '-qam', 'follow-up');
+  const headSha = await git(checkout, 'rev-parse', 'HEAD');
+  await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assertRebasedPublication(store, request, baseSha, headSha);
+});
+
+test('the last exact PR edit can restore the original base despite an earlier create and a newer cached main', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const newer = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+  await git(checkout, ...author, 'rebase', newer);
+  const headSha = await addFileCommit(checkout, 'feature.txt');
+  await observe('gh_pr_create', { base: 'main', baseSha: newer, headSha });
+  await observe('gh_pr_edit', { base: 'refs/heads/main', baseSha: repo.commitSha, headSha });
+  const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assert.equal(result.codeCoordinates[0].baseSha, repo.commitSha);
+  assert.deepEqual(store.listRevisions(request.workRef)[0].changedFiles, ['feature.txt', 'other.txt']);
+});
+
+for (const scope of ['same head', 'same PR with a new head']) {
+  test('a follow-up commit respects a PR edit resetting the base for the ' + scope, async t => {
+    const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+    const { repo: checkout } = await allocator.mountTicketSlots(request);
+    const baseSha = await addFileCommit(checkout, 'first.txt');
+    const headSha = await addFileCommit(checkout, 'feature.txt');
+    const sameHead = scope === 'same head';
+    if (sameHead) await observe('git_push', { base: 'main', baseSha, headSha });
+    else await observe('gh_pr_create', { base: 'main', baseSha, headSha, number: 94 });
+    const edited = sameHead ? headSha : await addFileCommit(checkout, 'second.txt');
+    await observe('gh_pr_edit', { base: 'main', baseSha: repo.commitSha, headSha: edited, prNumber: 94 });
+    const final = await addFileCommit(checkout, 'last.txt');
+    const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+    assert.equal(result.codeCoordinates[0].baseSha, repo.commitSha);
+    const [revision] = store.listRevisions(request.workRef);
+    assert.equal(revision.headSha, final);
+    assert.equal(revision.taskBaseSha, repo.commitSha);
+    assert.deepEqual(revision.changedFiles, ['feature.txt', 'first.txt', 'last.txt', ...(sameHead ? [] : ['second.txt'])]);
+  });
+}
+
+for (const scenario of ['normal', 'numbered+push', 'evidence+push', 'push after edit']) {
+  test('PR #94 links a base reset across prior pushes and edits (' + scenario + ')', async t => {
+    const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+    const { repo: checkout } = await allocator.mountTicketSlots(request);
+    const baseSha = await addFileCommit(checkout, 'first.txt');
+    const headSha = await addFileCommit(checkout, 'feature.txt');
+    const ref = 'refs/heads/feature';
+    if (scenario.endsWith('+push')) await observe('git_push', { base: 'main', baseSha, headSha, ref });
+    const numbered = scenario === 'numbered+push';
+    const created = await observe('gh_pr_create', { base: 'main', baseSha, headSha, head: 'feature', applied: true,
+      ...(numbered && { number: 94 }) }, { targetRef: 'feature', reportedPull: 94 });
+    const row = store.db.prepare('SELECT expectedAfterJson, resultJson FROM external_operations WHERE operationId=?').get(created);
+    assert.equal(JSON.parse(row.expectedAfterJson).number, numbered ? 94 : undefined);
+    assert.equal(JSON.parse(row.resultJson).evidence.number, 94);
+
+    const edited = await addFileCommit(checkout, 'second.txt');
+    const resetByPush = scenario === 'push after edit';
+    await observe('gh_pr_edit', { base: 'main', baseSha: resetByPush ? baseSha : repo.commitSha,
+      headSha: edited, headRef: 'feature', number: scenario === 'evidence+push' ? '94' : 94, applied: true }, { targetRef: '94' });
+    if (resetByPush) await observe('git_push', { base: 'main', baseSha: repo.commitSha, headSha: edited, ref });
+    const final = await addFileCommit(checkout, 'last.txt');
+    const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+    assert.equal(result.codeCoordinates[0].baseSha, repo.commitSha);
+    const [revision] = store.listRevisions(request.workRef);
+    assert.equal(revision.headSha, final);
+    assert.equal(revision.taskBaseSha, repo.commitSha);
+    assert.deepEqual(revision.changedFiles, ['feature.txt', 'first.txt', 'last.txt', 'second.txt']);
+  });
+}
+
+for (const merged of [false, true]) {
+  test('a PR #94 base reset ' + (merged ? 'preserves a PR-less push on a merged sibling' : 'supersedes a PR-less push on an earlier ancestor'), async t => {
+    const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+    const { repo: checkout } = await allocator.mountTicketSlots(request);
+    const baseSha = await addFileCommit(checkout, 'first.txt');
+    const pushed = await addFileCommit(checkout, 'prior.txt');
+    await observe('git_push', { base: 'main', baseSha, headSha: pushed });
+    if (merged) await git(checkout, 'reset', '--hard', baseSha);
+    const headSha = await addFileCommit(checkout, 'feature.txt');
+    await observe('gh_pr_create', { base: 'main', baseSha, headSha, head: 'feature', applied: true },
+      { targetRef: 'feature', reportedPull: 94 });
+    const edited = await addFileCommit(checkout, 'second.txt');
+    await observe('gh_pr_edit', { base: 'main', baseSha: repo.commitSha, headSha: edited, number: 94 });
+    if (merged) await git(checkout, ...author, 'merge', '--no-edit', pushed);
+    const final = await addFileCommit(checkout, 'last.txt');
+    const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+    const expectedBase = merged ? baseSha : repo.commitSha;
+    const [revision] = store.listRevisions(request.workRef);
+    assert.deepEqual(revision.changedFiles,
+      ['feature.txt', ...(merged ? [] : ['first.txt']), 'last.txt', 'prior.txt', 'second.txt']);
+    assert.equal(result.codeCoordinates[0].baseSha, expectedBase);
+    assert.equal(revision.headSha, final);
+    assert.equal(revision.baseSha, expectedBase);
+    assert.equal(revision.taskBaseSha, expectedBase);
+  });
+}
+
+test('a follow-up commit ignores a push on a diverged head even if its base is shared', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const baseSha = await addFileCommit(checkout, 'first.txt');
+  const headSha = await addFileCommit(checkout, 'discarded.txt');
+  await observe('git_push', { base: 'main', baseSha, headSha });
+  await git(checkout, 'reset', '--hard', baseSha);
+  await addFileCommit(checkout, 'feature.txt');
+  const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assert.equal(result.codeCoordinates[0].baseSha, repo.commitSha);
+  assert.deepEqual(store.listRevisions(request.workRef)[0].changedFiles, ['feature.txt', 'first.txt']);
+});
+
+for (const fresher of ['upstream', 'push']) {
+  test('the newer ' + fresher + ' base wins when the push was for another head', async t => {
+    const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+    const { repo: checkout } = await allocator.mountTicketSlots(request);
+    const older = await addFileCommit(repo.userLocalPath, 'older.txt');
+    if (fresher === 'push') await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+    const newer = await addFileCommit(repo.userLocalPath, 'other.txt');
+    if (fresher === 'upstream') await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+    else await git(checkout, 'fetch', repo.userLocalPath, 'main');
+    await git(checkout, ...author, 'rebase', newer);
+    const pushed = await addFileCommit(checkout, 'feature.txt');
+    await observe('git_push', { base: 'main', baseSha: fresher === 'push' ? newer : older, headSha: pushed });
+    put(join(checkout, 'feature.txt'), 'second edit');
+    await git(checkout, ...author, 'commit', '-qam', 'follow up');
+    const headSha = await git(checkout, 'rev-parse', 'HEAD');
+    await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+    assertRebasedPublication(store, request, newer, headSha);
+  });
+}
+
+test('a missing operation base branch cannot authorize a newer base', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const baseSha = await addFileCommit(checkout, 'first.txt');
+  const headSha = await addFileCommit(checkout, 'feature.txt');
+  await observe('gh_pr_create', { baseSha, headSha });
+  const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assert.equal(result.codeCoordinates[0].baseSha, repo.commitSha);
+  assert.deepEqual(store.listRevisions(request.workRef)[0].changedFiles, ['feature.txt', 'first.txt']);
+});
+
+test('republishing an unchanged head corrects its task base and preserves the mounted identity across retries', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const baseSha = await addFileCommit(repo.userLocalPath, 'other.txt');
+  const headSha = await addFileCommit(repo.userLocalPath, 'feature.txt');
+  await git(repo.hubDir, 'fetch', repo.userLocalPath, 'main');
+  const treeSha = await git(repo.hubDir, 'rev-parse', headSha + '^{tree}');
+  request.codeCoordinates[0] = { ...request.codeCoordinates[0], headSha, treeSha, prNumber: 94, branch: 'feature' };
+  const prepared = await allocator.prepareTicketWorkspace(request);
+  assert.deepEqual(Object.keys(prepared).sort(), ['managed', 'repositories', 'taskBranchBindings', 'taskBranches', 'workRef']);
+  await observe('gh_pr_create', { base: 'main', baseSha, headSha });
+  const first = await allocator.stageTicketWorkspacePublication(request);
+  assert.equal(first.codeCoordinates[0].baseSha, baseSha);
+  assert.equal(first.codeCoordinates[0].prNumber, undefined);
+  await allocator.commitTicketWorkspacePublication({ ...first, keepMounted: true });
+  assertRebasedPublication(store, request, baseSha, headSha);
+  const expected = [{ repoId: repo.repoId, baseSha: repo.commitSha, headSha }];
+  assert.deepEqual(allocator.mountedCoordinates(request), expected);
+  for (const key of ['ticketDir', 'ticketId', 'assignmentId', 'instanceId'])
+    assert.equal(allocator.mountedCoordinates({ ...request, [key]: 'other' }), undefined);
+  allocator.mountedCoordinates(request)[0].baseSha = baseSha;
+  assert.deepEqual(allocator.mountedCoordinates(request), expected);
+  await allocator.commitTicketWorkspacePublication(await allocator.stageTicketWorkspacePublication(request));
+  assert.equal(allocator.mountedCoordinates(request), undefined);
+  assert.equal(store.listRevisions(request.workRef).length, 1);
+});
+
+async function resetRebasedPreview({ repo, store, allocator, request }, headSha, existing) {
+  await git(repo.hubDir, 'fetch', repo.userLocalPath, 'main');
+  if (existing) await store.publishRevision({ workRef: request.workRef, repoKey: repo.projectKey,
+    kind: 'git-tree', baseSha: repo.commitSha, headSha });
+  request.codeCoordinates[0].headSha = headSha;
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  await git(repo.userLocalPath, 'reset', '--hard', repo.commitSha);
+  const newer = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await syncLocalRepo(repo.hubDir, repo.userLocalPath);
+  await git(checkout, ...author, 'rebase', newer);
+  const staged = await allocator.stageTicketWorkspacePublication(request);
+  assert.equal(staged.codeCoordinates[0].baseSha, newer);
+  await allocator.commitTicketWorkspacePublication({ ...staged, keepMounted: true });
+  await git(checkout, 'reset', '--hard', headSha);
+  await allocator.commitTicketWorkspacePublication({ ...staged, keepMounted: false });
+  return { ...request, codeCoordinates: staged.codeCoordinates };
+}
+
+for (const existing of [true, false]) {
+  test('restoring a feature head after a rebased preview recovers the diff from ' + (existing ? 'history' : 'upstream'), async t => {
+    const workspace = await rebaseWorkspace(t);
+    const { repo, store, allocator, request } = workspace;
+    const headSha = await addFileCommit(repo.userLocalPath, 'feature.txt');
+    const resume = await resetRebasedPreview(workspace, headSha, existing);
+    if (existing) await git(repo.hubDir, 'update-ref', '-d', 'refs/sj-local/main');
+    await allocator.remountTicketSlots(resume);
+    const restored = await allocator.stageTicketWorkspacePublication(request);
+    assert.equal(restored.codeCoordinates[0].headSha, headSha);
+    assert.equal(restored.codeCoordinates[0].baseSha, repo.commitSha);
+    await allocator.commitTicketWorkspacePublication(restored);
+    const rows = store.listRevisions(request.workRef);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.filter(r => r.headSha === headSha).map(r => [r.taskBaseSha, r.changedFiles]),
+      [[repo.commitSha, ['feature.txt']]]);
+  });
+}
+
+test('restoring a feature head honors an exact PR edit over history and upstream, including on retry', async t => {
+  const workspace = await rebaseWorkspace(t);
+  const { repo, store, allocator, request, observe } = workspace;
+  const baseSha = await addFileCommit(repo.userLocalPath, 'previous.txt');
+  const headSha = await addFileCommit(repo.userLocalPath, 'feature.txt');
+  const resume = await resetRebasedPreview(workspace, headSha, true);
+  await allocator.remountTicketSlots(resume);
+  await observe('gh_pr_edit', { base: 'main', baseSha, headSha });
+  const restored = await allocator.stageTicketWorkspacePublication(request);
+  assert.equal(restored.codeCoordinates[0].baseSha, baseSha);
+  await allocator.commitTicketWorkspacePublication({ ...restored, keepMounted: true });
+  assertRebasedPublication(store, request, baseSha, headSha);
+  await allocator.commitTicketWorkspacePublication(await allocator.stageTicketWorkspacePublication(request));
+  assertRebasedPublication(store, request, baseSha, headSha);
+  const rows = store.listRevisions(request.workRef);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.filter(r => r.headSha === headSha).map(r => r.taskBaseSha), [repo.commitSha, baseSha]);
+});
+
+test('a follow-up on the restored checkout keeps its recovered task base after a mounted publication', async t => {
+  const workspace = await rebaseWorkspace(t);
+  const { repo, store, allocator, request, observe } = workspace;
+  const headSha = await addFileCommit(repo.userLocalPath, 'feature.txt');
+  const resume = await resetRebasedPreview(workspace, headSha, true);
+  const { repo: checkout } = await allocator.remountTicketSlots(resume);
+  await observe('gh_pr_edit', { base: 'main', baseSha: repo.commitSha, headSha, number: 94 });
+  const first = await allocator.stageTicketWorkspacePublication(resume);
+  assert.equal(first.codeCoordinates[0].baseSha, repo.commitSha);
+  await allocator.commitTicketWorkspacePublication({ ...first, keepMounted: true });
+
+  const next = await addFileCommit(checkout, 'followup.txt');
+  await observe('git_push', { base: 'main', baseSha: repo.commitSha, headSha: next });
+  const second = await allocator.stageTicketWorkspacePublication(resume);
+  assert.equal(second.codeCoordinates[0].baseSha, repo.commitSha);
+  assert.equal(second.codeCoordinates[0].headSha, next);
+  await allocator.commitTicketWorkspacePublication(second);
+  const revision = store.listRevisions(request.workRef).at(-1);
+  assert.equal(revision.taskBaseSha, repo.commitSha);
+  assert.equal(revision.parentRevSha, headSha);
+  assert.deepEqual(revision.changedFiles, ['followup.txt']);
+});
+
+test('rebasing a restored checkout without history follows the new main instead of the old preview', async t => {
+  const workspace = await rebaseWorkspace(t);
+  const { repo, store, allocator, observe } = workspace;
+  const restored = await addFileCommit(repo.userLocalPath, 'restored.txt');
+  const resume = await resetRebasedPreview(workspace, restored, false);
+  await git(repo.hubDir, 'update-ref', '-d', 'refs/sj-local/main');
+  const { repo: checkout } = await allocator.remountTicketSlots(resume);
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), restored);
+  assert.equal(await allocator.resolveMountedBaseSha({ ...resume, repoId: repo.repoId, headSha: restored }), null);
+
+  const original = await addFileCommit(checkout, 'feature.txt');
+  await git(repo.userLocalPath, 'reset', '--hard', restored);
+  const baseSha = await addFileCommit(repo.userLocalPath, 'new-main.txt');
+  await git(checkout, 'fetch', repo.userLocalPath, 'main');
+  await git(checkout, ...author, 'rebase', 'FETCH_HEAD');
+  const headSha = await git(checkout, 'rev-parse', 'HEAD');
+  assert.notEqual(headSha, original);
+  await observe('git_push', { base: 'main', baseSha, headSha });
+  const staged = await allocator.stageTicketWorkspacePublication(resume);
+  assert.equal(staged.codeCoordinates[0].baseSha, baseSha);
+  await allocator.commitTicketWorkspacePublication(staged);
+  assertRebasedPublication(store, resume, baseSha, headSha);
+});
+
+test('wrong branch, different assignment, divergent base and head itself cannot advance the handoff base', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const intermediate = await addFileCommit(checkout, 'first.txt');
+  const headSha = await addFileCommit(checkout, 'feature.txt');
+  const divergent = await addFileCommit(repo.userLocalPath, 'other.txt');
+  await git(repo.hubDir, 'fetch', repo.userLocalPath, 'main');
+  await observe('git_push', { base: 'release', baseSha: intermediate, headSha });
+  await observe('gh_pr_edit', { base: 'main', baseSha: intermediate, headSha }, { assignmentId: 'other' });
+  await observe('gh_pr_create', { base: 'main', baseSha: divergent, headSha });
+  await observe('gh_pr_edit', { base: 'main', baseSha: headSha, headSha }, { idempotencyKey: 'same-head' });
+  const result = await allocator.releaseTicketWorkspace({ ...request, outcome: 'completed' });
+  assert.equal(result.codeCoordinates[0].baseSha, repo.commitSha);
+  const [revision] = store.listRevisions(request.workRef);
+  assert.equal(revision.taskBaseSha, repo.commitSha);
+  assert.deepEqual(revision.changedFiles, ['feature.txt', 'first.txt']);
+});
+
+test('a reset outside the original history fails publication even with an observed ancestor of the new head', async t => {
+  const { repo, store, allocator, request, observe } = await rebaseWorkspace(t);
+  const { repo: checkout } = await allocator.mountTicketSlots(request);
+  const unrelated = await git(checkout, ...author, 'commit-tree', 'HEAD^{tree}', '-m', 'independent root');
+  await git(checkout, 'reset', '--hard', unrelated);
+  const headSha = await addFileCommit(checkout, 'feature.txt');
+  await observe('git_push', { base: 'main', baseSha: unrelated, headSha });
+  await assert.rejects(allocator.stageTicketWorkspacePublication(request), /merge-base --is-ancestor/);
+  assert.deepEqual(store.listRevisions(request.workRef), []);
+  assert.equal(store.db.prepare('SELECT 1 FROM workspace_code_handoffs').get(), undefined);
+  assert.equal(store.db.prepare('SELECT 1 FROM candidate_publication').get(), undefined);
 });
 
 test('R6-P1-09 only a matching head and explicit matching tree can carry prior PR metadata forward', async t => {

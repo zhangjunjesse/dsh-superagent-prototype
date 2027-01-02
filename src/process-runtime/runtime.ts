@@ -3,8 +3,8 @@ import { buildRoleContext, roleGuidance, type ChannelProfile, type RepoRole } fr
 export { buildRoleContext, fixedRoleInstructions } from './role-guidance.ts'
 import { Prompts } from '../app/prompts.ts'
 import { loadVersionedSkills, selectedRoleSkills } from '../app/skill-files.ts'
-export { canonicalRoleSkill, loadVersionedSkills } from '../app/skill-files.ts'
-export { routerInboxOwns } from '../app/sessions.ts'
+export { canonicalRoleSkill, loadVersionedSkills, SOURCE_SKILL_NAMESPACE } from '../app/skill-files.ts'
+export { routerInboxOwns, ROUTER_PRESET, WORKER_PRESET } from '../app/sessions.ts'
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -929,7 +929,7 @@ export class ProcessRuntime {
     const store = held ? held.store : this.store, ledger = held ? held.ledger : this.ledger
     const health = { ...(!held && this.original.runtime.health), ...this.board.all }
     const delayed = !held && this.pump.delayedStopCount
-    if (delayed) health['worker-stop'] = { state: 'error', detail: `${delayed} 条撤单回执待核实，已暂停相关工单的新命令，正在重试。` }
+    if (delayed) health['worker-stop'] = { state: 'error', detail: `${delayed} 条取消请求还没确认结果，已暂停相关工单的新命令，正在重试。` }
     const tickets = held ? held.tickets(false) : this.store.tickets.list()
     const execution = held?.execution ?? this.executionSettings()
     // A verification owner can only be root, with no upstream delegator.

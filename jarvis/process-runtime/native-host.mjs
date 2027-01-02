@@ -17,6 +17,8 @@ import { readOriginalAdoption } from './original-adoption.mjs';
 
 const deliveries = new WeakMap();
 const promptWorkspaces = new WeakMap();
+const workspaceChanged = '仓库或权限已变化，请重新核对本次改动。';
+const runbookDenied = '项目、仓库或发布权限已经变化，请重新核对操作手册。';
 const routerActivityIntervalMs = 5_000;
 
 const staticReviewDenied = '质量审核部仅执行只读静态差异审查，禁止克隆仓库、构建或运行测试套件与浏览器；需动态验证的场景请写入 verification/quality.json 的 dynamicCases 交由独立测试部执行。';
@@ -50,20 +52,67 @@ export function registerPromptWorkspace(manager) {
   return () => owners.delete(manager);
 }
 
+/** Pin the workspace runtime, store and allocators before the request first yields. */
+function capturePromptOwner(host) {
+  const instanceId = host?.config?.instanceId;
+  const manager = host?.ctx && instanceId
+    ? [...(promptWorkspaces.get(host.ctx) ?? [])].find(owner =>
+        owner.instances.get(instanceId)?.native === host && !owner.closing)
+    : undefined;
+  const runtime = manager?.workspaceRuntime, allocator = manager?.workspaceAllocator;
+  return { manager: manager ?? null, runtime, hub: runtime?.workspaceHub ?? allocator?.store,
+    allocator, hostAllocator: host?.workspaceAllocator };
+}
+
 // Only the host's active link pins and original grants identify repositories.
 // A writable local slot, a branch name or a skill never proves remote access.
-async function promptWorkspace(host, { ticketId, ticketDir }, workRef, signal) {
+async function promptWorkspace(host, input, workRef, signal, entryOwner, preparedResult) {
+  const { ticketId, ticketDir } = input;
   const { instanceId } = host.config;
-  const manager = [...(promptWorkspaces.get(host.ctx) ?? [])].find(owner =>
-    owner.instances.get(instanceId)?.native === host && !owner.closing);
-  const hub = manager?.workspaceRuntime?.workspaceHub ?? manager?.workspaceAllocator?.store;
-  if (!hub?.db || !ticketId || !ticketDir) return {};
+  const { manager, runtime: entryRuntime, hub: entryHub, allocator: entryAllocator, hostAllocator } =
+    entryOwner ?? capturePromptOwner(host);
+  const rejectChange = () => {
+    if (workRef) throw new Error(workspaceChanged);
+    return { workspace: { repoScopes: [] }, verify: () => { throw new Error(runbookDenied); } };
+  };
+  if (!manager) {
+    if (entryOwner && capturePromptOwner(host).manager !== null) return rejectChange();
+    return { workspace: {} };
+  }
+  // Only checkout preparation may open the original runtime's hub and allocator.
+  const lazyHub = !!workRef && entryHub === undefined && manager.workspaceRuntime === entryRuntime &&
+    !!entryRuntime?.workspaceHub;
+  const hub = lazyHub ? entryRuntime.workspaceHub : entryHub;
+  const lazyInit = !!workRef && entryAllocator === undefined &&
+    typeof hostAllocator?.isMountedWorkspaceActive !== 'function' &&
+    typeof manager.workspaceAllocator?.isMountedWorkspaceActive === 'function' &&
+    !!manager.workspaceRuntime?.workspaceHub &&
+    manager.workspaceAllocator.store === manager.workspaceRuntime.workspaceHub;
+  const allocator = lazyInit ? manager.workspaceAllocator : entryAllocator;
+  // A standalone host can own the checkout directly. A manager proxy cannot
+  // vouch for a different allocator's result, even on the same hub.
+  const owner = typeof allocator?.isMountedWorkspaceActive === 'function' ? allocator : hostAllocator;
+  const preparedInput = workRef && (lazyInit || preparedResult !== undefined)
+    ? { ...input, instanceId, workRef } : undefined;
+  const detached = () => !promptWorkspaces.get(host.ctx)?.has(manager);
+  // A detached manager can register again behind its successor.
+  const managerChanged = () => manager.closing || manager.instances.get(instanceId)?.native !== host ||
+    manager.topologyTransitions?.has(instanceId) || capturePromptOwner(host).manager !== manager;
+  const allocatorChanged = () => manager.workspaceAllocator !== allocator || host.workspaceAllocator !== hostAllocator;
+  const ownerChanged = () => detached() || managerChanged() || allocatorChanged() ||
+    manager.workspaceRuntime !== entryRuntime || (manager.workspaceRuntime?.workspaceHub ?? allocator?.store) !== hub ||
+    (preparedInput && (typeof owner?.ownsPreparedWorkspace !== 'function' ||
+      !owner.ownsPreparedWorkspace(preparedResult, preparedInput)));
+  if (ownerChanged()) return rejectChange();
+  if (!hub?.db || !ticketId || !ticketDir) return { workspace: {}, verify: () => {
+    if (ownerChanged()) throw new Error(workRef ? workspaceChanged : runbookDenied);
+  } };
   const { restrictRemoteGrant } = await import('../workspace-hub/shared-task-store.mjs');
+  if (ownerChanged()) return rejectChange();
   const read = () => {
     signal?.throwIfAborted();
     host.active();
-    if (manager.closing || manager.instances.get(instanceId)?.native !== host || manager.topologyTransitions?.has(instanceId))
-      throw new Error('组织已变化，请重新核对项目。');
+    if (managerChanged()) throw new Error(workRef ? '组织已变化，请重新核对项目。' : runbookDenied);
     const registry = hub.repositories?.registryFor(instanceId) ?? manager.workspaceRuntime?.repoRegistry ?? hub.repoRegistry ??
       manager.workspaceAllocator?.broker?.registry;
     if (!registry) return [];
@@ -97,7 +146,7 @@ async function promptWorkspace(host, { ticketId, ticketDir }, workRef, signal) {
       const repoRole = grant.role === 'release-merge' && grant.allowedActions.some(a => a === 'gh_pr_merge' || a === 'prod_deploy') ? 'release-merge'
         : writable ? 'branch-write' : 'read-verify';
       selected.push({ scope: { projectId: repo.projectId, repoId: repo.repoId, repoRole },
-        leaseId: pin.leaseId, fence: pin.fence, headSha: pin.initialSha });
+        leaseId: pin.leaseId, fence: pin.fence, headSha: pin.initialSha, workRef: pin.workRef });
     }
     return selected;
   };
@@ -107,22 +156,66 @@ async function promptWorkspace(host, { ticketId, ticketDir }, workRef, signal) {
   const common = repoScopes[0]?.projectId;
   const workspace = common && repoScopes.every(scope => scope.projectId === common)
     ? { projectId: common, repoScopes } : { repoScopes };
-  if (!workRef || mounted.length !== 1) return workspace;
+  const mount = { ticketDir, instanceId, ticketId, assignmentId: input.assignmentId };
+  const changed = () => ownerChanged() || nativeHash(read()) !== nativeHash(mounted);
+  if (!workRef) {
+    // Runbook selection has no caller-supplied work reference. The live
+    // assignment must still own the work identified by all database links.
+    const activeWorkRef = mounted.length && mounted.every(item => item.workRef === mounted[0].workRef)
+      ? mounted[0].workRef : undefined;
+    const invalid = () => changed() ||
+      (mounted.length && typeof owner?.isMountedWorkspaceActive === 'function' &&
+        (!input.assignmentId || !activeWorkRef || !owner.isMountedWorkspaceActive({ ...mount, workRef: activeWorkRef })));
+    const verify = () => {
+      if (invalid()) throw new Error(runbookDenied);
+    };
+    return { workspace: invalid() ? { repoScopes: [] } : workspace, verify };
+  }
+  // Revocation precedes removal of the database links. Check both the live
+  // mount and the original lease fences and grants after each async read.
+  const verify = () => {
+    if (changed() || (!preparedInput && typeof owner?.isMountedWorkspaceActive === 'function' &&
+        !owner.isMountedWorkspaceActive({ ...mount, workRef })))
+      throw new Error(workspaceChanged);
+  };
+  const prepared = { workspace, verify };
+  if (mounted.length !== 1) return prepared;
   const [{ scope: { projectId, repoId }, headSha }] = mounted;
-  const revision = hub.listRevisions(workRef).findLast(row => row.kind === 'git-tree' && row.repoKey === repoId &&
+  // A head can have multiple task bases. The manager owns the live pin;
+  // only standalone hosts without that API can use request coordinates.
+  const valid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+  let resolvedBaseSha;
+  if (typeof allocator?.resolveMountedBaseSha === 'function') {
+    resolvedBaseSha = await allocator.resolveMountedBaseSha({ ...mount, repoId, headSha });
+    verify();
+    if (resolvedBaseSha === null) return prepared;
+  } else {
+    const coords = typeof allocator?.mountedCoordinates === 'function'
+      ? allocator.mountedCoordinates(mount)
+      : Array.isArray(input.codeCoordinates) ? input.codeCoordinates : undefined;
+    const repoCoord = coords?.find(c => c.repoId === repoId);
+    if (repoCoord) {
+      if (repoCoord.headSha && repoCoord.headSha !== headSha || !valid(repoCoord.baseSha)) return prepared;
+      resolvedBaseSha = repoCoord.baseSha;
+    }
+  }
+  const revisions = hub.listRevisions(workRef).filter(row => row.kind === 'git-tree' && row.repoKey === repoId &&
     row.headSha === headSha && row.sourceBinding?.projectId === projectId && row.sourceBinding.repoId === repoId);
-  if (!revision) return workspace;
+  const revision = resolvedBaseSha === undefined
+    ? revisions.at(-1)
+    : revisions.findLast(row => (row.taskBaseSha ?? row.baseSha) === resolvedBaseSha);
+  if (!revision) return prepared;
   // A later hand-off can describe just the last commit. Recompute the full
   // comparison in the host's bare repository, including both sides of renames.
   const baseSha = revision.taskBaseSha ?? revision.baseSha;
-  const valid = value => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
-  if (!valid(headSha) || !valid(baseSha) || basename(repoId) !== repoId) return workspace;
+  if (!valid(headSha) || !valid(baseSha) || basename(repoId) !== repoId) return prepared;
   const { gitRun } = await import('../workspace-hub/bare-hub.mjs');
   const changedFiles = (await gitRun(join(hub.dataRoot, 'repos', repoId + '.git'),
     ['diff', '--name-only', '--no-renames', '-z', baseSha, headSha, '--'], { signal })).split('\0').filter(Boolean);
-  if (nativeHash(read()) !== nativeHash(mounted)) throw new Error('仓库或权限已变化，请重新核对本次改动。');
-  return { ...workspace, projectRevision: { kind: 'git-tree', sourceBinding: { projectId, repoId }, headSha,
-    baseSha, taskBaseSha: baseSha, changedFiles, changedFileCount: changedFiles.length } };
+  verify();
+  workspace.projectRevision = { kind: 'git-tree', sourceBinding: { projectId, repoId }, headSha,
+    baseSha, taskBaseSha: baseSha, changedFiles, changedFileCount: changedFiles.length };
+  return prepared;
 }
 
 // Always include a parent of each possible starting directory. Git only
@@ -229,9 +322,11 @@ async function checkedInstructions(boundary, binding, instanceId, source, claime
 }
 const nativeOwners = new WeakMap();
 const lifecycleGuards = new WeakMap();
-const preparedAssembly = Symbol('dsh-superagent-native-assembly');
+const { WORKER_PRESET, ROUTER_PRESET, SOURCE_SKILL_NAMESPACE: namespace } = original;
+const skillPrefix = namespace + '-';
+const preparedAssembly = Symbol(namespace + '-native-assembly');
 const byName = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-const skillKey = name => name.replace(/^dsh-superagent-/, '');
+const skillKey = name => name.startsWith(skillPrefix) ? name.slice(skillPrefix.length) : name;
 // Translate only installed role identifiers. A workspace path remains a path,
 // and cannot confer a built-in role by sharing the card's filename.
 const roleAliases = new Map([
@@ -246,10 +341,16 @@ export function canonicalWorkerSkill(name) {
 }
 const skillAllowed = (policy, name) => !policy.reserved.has(name) || policy.skills.some(skill => skill.name === name);
 
-// Saved cards already include their effective user edits. The package still
-// owns their reference directories. Neither a selected external name nor an
-// identically named workspace file can opt a different project into a card.
-export async function sessionSkills(host, policy) {
+/**
+ * Select the session's saved cards and their packaged reference directories.
+ * Neither an external name nor a workspace file can opt a different project
+ * into a card. Pass the live runbook check only to the local caller.
+ * @param {NativeHost | null} host Owner of the workspace for a project runbook.
+ * @param {object} policy Original session policy.
+ * @param {(verify: () => void) => void} [onVerify] Receives the synchronous check for the caller's return boundary.
+ * @param {ReturnType<typeof capturePromptOwner>} [entryOwner] Workspace owner captured before requesting the policy.
+ */
+export async function sessionSkills(host, policy, onVerify, entryOwner) {
   const context = policy.skillContext;
   const requirements = policy.role === 'worker' && policy.selectedSkills?.some(name => canonicalWorkerSkill(name) === 'sj-requirements');
   const catalog = context || requirements ? original.loadVersionedSkills() : new Map();
@@ -260,13 +361,19 @@ export async function sessionSkills(host, policy) {
     if (catalog.get('sj-requirements')?.kind !== 'role') throw new Error('找不到需求分析手册，请检查安装文件。');
     selected.add('sj-requirements');
   }
+  let verifyRunbook;
   if (context?.runbook) {
-    const { repoScopes } = await promptWorkspace(host, { ticketId: policy.ticketId, ticketDir: policy.cwd });
+    const { workspace: { repoScopes }, verify } = await promptWorkspace(host, {
+      ticketId: policy.ticketId, ticketDir: policy.cwd, assignmentId: policy.assignmentId,
+    }, undefined, undefined, entryOwner);
+    verify?.();
     const [scope] = repoScopes ?? [];
-    if (policy.role !== 'worker' || context.repoRole !== 'release-merge' || catalog.get(context.runbook)?.kind !== 'runbook' ||
+    if (!policy.assignmentId || policy.role !== 'worker' || context.repoRole !== 'release-merge' ||
+        catalog.get(context.runbook)?.kind !== 'runbook' ||
         repoScopes?.length !== 1 || scope.repoRole !== 'release-merge' ||
         scope.projectId !== context.projectId || scope.repoId !== context.repoId)
-      throw new Error('项目、仓库或发布权限已经变化，请重新核对操作手册。');
+      throw new Error(runbookDenied);
+    verifyRunbook = verify;
     selected.add(context.runbook);
   }
   const seen = new Map();
@@ -282,9 +389,11 @@ export async function sessionSkills(host, policy) {
   }
   const reserved = new Set();
   for (const name of [...catalog.keys(), ...seen.keys(), ...[...roleAliases.keys()].filter(key => catalog.has(canonicalWorkerSkill(key)))]) {
-    reserved.add(name); reserved.add('dsh-superagent-' + name);
+    reserved.add(name); reserved.add(skillPrefix + name);
   }
   const selectedSkills = [...new Set(policy.selectedSkills ?? [])].filter(name => !reserved.has(name)).sort();
+  verifyRunbook?.();
+  if (verifyRunbook && typeof onVerify === 'function') onVerify(verifyRunbook);
   return { skills: [...seen.values()].sort(byName), selectedSkills, reserved };
 }
 
@@ -461,7 +570,7 @@ function verifyRouterDelivery(policy, input) {
 const activityFingerprint = work => nativeHash(work.map(item => [item.kind, item.id]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 const acknowledgedContext = (message, rows) => rows.some(row => row.state === 'acknowledged' && row.hash === nativeHash(row.input) &&
   typeof row.input.mode === 'object' && typeof row.input.mode?.inject === 'string' && original.messageId(row.input.requestId) === message.id &&
-  message.role === 'user' && message.source?.kind === 'dsh-superagent' && message.source.form === 'notice' &&
+  message.role === 'user' && message.source?.kind === namespace && message.source.form === 'notice' &&
   message.source.summary === row.input.mode.inject && Object.keys(message.source).length === 3 &&
   message.content?.length === 1 && message.content[0].type === 'text' && message.content[0].text === row.input.text);
 
@@ -630,7 +739,7 @@ export class NativeHost {
       this.disposers.push(ctx.on('agent-preset/selected', (sessionId, preset) => {
         const record = this.journal.session(sessionId) ?? this.trusted.get(sessionId), agent = ctx.agents.get(sessionId);
         if (!record || record.parent || !agent) return;
-        const ours = record.role === 'worker' ? 'dsh-superagent-worker' : 'dsh-superagent-router';
+        const ours = record.role === 'worker' ? WORKER_PRESET : ROUTER_PRESET;
         if (preset !== ours) return ctx.agentPresets.select(agent, ours).catch(() => {});
       }));
     }
@@ -672,7 +781,7 @@ export class NativeHost {
     // admission journal existed. Accept only their exact pre-adoption evidence.
     if (this.trusted.get(binding.id)?.role !== 'orchestrator' || !Number.isFinite(this.adoptedAt)
       || typeof message.id !== 'string' || !message.id.startsWith(original.messageId('notice:'))
-      || message.role !== 'user' || message.source?.kind !== 'dsh-superagent' || message.source.form !== 'notice'
+      || message.role !== 'user' || message.source?.kind !== namespace || message.source.form !== 'notice'
       || typeof message.source.summary !== 'string' || Object.keys(message.source).length !== 3
       || message.content?.length !== 1 || message.content[0].type !== 'text' || typeof message.content[0].text !== 'string'
       || rows.some(row => original.messageId(row.input.requestId) === message.id)) return false;
@@ -802,6 +911,7 @@ export class NativeHost {
     return this.wire.call(method, input, signal, workspaceOperation ? 900_000 : undefined);
   }
   async policy(sessionId, bind = false, queueRequestId) {
+    const entryOwner = capturePromptOwner(this);
     const policy = await this.owner('policy', { sessionId, bind, ...(queueRequestId && { queueRequestId }) });
     if (!policy || policy.sessionId !== sessionId || !['orchestrator', 'worker'].includes(policy.role) || !isAbsolute(policy.cwd || '') || !isAbsolute(policy.skillDirectory || '') ||
       typeof policy.prompt !== 'string' || !Number.isSafeInteger(policy.promptRevision) || policy.promptRevision < 0 ||
@@ -820,7 +930,9 @@ export class NativeHost {
     if (policy.routerStopCandidate !== undefined &&
         (policy.routerStopCandidate !== true || policy.role !== 'orchestrator' || policy.routerRequestSeq === undefined))
       throw new Error('Invalid original Session policy');
-    const prepared = { ...policy, tools: tools.sort(byName), ...await sessionSkills(this, policy),
+    let verifySkills;
+    const prepared = { ...policy, tools: tools.sort(byName),
+      ...await sessionSkills(this, policy, fn => { verifySkills = fn; }, entryOwner),
       environment: workspaceGitEnvironment({ ...this.workspaceRoots, cwd: policy.cwd }, decodeEnvironment(policy.environment)) };
     // The compatibility callback carries a Router invocation token in the
     // assignment slot. It is not a Worker assignment or delivery authority.
@@ -828,6 +940,7 @@ export class NativeHost {
       if (policy.assignmentId !== 'router-request:' + policy.routerRequestSeq) throw new Error('分派请求编号不一致。');
       delete prepared.assignmentId;
     }
+    verifySkills?.();
     return prepared;
   }
   binding(id) {
@@ -881,7 +994,7 @@ export class NativeHost {
     if (persisted?.header?.cwd && !samePath(persisted.header.cwd, input.cwd)) throw new Error('Persisted native Session has a different workspace');
     if (policy.role === 'worker') workerBoundary(this.config.workspace, realpathSync.native(policy.cwd));
     this.journal.bind({ id: input.sessionId, role: input.role, cwd: realpathSync.native(input.cwd) });
-    const preset = input.role === 'worker' ? 'dsh-superagent-worker' : 'dsh-superagent-router';
+    const preset = input.role === 'worker' ? WORKER_PRESET : ROUTER_PRESET;
     // Use the same workspace placement and Session controller as original
     // Sessions.ensure. Direct agents.create omits the durable workspace account
     // and controller-owned model selection used by DSH's ordinary Session UI.
@@ -1081,9 +1194,9 @@ export class NativeHost {
       return { ...result, messages: admitted };
     }, { prepend: true }));
     if (!descendant) {
-      binding.disposers.push(scope.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false,
+      binding.disposers.push(scope.systemPrompt.section({ name: namespace + '-policy', order: 9999, interpolate: false,
         text: context => (context[preparedAssembly]?.policy ?? binding.policy).prompt }));
-      binding.disposers.push(scope.systemPrompt.section({ name: 'dsh-superagent-assigned-skills', order: 9998, interpolate: false,
+      binding.disposers.push(scope.systemPrompt.section({ name: namespace + '-assigned-skills', order: 9998, interpolate: false,
         text: context => (context[preparedAssembly]?.surface ?? binding.surface)?.skillText ?? '' }));
     }
     binding.disposers.push(scope.on('system-prompt/assemble', async (_assembly, context, next) => {
@@ -1114,7 +1227,7 @@ export class NativeHost {
       return { ...assembly,
         // A registered complete section would restore the pre-waterfall text.
         // Enforce the same sole-section semantics after asynchronous sampling.
-        sections: !descendant && policy.complete ? [{ name: 'dsh-superagent-policy',
+        sections: !descendant && policy.complete ? [{ name: namespace + '-policy',
           text: policy.prompt, interpolate: false }] : assembly.sections,
         tools: assembly.tools.filter(tool => allowed.has(tool.name)).sort(byName).map(tool => binding.role === 'orchestrator' && tool.name === 'job_output'
           ? { ...tool, description: tool.description + ' Inspect with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Completion arrives automatically. End the turn instead of polling.' }
@@ -1130,7 +1243,7 @@ export class NativeHost {
     try {
       const presets = this.ctx.get('agentPresets'), projections = this.ctx.get('sessionProjections');
       const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session) : projections?.stateOf?.(agent.session, 'agentPreset');
-      return (selected ?? agent.session.header.agentPreset) === 'dsh-superagent-router';
+      return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET;
     } catch { return false; }
   }
   async authorizeRequest(binding, signal) {
@@ -1873,11 +1986,16 @@ export class NativeHost {
     if (this.managementOnly) throw new Error('Management-only instance cannot start native Sessions or execute work');
     if (method === 'prepareTicketWorkspace') {
       this.capabilityAdmission(); signal.throwIfAborted();
-      return this.trackExecution(async () => {
+      const entryOwner = capturePromptOwner(this);
+      const { result, prompt } = await this.trackExecution(async () => {
         const result = await this.workspaceAllocator?.prepareTicketWorkspace(input, signal);
-        if (!result?.managed || !result.workRef) return result ?? { managed: false };
-        return { ...result, ...await promptWorkspace(this, input, result.workRef, signal) };
+        if (!result?.managed || !result.workRef) return { result: result ?? { managed: false } };
+        return { result, prompt: await promptWorkspace(this, input, result.workRef, signal, entryOwner, result) };
       });
+      // Execution tracking also yields. Keep the final check synchronous
+      // with returning the response, and keep the verifier local to the host.
+      prompt?.verify?.();
+      return prompt ? { ...result, ...prompt.workspace } : result;
     }
     if (method === 'releaseTicketWorkspace') {
       return this.trackExecution(() => this.workspaceAllocator?.releaseTicketWorkspace(input, signal) ?? { managed: false });

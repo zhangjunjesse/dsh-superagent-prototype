@@ -234,13 +234,17 @@ export async function syncLocalRepo(hubDir, userLocalPath, { branch, includeDirt
   })
 }
 
+export function remoteRefKey(hubDir, remoteUrl) {
+  const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(remoteUrl) ? new URL(remoteUrl).href
+    : /^[^/\\]+:/.test(remoteUrl) ? remoteUrl : resolve(hubDir, remoteUrl)
+  return createHash('sha256').update(url).digest('hex')
+}
+
 export async function syncRemoteRepo(hubDir, remoteUrl, { branch, timeoutMs = 30_000 } = {}) {
   if (!remoteUrl || remoteUrl.startsWith('-')) throw new Error('请提供 Git 仓库地址。')
   // Keep origin's branches and default HEAD together, but never reuse
   // legacy unscoped refs or a different local checkout on network failure.
-  const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(remoteUrl) ? new URL(remoteUrl).href
-    : /^[^/\\]+:/.test(remoteUrl) ? remoteUrl : resolve(hubDir, remoteUrl)
-  const key = createHash('sha256').update(url).digest('hex')
+  const key = remoteRefKey(hubDir, remoteUrl)
   const heads = 'refs/sj-upstream/' + key + '/'
   const defaultHead = 'refs/sj-default/' + key + '/HEAD'
   // Standalone preflight can still pass a full ref from an older work scope.
