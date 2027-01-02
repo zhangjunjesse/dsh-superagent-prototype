@@ -1,6 +1,6 @@
 import { OperationChanges, fenceWorkerStop } from './operation-changes.mjs';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
-import { createProcessRuntime, ProcessInitializationError } from '../../lib/process-runtime.js';
+import { createProcessRuntime, delegationRpcFailure, ProcessInitializationError, unwrapDelegationReply } from '../../lib/process-runtime.js';
 import { openArtifactLease } from './artifact-batch.mjs';
 import { NativeTransport } from './native-transport.mjs';
 import { requestDraftAuthorization } from './github-draft.mjs';
@@ -42,7 +42,8 @@ function policyChannel() {
   process.once('disconnect', close);
   reader.unref();
   return (method, input) => {
-    if (closing || stopping || failed || !process.connected) throw new Error('工作已停止，无法核实权限。');
+    if (closing || stopping) throw Object.assign(new Error('工作已停止，无法核实权限。'), { code: 'LIFECYCLE_STOPPING' });
+    if (failed || !process.connected) throw new Error('工作已停止，无法核实权限。');
     const request = JSON.stringify({ seq: ++seq, method, input });
     if (request.length > 8 * 1024 * 1024) throw new Error('核对资料的请求过大。');
     Atomics.store(ready, 0, 0);
@@ -56,7 +57,7 @@ function policyChannel() {
     }
     if (reply.error) {
       const err = new Error(reply.error);
-      if (reply.code === 'MATERIAL_DENIED' || reply.code === 'TICKET_STOP_FENCED') err.code = reply.code;
+      if (['MATERIAL_DENIED', 'TICKET_STOP_FENCED', 'LIFECYCLE_STOPPING'].includes(reply.code)) err.code = reply.code;
       throw err;
     }
     return reply.value;
@@ -170,6 +171,7 @@ const requireRuntime = (readOnly = false) => {
   if (!runtime || closing) throw new Error('SuperJarvis instance is not ready');
   return readOnly ? runtime : lifecycleRuntime();
 };
+const receiveDelegation = input => requireRuntime().delegation(input).catch(delegationRpcFailure);
 // NativeTransport's legacy state callback discards its input. Preserve the
 // framed reply for large snapshots and use Runtime.state's strict schema on both paths.
 class RuntimeTransport extends NativeTransport {
@@ -236,7 +238,8 @@ async function initialize(config, managementOnly = false) {
         preparationReceipt: input => peer.call('session.preparationReceipt', input, 15000),
         // Lifecycle cleanup must remain available after ordinary native
         // admission is revoked, including a management-only recovery owner.
-        delegate: input => managementOnly || closing ? peer.call('delegation.send', input) : native.wire.call('delegate', input),
+        delegate: input => (managementOnly || closing ? peer.call('delegation.send', input) : native.wire.call('delegate', input))
+          .then(unwrapDelegationReply),
         historyIndex: async (input, remainingMs) => {
           try { return await peer.call('delegation.historyIndex', input, remainingMs); }
           catch (error) {
@@ -245,8 +248,8 @@ async function initialize(config, managementOnly = false) {
             throw error;
           }
         },
-        delegationCatalog: () => peer.call('delegation.catalog', {}, 15000),
-        inspectDelegation: () => peer.call('delegation.inspect', { githubSourceVersion: 1 }, 3000),
+        delegationCatalog: () => peer.call('delegation.catalog', {}, 15000).then(unwrapDelegationReply),
+        inspectDelegation: () => peer.call('delegation.inspect', { githubSourceVersion: 1 }, 3000).then(unwrapDelegationReply),
         // Material facts are issued by the parent host adapter. An absent
         // adapter returns undefined and the business runtime fails closed.
         ...(operationProtocol === 2 && {
@@ -288,13 +291,14 @@ async function initialize(config, managementOnly = false) {
         ...(pullProtocol === 1 && { authorizePull: request => peer.call('artifact.permit', request, 15000) }),
         readArtifact: input => peer.call('artifact.transfer', input, 30000),
       }, { native, managementOnly, executionHeld, adoption, capabilityHold, delegationLimits,
+        lifecycleStopping: () => stopping || closing,
         startup: managementOnly ? undefined : async update => {
           await peer.call('runtime.startup', update, 30000);
           if (update.stage === 'finalizing' && update.status === 'complete') startupReady = true;
         },
         restart: () => { void peer.call('runtime.restart').catch(error => { process.stderr.write(`Organization restart request failed: ${error.message}\n`); }); } });
       native.managementHandler = management;
-      native.delegationHandler = input => requireRuntime().delegation(input);
+      native.delegationHandler = receiveDelegation;
       native.stateHandler = input => requireRuntime(input?.readOnly === true).state(input);
       await runtime.ready;
       if (closing) throw new Error('Startup cancelled before readiness');
@@ -347,7 +351,7 @@ const peer = new ProcessPeer(process, {
   progress: input => requireRuntime().progress(input),
   state: input => requireRuntime(input?.readOnly === true).state(input),
   tool: input => requireRuntime().tool(input),
-  delegation: input => requireRuntime().delegation(input),
+  delegation: receiveDelegation,
   'delegation.historyIndex': input => requireRuntime().delegationHistoryIndex(input),
   'modelVerification.scope': input => requireRuntime().modelVerificationScope(input),
   'taskMaterials.permitScope': ({ round, receiver, parent }) => {
@@ -391,8 +395,8 @@ const peer = new ProcessPeer(process, {
   // Fence settlement even during startup or while the parent is still draining
   // other owners. Only close() decides whether this instance suspends or stops.
   'lifecycle.stopping'() { stopping = true; },
-  'lifecycle.delegation': input => lifecycleRuntime().lifecycleDelegation(input),
-  'lifecycle.fenceMissing': input => lifecycleRuntime().fenceMissingDelegation(input),
+  'lifecycle.delegation': input => lifecycleRuntime().lifecycleDelegation(input).catch(delegationRpcFailure),
+  'lifecycle.fenceMissing': input => lifecycleRuntime().fenceMissingDelegation(input).catch(delegationRpcFailure),
   'lifecycle.drain': input => lifecycleRuntime().drainDelegations(input),
   'artifact.checkPull': input => requireRuntime().authorizePull(input),
   'artifact.authorizeBatch': input => requireRuntime().authorizeArtifactBatch(input),
