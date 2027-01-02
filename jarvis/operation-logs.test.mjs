@@ -1371,6 +1371,22 @@ test('all Token groupings, ordering, stage, thresholds and existing filters are 
   assert.ok(ui.usageRequests().every(r => r.method === 'GET' && !r.query.has('mode') && !r.query.has('before')));
 });
 
+test('Token rejects nonnumeric paste before a number field silently drops the invalid characters', async t => {
+  const ui = await openUsage(t);
+  await ui.enterUsage();
+  const input = ui.id('logs-usage-min-tokens');
+  await ui.changeUsage(() => { ui.input(input.id, '22'); ui.submit('logs-usage-filters'); });
+  const count = ui.usageRequests().length;
+  const paste = new ui.w.InputEvent('beforeinput', { inputType: 'insertFromPaste', data: 'abc23', cancelable: true });
+  input.dispatchEvent(paste);
+  assert.equal(paste.defaultPrevented, true);
+  assert.equal(ui.id('logs-usage-validation').hidden, false);
+  assert.equal(input.value, '22');
+  assert.equal(ui.usageRequests().length, count);
+  await ui.changeUsage(() => { ui.input(input.id, '23'); ui.submit('logs-usage-filters'); });
+  assert.equal(ui.id('logs-usage-validation').hidden, true);
+});
+
 test('Token totals and breakdowns come only from the server, with six explicit statuses and proportional bars', async t => {
   const hostile = '<img src=x onerror="window.unsafe=true">';
   const unknown = { totalTokens: 999999, inputTokens: 999999 };
@@ -1420,7 +1436,7 @@ test('each Token group opens only its own requests and returns to its previous t
   await ui.changeUsage(() => ui.d.querySelector('[data-min-tokens="10000"]').click());
   await ui.changeUsage(() => ui.input('logs-usage-sort', 'recent'));
   const scopes = {
-    work: { workRef: 'sample-3' },
+    work: { workRef: 'sample-3', workOrganizationId: 'sample-owner' },
     session: { organization: 'sample', historyId: 'sample/history', sessionId: 'sample session' },
     stage: { stage: 'worker' },
     step: { organization: 'sample', historyId: 'sample/history', sessionId: 'sample session', turn: '0', step: '2' },
@@ -1703,6 +1719,76 @@ test('Token work requests keep all executing departments or only the selected ch
   }
 });
 
+test('Token back restores the entire summary query after a request-only search and allocation change', async t => {
+  const ui = await openUsage(t);
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-stage', 'worker'));
+  await ui.changeUsage(() => ui.input('logs-role', 'worker'));
+  await ui.changeUsage(() => ui.input('logs-level', 'info'));
+  await ui.changeUsage(() => { ui.input('logs-query', 'original'); ui.submit('logs-filters'); });
+  const original = await ui.changeUsage(() => ui.d.querySelector('[data-min-tokens="10000"]').click());
+  await ui.changeUsage(() => ui.usageRows()[0].click());
+  for (const [id, value] of [['logs-usage-allocation', 'shared'], ['logs-usage-sort', 'recent'],
+    ['logs-level', 'warn'], ['logs-role', 'router'], ['logs-usage-stage', 'router']]) {
+    await ui.changeUsage(() => ui.input(id, value));
+  }
+  await ui.changeUsage(() => { ui.input('logs-query', 'request'); ui.submit('logs-filters'); });
+  ui.input('logs-query', 'still typing');
+  assert.deepEqual(await ui.changeUsage(() => ui.id('logs-usage-back').click()), original);
+  assert.equal(ui.id('logs-query').value, 'original');
+  assert.equal(ui.id('logs-role').value, 'worker');
+  assert.equal(ui.id('logs-level').value, 'info');
+  assert.equal(ui.id('logs-usage-allocation').value, '');
+  assert.equal(ui.id('logs-usage-sort').value, 'tokens_desc');
+  await ui.tick();
+  assert.deepEqual(Object.fromEntries(ui.usageRequests().at(-1).query), original);
+});
+
+test('Token work drilldown opens a secondary shared request and rechecks its exact membership before export', async t => {
+  const { logs, ui, rows, ready } = await openRecordedUsage(t, 'sample-a');
+  const binding = { organizationId: 'sample-a', organizationName: '示例部门 a', role: 'worker',
+    sessionId: 'shared', historyId: 'shared-history', refs: { workRef: 'primary', relatedWorkRefs: ['sample-work'] } };
+  assert.ok(logs.sessionEvent(binding, { seq: 0, type: 'assistant/message', time: 1700000000001, data: {
+    turn: 0, step: 0, usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+    message: { source: { kind: 'model', provider: 'fixture', model: 'model' } },
+  } }, false).inserted);
+  ui.input('logs-usage-min-tokens', '4700'); ui.submit('logs-usage-filters');
+  await until(ready);
+  assert.equal(rows().length, 1);
+  assert.match(rows()[0].textContent, /已核实 4,700 Token/);
+  rows()[0].click(); await until(ready);
+  assert.match(ui.id('logs-usage-summary').textContent, /已核实 4,720 Token.*含 1 次多单共用请求/);
+  rows().at(-1).click();
+  await until(() => !ui.id('logs-detail-retry').hidden || !ui.id('logs-export').disabled);
+  assert.equal(ui.id('logs-export').disabled, false, ui.id('logs-detail-status').textContent);
+  ui.id('logs-export').click(); await until(() => ui.blobs.length === 1);
+  const exported = JSON.parse(await ui.blobs[0].text());
+  assert.equal(exported.traceId, 'work:sample-a:primary');
+  assert.equal(exported.modelUsage.usage.totalTokens, 20);
+  logs.store.linkTurn('shared', 0, { relatedWorkRefs: ['other'] }, exported.traceId, binding.historyId);
+  ui.id('logs-export').click(); await until(() => !ui.id('logs-detail-retry').hidden || ui.blobs.length > 1);
+  assert.equal(ui.blobs.length, 1);
+  assertExportBlocked(ui);
+});
+
+test('Token groups show the work owner, session history, duplicates and the scope of allocation totals', async t => {
+  const { logs, ui, rows, ready } = await openRecordedUsage(t);
+  const binding = { organizationId: 'sample-a', organizationName: '示例部门 a', role: 'worker',
+    sessionId: 'sample-session', historyId: 'another-history', refs: { workRef: 'sample-work' } };
+  const data = { turn: 0, step: 0, usage: { inputTokens: 2, outputTokens: 0, totalTokens: 2 },
+    message: { source: { kind: 'model', provider: 'fixture', model: 'model', replayState: { response: { responseId: 'repeat' } } } } };
+  for (const seq of [0, 1]) assert.ok(logs.sessionEvent(binding,
+    { seq, type: 'assistant/message', time: 1700000000001 + seq, data }, false).inserted);
+  ui.input('logs-usage-min-tokens', '2000'); ui.submit('logs-usage-filters'); await until(ready);
+  assert.match(rows()[0].textContent, /所属组织.*示例部门 a/);
+  assert.match(ui.id('logs-usage-summary').textContent, /按请求去重.*未按高耗阈值筛选/);
+  ui.d.querySelector('[data-min-tokens=""]').click(); await until(ready);
+  ui.input('logs-usage-group-by', 'session'); await until(ready);
+  assert.equal(rows().length, 3);
+  assert.match(rows().at(-1).textContent, /历史.*another-history/);
+  assert.match(rows().at(-1).textContent, /计入 1 次.*重复 1 次/);
+});
+
 test('Token work drilldown rejects relinked requests on open and export', async t => {
   for (const [hash, nextTrace] of [['#logs', 'work:other:sample-work'],
     ['#logs?trace=ticket%3Asample-b%3Asample-task', 'work:sample-a:other-work']]) {
@@ -1723,6 +1809,28 @@ test('Token work drilldown rejects relinked requests on open and export', async 
       assertExportBlocked(ui);
     }
   }
+});
+
+test('Token navigation preserves the selected sidebar work, pause and threshold but accepts another explicit trace', async t => {
+  const { ui, rows, ready } = await openRecordedUsage(t);
+  const requests = () => ui.requests.filter(r => r.path === '/api/logs/usage');
+  const selected = 'work:sample-a:sample-work';
+  ui.d.querySelector(`[data-pick-trace="${selected}"]`).click(); await until(ready);
+  ui.input('logs-usage-min-tokens', '2000'); ui.submit('logs-usage-filters'); await until(ready);
+  const before = requests().length;
+  await ui.go(''); await ui.go('#logs'); await until(ready);
+  assert.equal(requests().length, before + 1);
+  assert.equal(requests().at(-1).query.get('trace'), selected);
+  assert.equal(requests().at(-1).query.get('minTokens'), '2000');
+  ui.id('logs-toggle-refresh').click();
+  await ui.go(''); await ui.go('#logs'); await until(ready);
+  assert.equal(requests().length, before + 1);
+  assert.equal(rows().length, 1);
+  await ui.go(''); await ui.go('#logs?trace=work%3Asample-b%3Asample-work'); await until(ready);
+  assert.equal(requests().at(-1).query.get('trace'), 'work:sample-b:sample-work');
+  assert.equal(rows().length, 0);
+  ui.id('logs-clear-trace').click(); await until(ready);
+  assert.equal(requests().at(-1).query.has('trace'), false);
 });
 
 test('Token work drilldown intersects the active ticket trace with the work in the real store', async t => {

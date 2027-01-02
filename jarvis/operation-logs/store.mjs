@@ -176,7 +176,7 @@ export function parseQuery(parameters) {
 const usageGroups = ['request','session','work','ticket','stage','step'];
 const stageNames = { jarvis:'日常对话', router:'任务分派', worker:'任务执行', compaction:'上下文压缩' };
 const allocationKinds=['exclusive','shared','unattributed','unverified'];
-const usageFilters = ['organization','role','level','q','trace','sessionId','historyId','workRef','ticketId','allocation'];
+const usageFilters = ['organization','role','level','q','trace','sessionId','historyId','workRef','workOrganizationId','ticketId','allocation'];
 const usageParameters = new Set([...usageFilters,'groupBy','sort','stage','minTokens','turn','step','limit','cursor']);
 
 function validCursorKey(value,kind) {
@@ -217,6 +217,7 @@ export function parseUsageQuery(parameters) {
     limit: integer('limit',50) };
   for (const name of usageFilters) query[name] = input.get(name);
   if (!usageGroups.includes(query.groupBy) || !['tokens_desc','recent'].includes(query.sort) ||
+      query.workOrganizationId && (!query.workRef || query.workOrganizationId.includes(':')) ||
       query.allocation && !allocationKinds.includes(query.allocation) ||
       query.stage && !Object.hasOwn(stageNames,query.stage) ||
       query.level && !['debug','info','warn','error'].includes(query.level))
@@ -2140,7 +2141,13 @@ function usageSelection(query, values, pending) {
   }
   const workEntries = (condition,index='')=>`SELECT w.entry_id FROM usage_groups a ${index} CROSS JOIN usage_members w ON w.group_id=a.id
     WHERE a.kind='work' AND ${condition}`;
-  if (query.workRef) {
+  if (query.workOrganizationId) {
+    // A ticket or turn trace can cover identically named works. Match the
+    // owner and reference on the same membership, not the executing org.
+    const key = keyOf(query.workOrganizationId,query.workRef);
+    add(`f.entry_id IN (${workEntries('a.key=?')})`,key);
+    if (query.groupBy==='work') add('g.key=?',key);
+  } else if (query.workRef) {
     add(`f.entry_id IN (${workEntries("json_extract(a.key,'$[1]')=?",'INDEXED BY usage_work_ref')})`,query.workRef);
     if (query.groupBy==='work') add("json_extract(g.key,'$[1]')=?",query.workRef);
   }
@@ -2444,6 +2451,17 @@ class UsageIndex {
       durationMs:this.duration(row.history_id,row.turn,row.step),
     };
     return entry;
+  }
+  workTraces(id) {
+    // The archive has one primary trace, but a model call can serve multiple
+    // works. Never use stale memberships while attribution is being rebuilt.
+    this.requestWorks ??= this.db.prepare(`SELECT g.key FROM usage_members m
+      JOIN usage_groups g ON g.id=m.group_id WHERE m.entry_id=? AND g.kind='work'
+      AND NOT EXISTS (SELECT 1 FROM usage_dirty d WHERE d.entry_id=m.entry_id) ORDER BY g.key`);
+    return this.requestWorks.all(id).map(({key})=>{
+      const [owner,ref]=JSON.parse(key);
+      return `work:${owner}:${ref}`;
+    });
   }
   allocationSummary(query,pending,items) {
     // Count physical requests once across all work memberships, including
@@ -4940,6 +4958,7 @@ export class LogStore {
     row.corrupt = detail === corruptDetail;
     row.ignored = row.event === 'core/disposition/snapshot' && receipt?.outcome === 'ignored' && receipt.reason === 'targetEnded';
     return { ...this.projectAttribution(this.usageIndex.summary(item(displayedEntry(row, evidence?.closures)))), detail,
+      ...(requests.has(row.event) ? { usageWorkTraces: this.usageIndex.workTraces(id) } : {}),
       ...(related ? { relatedTraces: [...related] } : {}) };
   }
   close() { this.db.close(); }

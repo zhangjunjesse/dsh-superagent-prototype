@@ -478,8 +478,8 @@
     switch (groupBy.value) {
       case 'work': {
         if (!validUsageId(workRef) || !validUsageId(workOrganizationId) || workOrganizationId.includes(':')) return;
-        // The server intersects an active trace with workRef. Otherwise qualify the work by its owner.
-        if (filters.trace) return { workRef };
+        // Keep an active ticket or turn filter and narrow it to this work's owner.
+        if (filters.trace) return { workRef, workOrganizationId };
         const trace = `work:${workOrganizationId}:${workRef}`;
         if (validUsageId(trace)) return { workRef, trace };
         return;
@@ -515,7 +515,16 @@
     if (groupBy.value === 'stage' && labels.stage) title = labels.stage;
     if (groupBy.value === 'work' && title === '任务 ' + item.workRef) title = labels.work;
     if (groupBy.value === 'ticket' && title === '工单 ' + item.ticketId) title = labels.ticket;
-    const context = [labels.work, labels.ticket, labels.session, step].filter(label => label && label !== title).join(' · ');
+    const details = [labels.work, labels.ticket, labels.session, step];
+    if (groupBy.value === 'work' && validUsageId(item.workOrganizationId)) {
+      const owner = [...byId('logs-organization-filter').options].find(option => option.value === item.workOrganizationId);
+      details.unshift('所属组织 ' + (owner?.textContent || item.workOrganizationId));
+    }
+    if (groupBy.value === 'session' && validUsageId(item.historyId)) {
+      const history = item.historyId;
+      details.push('历史 ' + (/^[0-9a-f]{64}$/.test(history) ? history.slice(0, 12) : history));
+    }
+    const context = details.filter(label => label && label !== title).join(' · ');
     return { title, context };
   }
   function summaryRow(summary) {
@@ -532,6 +541,10 @@
     if (notes.length) row.append(node('span', 'logs-usage-notice', notes.join(' · ')));
     if (summary.allocations) {
       const groups = node('div', 'logs-allocation-totals');
+      if (groupBy.value !== 'request') {
+        const scope = minTokens ? '按请求去重，未按高耗阈值筛选' : '按请求去重';
+        groups.append(node('span', '', scope + '，含未归入分组的请求'));
+      }
       for (const [kind, label] of allocationLabels) {
         const usage = summary.allocations[kind];
         if (!usage || !isCount(usage.requests)) continue;
@@ -565,6 +578,12 @@
       meta.append(time);
     }
     appendDuration(meta, item.durationMs);
+    if (groupBy.value !== 'request' && isCount(item.countedRequests)) {
+      meta.append(node('span', '', `计入 ${fmt(item.countedRequests)} 次请求`));
+      if (item.missingRequests > 0) meta.append(node('span', '', `${fmt(item.missingRequests)} 次未提供用量`));
+      if (item.unverifiedRequests > 0) meta.append(node('span', '', `${fmt(item.unverifiedRequests)} 次待核实`));
+    }
+    if (item.duplicateRequests > 0) meta.append(node('span', '', `重复 ${fmt(item.duplicateRequests)} 次，未重复计入`));
     button.append(heading, meta);
     if (context) button.append(node('span', 'logs-usage-context', context));
     if (!item.scope && groupBy.value !== 'request') button.append(node('span', 'logs-usage-notice', usageScopeNotice(item)));
@@ -2060,7 +2079,15 @@
     if (!record || selectedId === null || record.id !== selectedId || selectedTrace !== trace) return false;
     const row = detailItems().find(item => item.id === selectedId);
     if (!row || row.traceId && row.traceId !== record.traceId) return false;
-    if (drill?.scope.workRef && !matchesDrillWork(record, drill.scope.workRef)) return false;
+    // An indexed shared request may have a different primary trace. Check the
+    // current owner-qualified memberships again on export, including revocation.
+    const works = usageMode() && Array.isArray(record.usageWorkTraces) ? record.usageWorkTraces : null;
+    if (drill?.scope.workRef) {
+      const { workRef, workOrganizationId } = drill.scope;
+      const workTrace = drill.scope.trace ?? `work:${workOrganizationId}:${workRef}`;
+      if (works ? !works.includes(workTrace) : !matchesDrillWork(record, workRef)) return false;
+    }
+    if (works && trace.startsWith('work:')) return works.includes(trace);
     if (!trace || record.traceId === trace) return true;
     // A linked turn or ticket can belong to this trace. Another work trace
     // cannot be verified by an old timeline button or usage row.
@@ -2258,7 +2285,8 @@
     const { scope } = item;
     if (!scope) return;
     const { title, context } = usageTitle(item);
-    drill = { scope, groupBy: groupBy.value, stage: stage.value, minTokens };
+    drill = { scope, groupBy: groupBy.value, stage: stage.value, minTokens,
+      sort: sort.value, allocation: allocation.value, q: filters.q, role: filters.role, level: filters.level };
     const scopeLabel = byId('logs-usage-scope');
     scopeLabel.textContent = [title, context].filter(Boolean).join(' · ');
     scopeLabel.title = scopeLabel.textContent;
@@ -2367,6 +2395,16 @@
     const value = readThreshold();
     if (value !== null && value !== minTokens && usageMode()) applyFilters();
   }
+  // Number inputs can silently strip letters from pasted text before `input`.
+  // Reject that edit as a whole. Let the native field keep signs and decimal
+  // points while typing so readThreshold can reject the full invalid number.
+  threshold.addEventListener('beforeinput', event => {
+    if (!event.data || !event.cancelable || !/[^0-9.eE+-]/.test(event.data)) return;
+    event.preventDefault();
+    clearTimeout(thresholdTimer);
+    byId('logs-usage-validation').hidden = false;
+    threshold.setAttribute('aria-invalid', 'true');
+  });
   threshold.addEventListener('input', () => {
     clearTimeout(thresholdTimer);
     if (readThreshold() !== null) thresholdTimer = setTimeout(applyThreshold, 250);
@@ -2380,8 +2418,14 @@
     applyThreshold();
   });
   byId('logs-usage-back').addEventListener('click', () => {
+    if (!drill) return;
+    sort.value = drill.sort;
+    allocation.value = drill.allocation;
+    byId('logs-query').value = drill.q;
+    setSelectValue('logs-role', drill.role);
+    setSelectValue('logs-level', drill.level);
     leaveDrill();
-    resetFilterPage();
+    applyFilters();
     groupBy.focus({ preventScroll: true });
   });
   for (const id of ['logs-organization-filter', 'logs-role', 'logs-level']) byId(id).addEventListener('change', applyFilters);
@@ -2563,12 +2607,15 @@
   window.operationLogsUI = {
     isRoute: hash => hash === '#logs' || Boolean(routeTrace(hash)),
     enter(returnRoute) {
+      // The sidebar selects a trace without changing the URL. Coming back
+      // through the navigation rail should not silently expand that scope.
+      const resumeUsage = !active && usageMode() && location.hash === '#logs';
       active = true;
       const restoreId = resumeDetailId;
       resumeDetailId = null;
       const logsOrg = byId('logs-organization');
       if (logsOrg) logsOrg.href = typeof returnRoute === 'string' && returnRoute.startsWith('#settings') ? returnRoute : '#settings/organization';
-      const trace = routeTrace(location.hash);
+      const trace = resumeUsage ? filters.trace : routeTrace(location.hash);
       if (trace !== filters.trace) {
         if (trace) showTrace(trace);
         else clearTrace();
