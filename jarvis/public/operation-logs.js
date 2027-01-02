@@ -12,7 +12,7 @@
     ['awaiting_human', '等你处理'], ['unresolved', '待排查异常']]);
   const recoveryLabel = error => recoveryLabels.get(error.recoveryState) || (error.recovered ? '已自动恢复' : '未恢复');
   const allocationLabels = new Map([['exclusive', '单张工单独占'], ['shared', '多张工单共用'],
-    ['unattributed', '未绑定具体事项的公共调用'], ['unverified', '用量待核实']]);
+    ['unattributed', '未绑定具体事项的公共调用'], ['unverified', '用量缺失或待核实']]);
   const sourceLabels = { ready: '已接入', partial: '部分记录', unavailable: '暂不可用' };
   const filters = { organization: '', role: '', level: '', q: '', trace: '', mode: 'key' };
   const usageMode = () => filters.mode === 'usage';
@@ -569,7 +569,9 @@
     const action = item.scope ? '查看请求' : button.disabled ? '暂无原始记录' : '查看原始记录';
     heading.append(node('strong', 'logs-event-title', title), node('span', 'logs-usage-action', action));
     const meta = node('span', 'logs-event-meta');
-    for (const label of [item.organizationName, stageLabels.get(item.stage), item.model, allocationLabels.get(item.allocation)]) {
+    // The unverified bucket includes missing receipts. Each row already has its precise usage status.
+    const allocationLabel = item.allocation === 'unverified' ? null : allocationLabels.get(item.allocation);
+    for (const label of [item.organizationName, stageLabels.get(item.stage), item.model, allocationLabel]) {
       if (label && label !== title) meta.append(node('span', '', label));
     }
     if (item.latestAt) {

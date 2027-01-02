@@ -1771,6 +1771,25 @@ test('Token work drilldown opens a secondary shared request and rechecks its exa
   assertExportBlocked(ui);
 });
 
+test('Token rows distinguish missing and invalid usage even in their shared allocation filter', async t => {
+  const { logs, ui, rows, ready } = await openRecordedUsage(t);
+  const binding = { organizationId: 'sample-a', organizationName: '示例部门 a', role: 'worker', sessionId: 'old', historyId: 'old-history',
+    refs: { workRef: 'old-work' } };
+  const message = { role: 'assistant', source: { kind: 'model', provider: 'fixture', model: 'sample' } };
+  for (const [seq, extra] of [{}, { usage: { totalTokens: -1 } }].entries()) {
+    assert.ok(logs.sessionEvent(binding, { seq, type: 'assistant/message', time: 1700000000000 + seq,
+      data: { turn: 0, step: seq, message, ...extra } }, false).inserted);
+  }
+  ui.input('logs-usage-allocation', 'unverified'); await until(ready);
+  assert.equal(rows().length, 2);
+  const missing = rows().find(row => row.textContent.includes('未提供用量'));
+  assert.ok(missing);
+  assert.doesNotMatch(missing.textContent, /待核实/);
+  assert.match(rows().find(row => row !== missing).textContent, /用量待核实/);
+  assert.match(ui.id('logs-usage-summary').textContent, /1 次请求未提供用量.*1 次请求用量待核实/);
+  assert.match(ui.id('logs-usage-summary').querySelector('.logs-allocation-totals').textContent, /用量缺失或待核实 2 次/);
+});
+
 test('Token groups show the work owner, session history, duplicates and the scope of allocation totals', async t => {
   const { logs, ui, rows, ready } = await openRecordedUsage(t);
   const binding = { organizationId: 'sample-a', organizationName: '示例部门 a', role: 'worker',
