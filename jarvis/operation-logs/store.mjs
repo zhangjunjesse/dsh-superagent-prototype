@@ -2455,8 +2455,10 @@ class UsageIndex {
   workTraces(id) {
     // The archive has one primary trace, but a model call can serve multiple
     // works. Never use stale memberships while attribution is being rebuilt.
+    // Keep the entry lookup first. Otherwise SQLite can traverse every work
+    // in key order just to avoid sorting this request's few memberships.
     this.requestWorks ??= this.db.prepare(`SELECT g.key FROM usage_members m
-      JOIN usage_groups g ON g.id=m.group_id WHERE m.entry_id=? AND g.kind='work'
+      CROSS JOIN usage_groups g ON g.id=m.group_id WHERE m.entry_id=? AND g.kind='work'
       AND NOT EXISTS (SELECT 1 FROM usage_dirty d WHERE d.entry_id=m.entry_id) ORDER BY g.key`);
     return this.requestWorks.all(id).map(({key})=>{
       const [owner,ref]=JSON.parse(key);

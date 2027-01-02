@@ -4465,6 +4465,12 @@ test('usage EXPLAIN QUERY PLAN covers the production rankings, thresholds, filte
     t.diagnostic('PLAN '+name+' '+plan.split(' | ').filter(line=>line.includes('USING') && line.includes('usage_')).join(' | '));
   }
   await check({groupBy:'step',historyId:owner.historyId,turn:0,step:0},/usage_history \(history_id=\? AND turn=\? AND step=\?\)/);
+  const request = (await logs.usage({groupBy:'request'})).items[0];
+  assert.deepEqual((await logs.detail(request.latestId)).usageWorkTraces, ['work:sample:main']);
+  const detailPlan = prepare('EXPLAIN QUERY PLAN ' + logs.store.usageIndex.requestWorks.sourceSQL)
+    .all(request.latestId).map(row => row.detail).join(' | ');
+  assert.match(detailPlan, /usage_members_entry \(entry_id=\?\)/);
+  assert.doesNotMatch(detailPlan, /SEARCH g .*\(kind=\?\)/);
 });
 
 test('usage resolves finish and source response IDs independently and never bills conflicting identities',async t=>{

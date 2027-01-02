@@ -9,6 +9,7 @@
 - 在隔离实例查看无用量旧记录，原来的归属标签会同时显示“用量待核实”和“未提供用量”。归属筛选和计数共用一类，名称改为“用量缺失或待核实”。单条请求按实际数据分别显示。回归测试在同一筛选中核对无用量与负值两种记录。
 - 研发在隔离 Chrome 复验上述路径，另核对原生会话事件和受控边界样本、同值跨页、旧游标、旧日志与无效阈值。运行 `node --test jarvis/operation-logs/operation-logs.test.mjs jarvis/operation-logs.test.mjs jarvis/dsh/operation-logs-api.test.mjs jarvis/plain-language-copy.test.mjs`。保留[修复前](<../operation-logs/token-before.png>)与[修复后](<../operation-logs/token-after.png>)的相同操作。
 - 续办时在主线 `1858b8c` 和同步后的任务分支重现跨会话事项关联失败。设置中两条事项记录共用编号时，按对话过滤后只剩一条，任务详情和日志流程仍会显示有歧义的事项。单项查询现在先核对编号是否唯一，保留按对话区分的多事项查询。日志回归覆盖两种记录顺序、不同编号的正常关联及请求明细保持 20 Token。可同时复验 `jarvis/dsh/task-visibility.test.mjs` 和 `jarvis/v2-l1-rebuild.test.mjs`。
+- 详情查询在 `7b8156a` 上会为保持工单顺序先遍历所有工单。现按请求编号查找成员，再查对应工单并排序。`usage EXPLAIN QUERY PLAN` 同时核对详情内容和索引选择。2,876 条待处理记录的原耗时断言保留，单次超时单独记录。
 - 全仓检查仍有基线失败，包括委派状态、界面文案及架构检查。独立验收、静态审核和两次人工确认仍待完成。未合并或上线。
 
 ## 2027-01-01 · 同步目标分支后的交接范围、并行验证提示与发布手册权限
