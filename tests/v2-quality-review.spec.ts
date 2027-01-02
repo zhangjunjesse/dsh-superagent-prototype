@@ -11,7 +11,7 @@ import { candidateReview, evaluateStage, type CandidateObservation } from '../sr
 import { bindCompletionPolicy, completionContext } from '../src/core/completion-policy.ts'
 import { requestDynamicVerification } from '../src/core/join-barrier.ts'
 import { BusinessVerification, type StageQuery, type StageResponse } from '../src/process-runtime/business-verification.ts'
-import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
+import { DelegationExecutor, type DelegationBinding } from '../src/process-runtime/delegation-executor.ts'
 import { pinPull } from '../src/process-runtime/pull-policy.ts'
 import { DelegationCatalogSchema, type Capability, type DelegationLink, type DelegationRequest, type DelegationSnapshot } from '../src/process-runtime/delegation-contract.ts'
 import { fingerprint } from '../src/jarvis-gateway/contracts.ts'
@@ -248,6 +248,283 @@ describe('verification delegation admission', () => {
     expect(f.proxy.list().every(row => row.submitAttempted === false)).toBe(true)
     expect(latestAssignment(f.read())?.verificationCandidates).toEqual([{ ...f.binding, prNumber: 5 }])
     expect(latestAssignment(f.read())?.report?.state).toBe('blocked')
+    expect(latestAssignment(f.read())?.report?.summary).toContain('候选版本与已固定的验证版本不一致')
+  })
+
+  it('rejects an unrelated changed repository even with a pinned verification target', async () => {
+    const f = dispatchFixture(['qa', 'quality'], [
+      { repoId: 'elsewhere', baseSha: '1'.repeat(40), headSha: '2'.repeat(40) },
+    ])
+    await f.start()
+    expect(latestAssignment(f.read())?.report?.summary).toContain('交接的代码基线或提交版本与拉取请求不一致')
+    expect(f.proxy.list()).toEqual([])
+    expect(f.send).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes a remote head change from movement of the target branch', async () => {
+    const f = dispatchFixture()
+    f.candidate.currentRemoteState = { ...f.binding, headSha: '6'.repeat(40) }
+    await f.start()
+    expect(latestAssignment(f.read())?.report?.summary).toContain('拉取请求的提交版本或内容已变化')
+    expect(f.proxy.list()).toEqual([])
+    expect(f.send).not.toHaveBeenCalled()
+  })
+
+  it('rejects conflicting base observations without claiming the current target advanced', async () => {
+    const f = dispatchFixture()
+    f.candidate.currentRemoteState = { ...f.binding, baseSha: '5'.repeat(40), currentBaseSha: f.binding.baseSha }
+    await f.start()
+    const report = latestAssignment(f.read())?.report
+    expect(report?.summary).toContain('拉取请求的提交版本或内容已变化')
+    expect(report?.summary).not.toContain('目标分支已有新提交')
+    expect(f.proxy.list()).toEqual([])
+    expect(f.send).not.toHaveBeenCalled()
+  })
+
+  async function withRunningPeer(failure: 'submit' | 'query', message: string) {
+    const f = dispatchFixture()
+    await f.start()
+    const respond = f.send.getMockImplementation()!
+    let running = false
+    f.send.mockImplementation(async request => {
+      const snapshot = await respond(request)
+      if (request.targetInstanceId === 'quality') {
+        if (request.operation === failure) throw new Error(message)
+        return snapshot
+      }
+      if (request.operation === 'submit') running = true
+      return running ? { ...snapshot, status: 'running' } : snapshot
+    })
+    await f.proxy.tick()
+    expect(running).toBe(true)
+    const peer = () => f.proxy.list().find(row => row.request.targetInstanceId === 'quality')!
+    expect(peer().error).toContain(message)
+    return { ...f, peer }
+  }
+
+  it('keeps a retry preflight block visible across peer polls after an offline submit', async () => {
+    const f = await withRunningPeer('submit', 'offline')
+    expect(f.peer().submitAttempted).toBe(true)
+    f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: '5'.repeat(40) }
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(f.peer().retryAt! + 1)
+    try {
+      await f.open().tick()
+      expect(f.peer().error).toContain('目标分支已有新提交')
+      f.send.mockClear()
+      await f.open().tick()
+      expect(f.send.mock.calls.map(([r]) => r.targetInstanceId)).toEqual(['qa'])
+      const report = latestAssignment(f.read())?.report
+      expect(report).toMatchObject({ state: 'blocked', summary: expect.stringContaining('目标分支已有新提交') })
+      expect(f.peer().preflightBlocked).toBe(report?.summary)
+    } finally { clock.mockRestore() }
+  })
+
+  it.each(['query', 'submit'])('clears the preflight block when a recovered %s goes offline', async operation => {
+    const f = dispatchFixture(['qa'])
+    await f.start()
+    f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: '5'.repeat(40) }
+    await f.proxy.tick()
+    expect(latestAssignment(f.read())?.report?.summary).toContain('目标分支已有新提交')
+    f.candidate.currentRemoteState = f.binding
+    const respond = f.send.getMockImplementation()!
+    f.send.mockImplementation(async request => {
+      if (request.operation === operation) throw new Error('offline')
+      return respond(request)
+    })
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(f.proxy.list()[0]!.retryAt! + 1)
+    try {
+      await f.open().tick()
+      const row = f.proxy.list()[0]!
+      expect(row.error).toContain('offline')
+      expect(row.preflightBlocked).toBeUndefined()
+      expect(latestAssignment(f.read())?.report).toMatchObject({
+        state: 'blocked', summary: expect.stringContaining('Child connection or command outcome is unavailable'),
+      })
+    } finally { clock.mockRestore() }
+  })
+
+  it.each(['immediate', 'delayed'])('preserves the QA preflight report when a peer goes offline (%s)', async timing => {
+    const f = dispatchFixture()
+    await f.start()
+    f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: '5'.repeat(40) }
+    const respond = f.send.getMockImplementation()!
+    f.send.mockImplementation(async request => {
+      if (request.targetInstanceId === 'qa') return respond(request)
+      if (timing === 'delayed') await new Promise<void>(resolve => setImmediate(resolve))
+      throw new Error('offline')
+    })
+    await f.open().tick()
+    await f.open().tick()
+    const rows = f.proxy.list()
+    const qa = rows.find(row => row.request.targetInstanceId === 'qa')!
+    const quality = rows.find(row => row.request.targetInstanceId === 'quality')!
+    expect(qa.preflightBlocked).toContain('目标分支已有新提交')
+    expect(quality.error).toContain('offline')
+    expect(quality.preflightBlocked).toBeUndefined()
+    expect(latestAssignment(f.read())?.report).toMatchObject({ state: 'blocked', summary: qa.preflightBlocked })
+    expect(f.send.mock.calls.map(([request]) => request.operation)).toEqual(['query', 'query'])
+  })
+
+  it('shows the remaining QA block immediately when quality recovers from a draft but its submit goes offline', async () => {
+    const f = dispatchFixture()
+    await f.start()
+    const respond = f.send.getMockImplementation()!
+    f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: '5'.repeat(40) }
+    f.send.mockImplementation(async request => {
+      if (request.targetInstanceId === 'quality') {
+        await new Promise<void>(resolve => setImmediate(resolve))
+        f.candidate.currentRemoteState = f.binding
+        f.candidate.pull.isDraft = true
+      }
+      return respond(request)
+    })
+    await f.open().tick()
+    const child = (id: string) => f.proxy.list().find(row => row.request.targetInstanceId === id)!
+    const qaBlock = child('qa').preflightBlocked
+    expect(qaBlock).toContain('目标分支已有新提交')
+    expect(child('quality').preflightBlocked).toContain('拉取请求状态、合并冲突')
+    expect(latestAssignment(f.read())?.report?.summary).toBe(child('quality').preflightBlocked)
+
+    // Only quality is due for a retry. No later QA poll can repair the parent report.
+    const qaName = f.store.keys('process-delegation:out:').find(name =>
+      f.store.get<DelegationBinding>(name)?.request.targetInstanceId === 'qa')!
+    const retryAt = child('quality').retryAt!
+    f.store.set(qaName, { ...child('qa'), retryAt: retryAt + 60_000 })
+    f.candidate.pull.isDraft = false
+    f.send.mockClear().mockImplementation(async request => {
+      if (request.operation === 'submit') throw new Error('offline')
+      return respond(request)
+    })
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(retryAt + 1)
+    try {
+      await f.open().tick()
+      expect(f.send.mock.calls.map(([r]) => [r.targetInstanceId, r.operation])).toEqual([['quality', 'query'], ['quality', 'submit']])
+      expect(child('quality').error).toContain('offline')
+      expect(child('quality').preflightBlocked).toBeUndefined()
+      expect(child('qa').preflightBlocked).toBe(qaBlock)
+      expect(latestAssignment(f.read())?.report).toMatchObject({ state: 'blocked', summary: qaBlock })
+    } finally { clock.mockRestore() }
+  })
+
+  it('replaces a recovered preflight report when the required tools become unavailable', async () => {
+    const f = dispatchFixture(['qa'])
+    await f.start()
+    f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: '5'.repeat(40) }
+    await f.open().tick()
+    const [pending] = f.proxy.list()
+    expect(pending?.preflightBlocked).toContain('目标分支已有新提交')
+    expect(latestAssignment(f.read())?.report?.summary).toBe(pending?.preflightBlocked)
+    f.candidate.currentRemoteState = f.binding
+    f.proxy.narrowCapabilities([], [])
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(pending!.retryAt! + 1)
+    try {
+      await f.open().tick()
+      const [row] = f.proxy.list()
+      const summary = '部门执行权限已变更，缺少任务所需的工具，尚未提交该部门的任务。'
+      expect(row?.error).toContain(summary)
+      expect(row?.preflightBlocked).toBeUndefined()
+      expect(latestAssignment(f.read())?.report).toMatchObject({ state: 'blocked', summary })
+      expect(f.send.mock.calls.map(([request]) => request.operation)).toEqual(['query', 'query'])
+    } finally { clock.mockRestore() }
+  })
+
+  it('clears the preflight block when a verified query finds the child already running', async () => {
+    const f = dispatchFixture(['qa'])
+    await f.start()
+    f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: '5'.repeat(40) }
+    await f.proxy.tick()
+    const [pending] = f.proxy.list()
+    expect(pending?.preflightBlocked).toContain('目标分支已有新提交')
+    const respond = f.send.getMockImplementation()!
+    f.send.mockImplementation(async request => ({ ...await respond(request), status: 'running',
+      ticketId: 'qa-ticket', assignmentId: 'qa-work', receipts: { [pending!.request.commandId]: 'applied' } }))
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(pending!.retryAt! + 1)
+    try {
+      await f.open().tick()
+      expect(f.send.mock.calls.map(([r]) => r.operation)).toEqual(['query', 'query'])
+      const [active] = f.proxy.list()
+      expect(active?.snapshot?.ticketId).toBe('qa-ticket')
+      expect(active?.preflightBlocked).toBeUndefined()
+      expect(latestAssignment(f.read())?.report?.summary).not.toContain('目标分支已有新提交')
+    } finally { clock.mockRestore() }
+  })
+
+  it('never treats a connection error quoting the preflight prefix as a trusted preflight block', async () => {
+    const prefix = '拉取请求还没通过检查，暂时不能交给独立测试或质量审核。请核对目标分支、提交、合并冲突、自动检查和研发自测记录后重试。'
+    const f = await withRunningPeer('query', prefix + '（private connection detail）')
+    await f.open().tick()
+    expect(f.peer().preflightBlocked).toBeUndefined()
+    const report = latestAssignment(f.read())?.report
+    expect(report?.summary).not.toContain(prefix)
+    expect(report?.summary).not.toContain('private connection detail')
+    expect(report?.state).toBe('waiting')
+  })
+
+  async function partialVerification() {
+    const f = dispatchFixture()
+    await f.start()
+    let reads = 0
+    f.observeStage.mockImplementation(async query => {
+      const candidate = structuredClone(f.candidate)
+      if (++reads > 1) candidate.currentRemoteState.currentBaseSha = '5'.repeat(40)
+      return { queryDigest: fingerprint(query), sources: [], observation: { candidates: [candidate] } }
+    })
+    const submitted = new Set<string>()
+    f.send.mockImplementation(async request => {
+      if (request.operation === 'submit') submitted.add(request.targetInstanceId)
+      return { delegationId: request.delegationId, parentTicketId: request.parentTicketId,
+        parentAssignmentId: request.parentAssignmentId, childInstanceId: request.targetInstanceId,
+        status: submitted.has(request.targetInstanceId) ? 'running' : 'missing', receipts: {} }
+    })
+    await f.proxy.tick()
+    expect(submitted.size).toBe(1)
+    return { ...f, reads: () => reads }
+  }
+
+  it('keeps a preflight failure visible while the other parallel verifier is running and across retries', async () => {
+    const f = await partialVerification()
+    const blocked = { state: 'blocked', summary: expect.stringContaining('目标分支已有新提交') }
+    await f.open().tick()
+    expect(latestAssignment(f.read())?.report).toMatchObject(blocked)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000)
+    try {
+      await f.open().tick()
+      expect(f.reads()).toBe(3)
+      expect(latestAssignment(f.read())?.report).toMatchObject(blocked)
+      expect(f.send.mock.calls.filter(([r]) => r.operation === 'submit')).toHaveLength(1)
+    } finally { clock.mockRestore() }
+  })
+
+  it.each(['stopped', 'replacement', 'handoff'])('ignores a stored preflight failure on an inactive peer (%s)', async state => {
+    const f = await partialVerification()
+    const name = f.store.keys('process-delegation:out:').find(id => !f.store.get<DelegationBinding>(id)?.submitAttempted)!
+    const row = f.store.get<DelegationBinding>(name)!
+    expect(row.error).toContain('目标分支已有新提交')
+    if (state === 'stopped') row.stopped = true
+    if (state === 'replacement') row.replacement = { operationId: 'replace' }
+    if (state === 'handoff') row.handoff = { stopping: false, superseded: true, reviewId: 'r', evidenceRef: 'e' }
+    row.retryAt = Date.now() + 60_000
+    f.store.set(name, row)
+    await f.open().tick()
+    expect(latestAssignment(f.read())?.report).toMatchObject({ state: 'waiting', summary: expect.stringContaining('running') })
+    expect(f.send.mock.calls.filter(([r]) => r.operation === 'submit')).toHaveLength(1)
+  })
+
+  it('restores a cleared preflight diagnostic even if the next submit encounters the same error', async () => {
+    const f = dispatchFixture(['qa'])
+    await f.start()
+    f.candidate.currentRemoteState = { ...f.binding, currentBaseSha: '5'.repeat(40) }
+    await f.open().tick()
+    const blocked = latestAssignment(f.read())?.report?.summary
+    expect(blocked).toContain('目标分支已有新提交')
+    f.engine.report('ticket', { state: 'waiting', summary: '等待再次检查' }, 'executor')
+    expect(latestAssignment(f.read())?.report?.state).toBe('waiting')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000)
+    try {
+      await f.open().tick()
+      expect(latestAssignment(f.read())?.report).toMatchObject({ state: 'blocked', summary: blocked })
+      expect(f.send.mock.calls.map(([r]) => r.operation)).toEqual(['query', 'query'])
+    } finally { clock.mockRestore() }
   })
 
   it('leaves the assigned author able to correct a draft without dispatching any verifier', async () => {
@@ -268,6 +545,72 @@ describe('F02 · discover the published PR when the coordinator predates develop
     f.store.tickets.save(ticket)
     return f
   }
+
+  const rebased = { ...commit, baseSha: '4'.repeat(40) }
+  function afterRebase(handoff = rebased) {
+    const f = afterDevelopment([handoff])
+    f.candidate.pull.baseSha = rebased.baseSha
+    f.candidate.currentRemoteState = { ...f.binding, baseSha: rebased.baseSha, currentBaseSha: rebased.baseSha }
+    return f
+  }
+
+  it('admits both reviewers on the rebased handoff when the PR and live target agree', async () => {
+    const f = afterRebase()
+    await f.start()
+    expect(f.observeStage.mock.calls[0]?.[0].codeCoordinates).toEqual([rebased])
+    expect(latestAssignment(f.read())?.verificationCandidates).toEqual([{ ...f.binding, ...rebased, prNumber: 5 }])
+    await f.proxy.tick()
+    expect(f.send.mock.calls.filter(([request]) => request.operation === 'submit')
+      .map(([request]) => request.targetInstanceId).sort()).toEqual(['qa', 'quality'])
+  })
+
+  it('distinguishes stale handoff and stale target on retry without repeating identical reports', async () => {
+    const handoff = { ...commit }
+    const f = afterRebase(handoff)
+    await f.start()
+    const blocked = latestAssignment(f.read())
+    expect(blocked?.report).toMatchObject({ state: 'blocked', summary: expect.stringContaining('交接的代码基线或提交版本与拉取请求不一致') })
+    expect(blocked?.execution?.revision).toBeGreaterThan(0)
+    expect(blocked?.verificationCandidates).toBeUndefined()
+    expect(f.proxy.list()).toEqual([])
+    await f.start()
+    expect(latestAssignment(f.read())?.execution?.revision).toBe(blocked?.execution?.revision)
+
+    handoff.baseSha = rebased.baseSha
+    f.candidate.currentRemoteState.currentBaseSha = '5'.repeat(40)
+    await f.start()
+    expect(latestAssignment(f.read())?.report).toMatchObject({ state: 'blocked', summary: expect.stringContaining('目标分支已有新提交') })
+    expect(latestAssignment(f.read())?.verificationCandidates).toBeUndefined()
+    expect(f.read().joinBarrier).toBeUndefined()
+    expect(f.proxy.list()).toEqual([])
+    expect(f.send).not.toHaveBeenCalled()
+  })
+
+  it('preserves the stale target diagnostic when main advances after rebased admission and before submission', async () => {
+    const f = afterRebase()
+    await f.start()
+    f.candidate.currentRemoteState.currentBaseSha = '5'.repeat(40)
+    await f.open().tick()
+    expect(f.send.mock.calls.map(([request]) => request.operation)).toEqual(['query', 'query'])
+    expect(latestAssignment(f.read())?.report).toMatchObject({ state: 'blocked', summary: expect.stringContaining('目标分支已有新提交') })
+  })
+
+  it('updates the preflight reason on a resumed submit when a draft is ready but main advanced', async () => {
+    const f = afterRebase()
+    await f.start()
+    f.candidate.pull.isDraft = true
+    await f.open().tick()
+    expect(latestAssignment(f.read())?.report?.summary).toContain('拉取请求状态、合并冲突')
+    f.candidate.pull.isDraft = false
+    f.candidate.currentRemoteState.currentBaseSha = '5'.repeat(40)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000)
+    try {
+      await f.open().tick()
+      expect(f.send.mock.calls.map(([request]) => request.operation)).toEqual(['query', 'query', 'query', 'query'])
+      expect(latestAssignment(f.read())?.report?.summary).toContain('目标分支已有新提交')
+    } finally { clock.mockRestore() }
+  })
+
   it.each([undefined, 5])('pins the host target against the handoff with PR number %s, then rechecks both submissions', async prNumber => {
     const f = afterDevelopment([{ ...commit, ...(prNumber && { prNumber }) }])
     await f.start()

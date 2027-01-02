@@ -933,6 +933,13 @@ function revision(row) {
     taskBaseSha: row.taskBaseSha ?? legacyBase ?? row.baseSha, parentRevSha: row.parentRevSha ?? legacyParent ?? row.baseSha };
 }
 
+// The same incremental diff can be reissued with a corrected task base.
+// Compare the resolved legacy values at both staging and promotion.
+export function hasWorkspaceRevision(rows, { repoKey, headSha, baseSha, taskBaseSha }) {
+  return rows.some(row => row.repoKey === repoKey && row.headSha === headSha &&
+    row.baseSha === baseSha && row.taskBaseSha === taskBaseSha);
+}
+
 function parseChanges(raw) {
   const parts = raw.split('\0'), changes = [];
   for (let i = 0; i + 1 < parts.length; i += 2) {
@@ -1470,15 +1477,15 @@ export class SharedTaskStore {
     }
     return this.#track('publish', workRef, () => withFileLock(join(task, 'publish.lock'), async () => {
       const rows = [];
+      const published = this.listRevisions(workRef);
       let ordinal = await this.#nextOrdinal(workRef, task);
       for (const revision of revisions) {
-        const { repoKey, headSha, baseSha, treeSha } = revision;
+        const { repoKey, headSha, treeSha } = revision;
         if (revision.workRef !== workRef || revision.kind !== 'git-tree') throw new Error('无法确认仓库版本。');
         const hub = this.#hub(repoKey);
         const tree = (await gitRun(hub, ['rev-parse', headSha + '^{tree}'])).trim();
         if (tree !== treeSha) throw new Error('仓库版本已改变，请重新提交。');
-        if (this.db.prepare('SELECT 1 FROM revisions WHERE workRef=? AND repoKey=? AND baseSha=? AND headSha=?')
-          .get(workRef, repoKey, baseSha, headSha)) continue;
+        if (hasWorkspaceRevision(published, revision)) continue;
         const revName = 'r' + ordinal;
         await pinRevisionRef(hub, workRef, revName, headSha);
         rows.push({ ...revision, ordinal, revName });

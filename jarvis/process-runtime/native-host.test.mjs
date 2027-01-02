@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { ROUTER_PRESET, WORKER_PRESET } from '../../lib/process-runtime.js';
 import { available, nativeFixture } from './native-host-fixture.mjs';
 
 // Create fixtures under the physical temp directory on macOS. A /var alias in the
@@ -23,6 +25,781 @@ async function persistedInbox(f, id) {
   }
   return inbox;
 }
+
+async function revisionWorkspace(t) {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { NativeHost, registerPromptWorkspace } = await import('./native-host.mjs');
+  const { WorkspaceAllocator } = await import('./slot-workspace-mount.mjs');
+  const { SharedTaskStore, RepoRegistry, ensureBareHub, gitRun, syncLocalRepo } = await import('../workspace-hub/index.mjs');
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'native-prompt-base-')));
+  const ctx = new Context();
+  ctx.reflect.provide('subprocess', {});
+  ctx.reflect.provide('sessionPersistence', { flush: async () => {} });
+  const hub = new SharedTaskStore({ dataRoot: join(root, 'hub'), tmutil: false });
+  const repoRegistry = new RepoRegistry(hub.db), allocator = new WorkspaceAllocator({ store: hub });
+  const instanceId = 'qa', projectId = 'project', repoId = 'code', workRef = 'JW-94';
+  const config = { instanceId, allowedParents: [], stateDir: root, workspace: root, workerTools: ['read'] };
+  const host = new NativeHost(ctx, config, { handlers: {} }, { workspaceAllocator: allocator });
+  const manager = { ctx, instances: new Map([[instanceId, { config, native: host }]]),
+    workspaceRuntime: { workspaceHub: hub, repoRegistry } };
+  const detach = registerPromptWorkspace(manager);
+  t.after(async () => {
+    detach();
+    try { await host.close(); await allocator.close(); }
+    finally { hub.close(); await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+  const local = join(root, 'source');
+  mkdirSync(local);
+  await gitRun(local, ['init', '-q', '-b', 'main']);
+  const commit = async (name, checkout = local) => {
+    writeFileSync(join(checkout, name), name);
+    await gitRun(checkout, ['add', name]);
+    await gitRun(checkout, ['-c', 'user.name=Tester', '-c', 'user.email=test@example.org', 'commit', '-qm', name]);
+    return (await gitRun(checkout, ['rev-parse', 'HEAD'])).trim();
+  };
+  const a = await commit('base.txt'), b = await commit('other.txt'), headSha = await commit('feature.txt');
+  const hubDir = await ensureBareHub(hub.dataRoot, repoId);
+  await syncLocalRepo(hubDir, local);
+  const publish = (taskBaseSha, baseSha = b) => hub.publishRevision({ workRef, kind: 'git-tree', repoKey: repoId,
+    sourceBinding: { projectId, repoId }, headSha, baseSha, parentRevSha: baseSha, taskBaseSha });
+  repoRegistry.upsertProjectRepository({ projectId, repoId, alias: 'main', slug: 'org/code' });
+  repoRegistry.setOrgRepoPolicy({ orgId: instanceId, projectId, repoAccessRole: 'read-verify' });
+  const request = baseSha => ({
+    workRef, instanceId, ticketId: 'ticket', assignmentId: 'assignment', ticketDir: join(root, 'ticket'),
+    repositories: [{ projectId, repoId, alias: 'main', hubDir, commitSha: headSha, skipInstall: true }],
+    codeCoordinates: [{ repoId, headSha, baseSha }],
+  });
+  const dispatch = input => host.dispatch('prepareTicketWorkspace', input, AbortSignal.timeout(15000));
+  const prepare = baseSha => dispatch(request(baseSha));
+  return { a, b, headSha, projectId, repoId, manager, allocator, prepare, publish, revisions: () => hub.listRevisions(workRef),
+    request, dispatch, local, hubDir, commit, detach };
+}
+
+async function resetNativePreview({ a, headSha, manager, allocator, request, local, hubDir, commit }) {
+  const { gitRun, syncLocalRepo } = await import('../workspace-hub/index.mjs');
+  manager.workspaceAllocator = allocator;
+  const input = request(a);
+  Object.assign(input.repositories[0], { repoAccessRole: 'branch-write', defaultBranch: 'main', userLocalPath: local });
+  const { repo } = await allocator.mountTicketSlots(input);
+  await gitRun(local, ['reset', '--hard', a]);
+  const newer = await commit('upstream.txt');
+  await syncLocalRepo(hubDir, local);
+  await gitRun(repo, ['-c', 'user.name=Tester', '-c', 'user.email=test@example.org', 'rebase', newer]);
+  const preview = await allocator.stageTicketWorkspacePublication(input);
+  assert.equal(preview.codeCoordinates[0].baseSha, newer);
+  assert.notEqual(preview.codeCoordinates[0].headSha, headSha);
+  await allocator.commitTicketWorkspacePublication({ ...preview, keepMounted: true });
+  await gitRun(repo, ['reset', '--hard', headSha]);
+  await allocator.commitTicketWorkspacePublication({ ...preview, keepMounted: false });
+  await gitRun(hubDir, ['update-ref', '-d', 'refs/sj-local/main']);
+  return { input, resume: { ...input, codeCoordinates: preview.codeCoordinates } };
+}
+
+for (const history of [false, true]) {
+  test('restored native workspace retains the inbound base ' + (history ? 'over a different historical base' : 'without history'), async t => {
+    const { gitRun } = await import('../workspace-hub/index.mjs');
+    const { resolveProjectProfile } = await import('../../src/app/project-profile.ts');
+    const workspace = await revisionWorkspace(t);
+    const { a, b, headSha, projectId, repoId, allocator, prepare, publish, hubDir } = workspace;
+    if (history) await publish(b);
+    const { input } = await resetNativePreview(workspace);
+
+    const { leases } = await allocator.remountTicketSlots(input);
+    assert.equal(leases[0].commitSha, headSha);
+    const mounted = await prepare(a);
+    const restored = await allocator.stageTicketWorkspacePublication(input);
+    assert.deepEqual(allocator.mountedCoordinates(input), input.codeCoordinates);
+    const coordinate = restored.codeCoordinates[0];
+    assert.equal(coordinate.baseSha, a);
+    assert.equal(coordinate.headSha, headSha);
+    const changes = await gitRun(hubDir, ['diff', '--name-only', coordinate.baseSha, coordinate.headSha, '--']);
+    assert.deepEqual(changes.trim().split('\n'), ['feature.txt', 'other.txt']);
+    assert.deepEqual(mounted.repoScopes, [{ projectId, repoId, repoRole: 'read-verify' }]);
+    assert.equal(Object.hasOwn(mounted, 'projectRevision'), false);
+    const profile = { projectId, repoId, baseSha: a, headSha };
+    assert.deepEqual(resolveProjectProfile(profile, mounted.projectRevision), { ...profile, runbooks: [], assetManifest: [] });
+    await allocator.commitTicketWorkspacePublication(restored);
+  });
+}
+
+for (const matching of [false, true]) {
+  test('historical preview uses the restored PR base for prompt and publication ' +
+    (matching ? 'before a newer revision on another base' : 'even without a matching revision'), async t => {
+    const { ExternalOperationLedger } = await import('../workspace-hub/index.mjs');
+    const { resolveProjectProfile } = await import('../../src/app/project-profile.ts');
+    const workspace = await revisionWorkspace(t);
+    const { a, b, headSha, projectId, repoId, allocator, publish, dispatch } = workspace;
+    if (matching) await publish(a);
+    await publish(b);
+    const { resume } = await resetNativePreview(workspace);
+    const ledger = new ExternalOperationLedger(allocator.store.db);
+    const expectedAfter = { number: 94, base: 'main', baseSha: a, headSha };
+    const { operationId } = ledger.prepareOperation({ kind: 'gh_pr_edit', orgId: resume.instanceId, workRef: resume.workRef,
+      assignmentId: resume.assignmentId, repoId, runId: 'run', executionEpoch: 1, authorityRevision: 1,
+      idempotencyKey: 'edit', targetRef: 'refs/heads/feature', expectedBefore: { ...expectedAfter, baseSha: b }, expectedAfter });
+    ledger.markSubmitted(operationId);
+    ledger.clearSending(operationId);
+    assert.equal((await ledger.reconcileOperation(operationId, () => expectedAfter)).state, 'observed');
+
+    const mounted = await dispatch(resume);
+    assert.equal(allocator.mountedCoordinates(resume)[0].headSha, resume.codeCoordinates[0].headSha);
+    const publication = await allocator.stageTicketWorkspacePublication(resume);
+    const [coordinate] = publication.codeCoordinates;
+    assert.equal(coordinate.headSha, headSha);
+    assert.equal(coordinate.baseSha, a);
+    assert.equal(Object.hasOwn(mounted, 'projectRevision'), matching);
+    const profile = resolveProjectProfile({ projectId, ...coordinate }, mounted.projectRevision);
+    assert.equal(profile.baseSha, a);
+    assert.equal(profile.headSha, headSha);
+    assert.deepEqual(profile.changedFiles, matching ? ['feature.txt', 'other.txt'] : undefined);
+    assert.equal(await allocator.resolveMountedBaseSha({ ...resume, repoId, headSha }), a);
+    await allocator.commitTicketWorkspacePublication(publication);
+  });
+}
+
+test('historical preview distinguishes an unresolved checkout from an unrelated mount', async t => {
+  const workspace = await revisionWorkspace(t);
+  const { allocator, dispatch, repoId, headSha } = workspace;
+  // An empty comparison can exist in history, but cannot restore the feature's base.
+  await workspace.publish(headSha, headSha);
+  const { resume } = await resetNativePreview(workspace);
+  enablePromptWrite(workspace, resume);
+  const lookup = { ...resume, repoId, headSha };
+  assert.equal(await allocator.resolveMountedBaseSha(lookup), undefined);
+  const mounted = await dispatch(resume);
+  assert.equal(mounted.managed, true);
+  assert.deepEqual(mounted.repoScopes, [{ projectId: workspace.projectId, repoId, repoRole: 'branch-write' }]);
+  assert.equal(Object.hasOwn(mounted, 'projectRevision'), false);
+  assert.equal(await allocator.resolveMountedBaseSha(lookup), null);
+  for (const key of ['instanceId', 'ticketId', 'assignmentId', 'repoId', 'ticketDir']) {
+    assert.equal(await allocator.resolveMountedBaseSha({ ...lookup, [key]: 'other' }), undefined);
+  }
+});
+
+for (const history of ['missing', 'zero']) {
+  test('a restored checkout with ' + history + ' history delivers the next push to a read-only reviewer', async t => {
+    const { ExternalOperationLedger, gitRun } = await import('../workspace-hub/index.mjs');
+    const { resolveProjectProfile } = await import('../../src/app/project-profile.ts');
+    const workspace = await revisionWorkspace(t);
+    const { headSha, projectId, repoId, allocator, dispatch, publish, commit, revisions, request } = workspace;
+    if (history === 'zero') await publish(headSha, headSha);
+    const { resume } = await resetNativePreview(workspace);
+    const { repo, leases } = await allocator.remountTicketSlots(resume);
+    assert.equal(leases[0].commitSha, headSha);
+    const mounted = await dispatch(resume);
+    assert.equal(Object.hasOwn(mounted, 'projectRevision'), false);
+    const restored = await allocator.stageTicketWorkspacePublication(resume);
+    const initial = resolveProjectProfile({ projectId, ...restored.codeCoordinates[0] }, mounted.projectRevision);
+    assert.deepEqual([initial.baseSha, initial.headSha], [headSha, headSha]);
+    await allocator.commitTicketWorkspacePublication({ ...restored, keepMounted: true });
+
+    const next = await commit('followup.txt', repo);
+    const ledger = new ExternalOperationLedger(allocator.store.db);
+    const expectedAfter = { base: 'refs/heads/main', baseSha: headSha, headSha: next, ref: 'refs/heads/feature' };
+    const { operationId } = ledger.prepareOperation({ kind: 'git_push', orgId: resume.instanceId, workRef: resume.workRef,
+      assignmentId: resume.assignmentId, repoId, runId: 'run', executionEpoch: 1, authorityRevision: 1,
+      idempotencyKey: 'push', targetRef: expectedAfter.ref, expectedBefore: { headSha }, expectedAfter });
+    ledger.markSubmitted(operationId);
+    ledger.clearSending(operationId);
+    assert.equal((await ledger.reconcileOperation(operationId, () => expectedAfter)).state, 'observed');
+    const publication = await allocator.stageTicketWorkspacePublication(resume);
+    const [coordinate] = publication.codeCoordinates;
+    assert.deepEqual([coordinate.baseSha, coordinate.headSha], [headSha, next]);
+    await allocator.commitTicketWorkspacePublication(publication);
+    const revision = revisions().at(-1);
+    assert.deepEqual([revision.baseSha, revision.taskBaseSha, revision.parentRevSha, revision.headSha],
+      [headSha, headSha, headSha, next]);
+    assert.deepEqual(revision.changedFiles, ['followup.txt']);
+
+    const review = { ...request(headSha), ticketId: 'review', assignmentId: 'verify',
+      ticketDir: resume.ticketDir + '-review', codeCoordinates: publication.codeCoordinates };
+    const reviewer = await dispatch(review);
+    assert.deepEqual(reviewer.repoScopes, [{ projectId, repoId, repoRole: 'read-verify' }]);
+    assert.equal((await gitRun(join(review.ticketDir, 'repo'), ['rev-parse', 'HEAD'])).trim(), next);
+    const profile = resolveProjectProfile({ projectId, ...coordinate }, reviewer.projectRevision);
+    assert.deepEqual([profile.baseSha, profile.headSha], [headSha, next]);
+    assert.deepEqual(profile.changedFiles, ['followup.txt']);
+  });
+}
+
+test('standalone native workspace rejects a requested head different from the checkout', async t => {
+  const { a, b, allocator, request, dispatch, publish, repoId, headSha } = await revisionWorkspace(t);
+  await publish(b);
+  const input = request(a);
+  delete input.codeCoordinates;
+  assert.equal((await dispatch(input)).projectRevision.baseSha, b);
+  const mismatch = await dispatch({ ...input, codeCoordinates: [{ repoId, baseSha: a, headSha: b }] });
+  assert.equal(Object.hasOwn(mismatch, 'projectRevision'), false);
+  assert.equal(await allocator.resolveMountedBaseSha({ ...input, repoId, headSha }), undefined);
+});
+
+test('native workspace omits a missing mounted base revision and keeps the pinned project profile usable', async t => {
+  const { resolveProjectProfile } = await import('../../src/app/project-profile.ts');
+  const { a, b, headSha, projectId, repoId, manager, allocator, prepare, publish } = await revisionWorkspace(t);
+  manager.workspaceAllocator = allocator;
+  await publish(b);
+  const mounted = await prepare(a);
+  assert.deepEqual(mounted.repoScopes, [{ projectId, repoId, repoRole: 'read-verify' }]);
+  assert.equal(Object.hasOwn(mounted, 'projectRevision'), false);
+  const input = { projectId, repoId, baseSha: a, headSha };
+  assert.deepEqual(resolveProjectProfile(input, mounted.projectRevision), { ...input, runbooks: [], assetManifest: [] });
+  await publish(a);
+  const restored = resolveProjectProfile(input, (await prepare(a)).projectRevision);
+  assert.deepEqual(restored.changedFiles, ['feature.txt', 'other.txt']);
+});
+
+test('native workspace selects the matching task base for A → B → A without changing the IPC response', async t => {
+  const { a, b, headSha, projectId, repoId, manager, allocator, prepare, publish, revisions } = await revisionWorkspace(t);
+  await publish(a);
+  await publish(b);
+  for (const baseSha of [a, b, a]) {
+    const result = await prepare(baseSha);
+    assert.deepEqual(Object.keys(result).sort(), ['managed', 'projectId', 'projectRevision', 'repoScopes',
+      'repositories', 'taskBranchBindings', 'taskBranches', 'workRef']);
+    const changedFiles = baseSha === a ? ['feature.txt', 'other.txt'] : ['feature.txt'];
+    assert.deepEqual(result.projectRevision, { kind: 'git-tree', sourceBinding: { projectId, repoId },
+      headSha, baseSha, taskBaseSha: baseSha, changedFiles, changedFileCount: changedFiles.length });
+  }
+  // With a manager-owned allocator, an input conflicting with the live pin cannot change the diff.
+  manager.workspaceAllocator = { mountedCoordinates: () => undefined };
+  assert.equal((await prepare(a)).projectRevision.baseSha, b);
+  manager.workspaceAllocator = allocator;
+  assert.equal((await prepare(b)).projectRevision.baseSha, a);
+  assert.deepEqual(revisions().map(row => row.taskBaseSha), [a, b]);
+});
+
+function enablePromptWrite({ manager, allocator, projectId }, input) {
+  manager.workspaceAllocator = allocator;
+  const { native: host, config } = manager.instances.get(input.instanceId);
+  config.workerTools = ['read', 'write'];
+  manager.workspaceRuntime.repoRegistry.setOrgRepoPolicy({ orgId: input.instanceId, projectId, repoAccessRole: 'branch-write' });
+  input.repositories[0].repoAccessRole = 'branch-write';
+  return host;
+}
+
+async function writablePrompt(t) {
+  const workspace = await revisionWorkspace(t);
+  const { a, allocator, request, dispatch, repoId, projectId, detach } = workspace;
+  const input = request(a);
+  const host = enablePromptWrite(workspace, input);
+  const prepared = await dispatch(input);
+  assert.deepEqual(prepared.repoScopes, [{ repoId, projectId, repoRole: 'branch-write' }]);
+  assert.equal(Object.hasOwn(prepared, 'projectRevision'), false);
+  return { input, host, allocator, detach, prepare: () => dispatch(input) };
+}
+
+for (const phase of ['revoked', 'released']) {
+  test('workspace preparation rejects a writable checkout ' + phase + ' during base resolution', async t => {
+    const { input, allocator, prepare } = await writablePrompt(t);
+    const { pool, store } = allocator;
+    const resume = Promise.withResolvers();
+    // Pause after revocation but before saving the checkpoint removes the database links.
+    const save = pool.saveSlotWip.bind(pool);
+    if (phase === 'revoked') t.mock.method(pool, 'saveSlotWip', async (...args) => {
+      await resume.promise;
+      return save(...args);
+    });
+    const resolve = allocator.resolveMountedBaseSha.bind(allocator);
+    let release;
+    t.mock.method(allocator, 'resolveMountedBaseSha', async query => {
+      const pending = resolve(query);
+      release = allocator.unmountTicketSlots(input.ticketDir, { saveWipEpoch: 'release' });
+      if (phase === 'released') await release;
+      const base = await pending;
+      assert.equal(base, null);
+      const lease = store.db.prepare('SELECT s.* FROM ticket_slot_links l JOIN slot_leases s USING(leaseId, fence)').get();
+      assert.equal(!!lease && store.isSlotActive(lease), phase === 'revoked');
+      return base;
+    });
+    try {
+      await assert.rejects(prepare(), /仓库或权限已变化，请重新核对本次改动/);
+    } finally {
+      resume.resolve();
+      await release;
+    }
+  });
+}
+
+test('workspace preparation checks permissions after resolving a base without a matching revision', async t => {
+  const { host, allocator, prepare } = await writablePrompt(t);
+  const resolve = allocator.resolveMountedBaseSha.bind(allocator);
+  t.mock.method(allocator, 'resolveMountedBaseSha', async query => {
+    const base = await resolve(query);
+    assert.equal(typeof base, 'string');
+    host.config.workerTools = ['read'];
+    return base;
+  });
+  await assert.rejects(prepare(), /仓库或权限已变化，请重新核对本次改动/);
+});
+
+test('workspace preparation rejects a release before dispatch returns the prepared response', async t => {
+  const { input, host, allocator, prepare } = await writablePrompt(t);
+  const track = host.trackExecution.bind(host);
+  t.mock.method(host, 'trackExecution', async work => {
+    const response = await track(work);
+    await allocator.unmountTicketSlots(input.ticketDir);
+    return response;
+  });
+  await assert.rejects(prepare(), /仓库或权限已变化，请重新核对本次改动/);
+});
+
+test('workspace preparation rejects a detached manager before dispatch returns', async t => {
+  const { host, detach, prepare } = await writablePrompt(t);
+  const track = host.trackExecution.bind(host);
+  t.mock.method(host, 'trackExecution', async work => {
+    const response = await track(work);
+    detach();
+    return response;
+  });
+  await assert.rejects(prepare(), { message: '仓库或权限已变化，请重新核对本次改动。' });
+});
+
+const runbookDenied = { message: '项目、仓库或发布权限已经变化，请重新核对操作手册。' };
+
+async function releasePrompt(t, alias = 'main') {
+  const { a, manager, allocator, request, dispatch, projectId, repoId, detach } = await revisionWorkspace(t);
+  const input = request(a);
+  const { native: host, config } = manager.instances.get(input.instanceId);
+  manager.workspaceAllocator = allocator;
+  const repoRole = 'release-merge';
+  const grant = repoAccessRole => manager.workspaceRuntime.repoRegistry.setOrgRepoPolicy({
+    orgId: input.instanceId, projectId, repoAccessRole,
+  });
+  grant(repoRole);
+  Object.assign(input.repositories[0], { alias, repoAccessRole: repoRole, userOriginGrant: repoRole, birthRepoGrant: repoRole });
+  assert.deepEqual((await dispatch(input)).repoScopes, [{ projectId, repoId, repoRole }]);
+  const policy = { sessionId: 'release', ticketId: input.ticketId, assignmentId: input.assignmentId, role: 'worker',
+    cwd: input.ticketDir, skillDirectory: config.workspace, prompt: '', promptRevision: 1, complete: false,
+    skills: [], tools: [], allowedTools: [], skillContext: { projectId, repoId, repoRole, runbook: 'superjarvis-self-update' } };
+  t.mock.method(host.wire, 'call', async () => policy);
+  return { allocator, input, policy, host, manager, grant, detach,
+    prepare: () => dispatch(input), select: () => host.policy(policy.sessionId) };
+}
+
+for (const scenario of ['detach', 'close', 'switch', 'later detach', 'later switch', 'switch and re-register', 'manager allocator',
+  'host allocator', 'first registration', 'standalone', 'unchanged', 'lazy detach', 'lazy close', 'lazy switch']) {
+  test('workspace preparation and release runbook check the entry owner across the first await: ' + scenario, async t => {
+    const { registerPromptWorkspace } = await import('./native-host.mjs');
+    const { manager, host, allocator, input, policy, grant, detach, prepare, select } = await releasePrompt(t);
+    const change = scenario.replace(/^lazy /, '');
+    const lazy = change !== scenario;
+    const { projectId, repoId, repoRole } = policy.skillContext;
+    const switching = change.includes('switch');
+    const reregister = change === 'switch and re-register';
+    const nextProject = reregister ? 'new-project' : projectId;
+    let replacement;
+    if (switching) {
+      const { DatabaseSync } = await import('node:sqlite');
+      const { RepoRegistry } = await import('../workspace-hub/index.mjs');
+      const db = new DatabaseSync(':memory:');
+      t.after(() => db.close());
+      const repoRegistry = new RepoRegistry(db);
+      repoRegistry.upsertProjectRepository({ projectId: nextProject, repoId, alias: 'main', slug: 'org/code' });
+      repoRegistry.setOrgRepoPolicy({ orgId: input.instanceId, projectId: nextProject, repoAccessRole: repoRole });
+      replacement = { ...manager, workspaceRuntime: { ...manager.workspaceRuntime, repoRegistry } };
+      if (!reregister) {
+        grant('read-verify');
+        await assert.rejects(select(), runbookDenied);
+      }
+    }
+    if (change === 'first registration' || change === 'standalone') detach();
+
+    let control;
+    const drained = Promise.withResolvers();
+    if (change === 'close') {
+      const { SystemControl } = await import('./control.mjs');
+      detach();
+      control = new SystemControl(manager.ctx, { rootDir: join(host.config.workspace, 'control'),
+        executionHeld: true, managerOptions: { workspaceAllocator: allocator } });
+      await control.initialization;
+      control.manager.instances.set(input.instanceId, manager.instances.get(input.instanceId));
+      control.manager.workspaceRuntime = manager.workspaceRuntime;
+      // Hold shutdown between removing the registration and closing the manager.
+      const close = control.parentRepositories.close.bind(control.parentRepositories);
+      t.mock.method(control.parentRepositories, 'close', async () => { await drained.promise; await close(); });
+    }
+
+    const owner = control?.manager ?? manager;
+    if (lazy) {
+      owner.workspaceAllocator = undefined;
+      host.workspaceAllocator = { prepareTicketWorkspace: allocator.prepareTicketWorkspace.bind(allocator) };
+    }
+    const workspace = prepare(), skills = select();
+    if (lazy) owner.workspaceAllocator = allocator;
+    if (change.startsWith('later ')) await Promise.resolve();
+    if (change.endsWith('detach') || switching) detach();
+    if (switching || change === 'first registration') t.after(registerPromptWorkspace(replacement ?? manager));
+    if (reregister) t.after(registerPromptWorkspace(manager));
+    if (change === 'manager allocator' || change === 'host allocator') {
+      // A different owner can still route to the same valid checkout.
+      const target = change === 'manager allocator' ? manager : host;
+      target.workspaceAllocator = {
+        prepareTicketWorkspace: allocator.prepareTicketWorkspace.bind(allocator),
+        isMountedWorkspaceActive: allocator.isMountedWorkspaceActive.bind(allocator),
+      };
+    }
+    const closing = control?.close();
+    try {
+      if (change === 'unchanged' || change === 'standalone') {
+        const prepared = await workspace;
+        assert.equal(prepared.managed, true);
+        assert.equal(prepared.workRef, input.workRef);
+        if (change === 'standalone') {
+          assert.equal(prepared.repoScopes, undefined);
+          await assert.rejects(skills, runbookDenied);
+        } else {
+          assert.deepEqual(prepared.repoScopes, [{ projectId, repoId, repoRole }]);
+          assert.deepEqual((await skills).skills.map(skill => skill.name), ['superjarvis-self-update']);
+        }
+        return;
+      }
+      await Promise.all([
+        assert.rejects(workspace, { message: '仓库或权限已变化，请重新核对本次改动。' }),
+        assert.rejects(skills, runbookDenied),
+      ]);
+      if (switching || change === 'first registration') {
+        assert.deepEqual((await prepare()).repoScopes, [{ projectId: nextProject, repoId, repoRole }]);
+        if (reregister) await assert.rejects(select(), runbookDenied);
+        else assert.deepEqual((await select()).skills.map(skill => skill.name), ['superjarvis-self-update']);
+      }
+    } finally {
+      drained.resolve();
+      await closing;
+    }
+  });
+}
+
+test('lazy workspace allocation lets the first ProcessManager worker read its checkout and finish', async t => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { ProcessManager } = await import('./manager.mjs');
+  const { registerPromptWorkspace } = await import('./native-host.mjs');
+  const { controlledNativeFactory, reviewDelegatedResult } = await import('./controlled-native-fixture.mjs');
+  const { SharedTaskStore, WarmSlotPool, gitRun } = await import('../workspace-hub/index.mjs');
+  const rootDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'native-first-worker-')));
+  const ctx = new Context();
+  ctx.reflect.provide('subprocess', {});
+  ctx.reflect.provide('sessionPersistence', { flush: async () => {} });
+  const hub = new SharedTaskStore({ dataRoot: join(rootDir, 'hub'), tmutil: false });
+  const localPath = join(rootDir, 'source');
+  const project = { id: 'demo', assets: { sources: [{ alias: 'system', kind: 'git', localPath }] } };
+  const runtime = { openWorkspaceHub: () => hub, workspaceHub: hub, warmSlotPool: new WarmSlotPool({ store: hub }),
+    store: { setting: () => ({ value: { projects: [project] } }) }, bindLifecycle() {}, resumeInstance() {}, suspendInstance() {} };
+  const instance = { instanceId: 'dev', stateDir: join(rootDir, 'state'), workspace: join(rootDir, 'work'),
+    model: { provider: 'controlled', model: 'fixture' }, workerTools: ['read', 'write'], maxWorkers: 1 };
+  const manager = new ProcessManager(ctx, { rootDir, instances: [instance] }, {
+    lifecycleParticipants: { root: runtime }, bridgeFactory: () => ({ close() {}, setCapabilityHold() {} }),
+  });
+  const detach = registerPromptWorkspace(manager);
+  t.after(async () => {
+    detach();
+    try { await manager.close(); }
+    finally { hub.close(); await ctx.fiber.dispose(); rmSync(rootDir, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+  mkdirSync(localPath);
+  await gitRun(localPath, ['init', '-q', '-b', 'main']);
+  writeFileSync(join(localPath, 'version.txt'), 'first checkout');
+  await gitRun(localPath, ['add', 'version.txt']);
+  await gitRun(localPath, ['-c', 'user.name=Tester', '-c', 'user.email=test@example.org', 'commit', '-qm', 'version']);
+  hub.saveProjectAssets({ projectKey: project.id, ...project.assets });
+
+  const reads = [];
+  const sessions = controlledNativeFactory(async ({ policy, text, tool }) => {
+    if (!text.startsWith('{')) return;
+    const card = JSON.parse(text);
+    if (policy.role === 'worker') {
+      reads.push(readFileSync(join(policy.cwd, 'repo', 'version.txt'), 'utf8'));
+      await tool('orchestrator_report', { state: 'ready', summary: reads.at(-1) });
+    } else if (card.kind === 'candidate') {
+      await tool('orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: card.trigger_id,
+        title: 'Read the project version', worktree_name: 'version', acknowledgement: 'Checking the version.' }] });
+    } else if (card.kind === 'result_review') {
+      await reviewDelegatedResult(tool, card, ({ summary }) => assert.equal(summary, 'first checkout'));
+    }
+  });
+  // Keep the actual child, NativeHost and manager's workspace proxy. Only
+  // model sessions use the controlled protocol on the same child connection.
+  const createHost = manager.nativeFactory;
+  manager.nativeFactory = (config, peer, options) => {
+    const host = createHost(config, peer, options);
+    const model = sessions.factory(config, { handlers: {}, call: peer.call.bind(peer) }, options);
+    const dispatch = host.dispatch.bind(host);
+    host.dispatch = (method, ...args) => method.endsWith('Workspace')
+      ? dispatch(method, ...args) : model.wire.handler(method, ...args);
+    t.after(async () => {
+      await model.close();
+      assert.deepEqual(sessions.errors, []);
+    });
+    return host;
+  };
+  await manager.start('dev');
+  assert.equal(manager.workspaceAllocator, undefined);
+  const proxy = manager.instances.get('dev').native.workspaceAllocator;
+  assert.equal(typeof proxy.prepareTicketWorkspace, 'function');
+  assert.equal(proxy.isMountedWorkspaceActive, undefined);
+  const text = 'Read the version in the project repository.';
+  await manager.gateway('dev', { operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
+    origin: { conversationId: 'local', userMessageId: 'first', text, at: new Date().toISOString(), source: 'user',
+      userContext: { tags: [{ id: 'proj:demo', kind: 'project', name: 'Demo', contextText: 'Project repository' }] } } });
+  const ticket = await t.waitFor(async () => {
+    const [current] = (await manager.state('dev')).tickets;
+    assert.ok(sessions.errors.length || current?.ended || current?.assignments.at(-1)?.report?.state === 'failed');
+    // The ticket can finish while the final session turn is still in flight.
+    const state = sessions.instances.get('dev');
+    await Promise.all([...state.sessions.values()].map(session => session.turnChain));
+    assert.equal(state.cursor, state.journal.length);
+    assert.ok([...state.sessions.values()].every(session => session.status === 'idle'));
+    return current;
+  }, { timeout: 30000 });
+  assert.deepEqual(sessions.errors, []);
+  assert.equal(ticket?.ended?.outcome, 'completed', ticket?.assignments.at(-1)?.report?.summary);
+  assert.deepEqual(reads, ['first checkout']);
+  assert.equal(manager.workspaceAllocator.store, hub);
+  t.diagnostic(`Worker read ${reads[0]} from repo/version.txt, ticket ${ticket.ended.outcome}`);
+});
+
+for (const change of ['different store', 'missing mount check', 'active host allocator', 'during base resolution', 'before return']) {
+  test('lazy workspace allocation rejects a different authority: ' + change, async t => {
+    const { manager, allocator, host, prepare, input } = await releasePrompt(t);
+    const replacement = { store: allocator.store, isMountedWorkspaceActive: allocator.isMountedWorkspaceActive.bind(allocator) };
+    if (change === 'different store') replacement.store = { db: allocator.store.db };
+    if (change === 'missing mount check') delete replacement.isMountedWorkspaceActive;
+    if (change !== 'active host allocator')
+      host.workspaceAllocator = { prepareTicketWorkspace: allocator.prepareTicketWorkspace.bind(allocator) };
+    manager.workspaceAllocator = undefined;
+    const late = change === 'during base resolution' || change === 'before return';
+    if (late) {
+      const [owner, method] = change === 'before return' ? [host, 'trackExecution'] : [allocator, 'resolveMountedBaseSha'];
+      const original = owner[method].bind(owner);
+      t.mock.method(owner, method, async (...args) => {
+        const result = await original(...args);
+        manager.workspaceAllocator = replacement;
+        return result;
+      });
+    }
+    const pending = prepare();
+    manager.workspaceAllocator = late ? allocator : replacement;
+    await assert.rejects(pending, { message: '仓库或权限已变化，请重新核对本次改动。' });
+    assert.equal(manager.workspaceAllocator, replacement);
+    assert.equal(allocator.isMountedWorkspaceActive(input), true);
+  });
+}
+
+test('lazy workspace allocation cannot grant an in-flight release runbook request', async t => {
+  const { manager, allocator, host, select } = await releasePrompt(t);
+  host.workspaceAllocator = { prepareTicketWorkspace: allocator.prepareTicketWorkspace.bind(allocator) };
+  manager.workspaceAllocator = undefined;
+  const pending = select();
+  manager.workspaceAllocator = allocator;
+  await assert.rejects(pending, runbookDenied);
+  assert.deepEqual((await select()).skills.map(skill => skill.name), ['superjarvis-self-update']);
+});
+
+const workspaceChanged = { message: '仓库或权限已变化，请重新核对本次改动。' };
+
+for (const target of ['workspaceHub', 'workspaceRuntime']) {
+  for (const phase of ['early', 'late', 'policy']) {
+    test(`workspace authority rejects a ${target} swap during ${phase}`, async t => {
+      const { DatabaseSync } = await import('node:sqlite');
+      const { RepoRegistry } = await import('../workspace-hub/index.mjs');
+      const { manager, input, policy, prepare, select } = await releasePrompt(t);
+      const { projectId, repoId } = policy.skillContext;
+      const runtime = manager.workspaceRuntime, hub = runtime.workspaceHub;
+      // The old hub stays readable. A new runtime can even have identical grants.
+      const selected = Promise.withResolvers();
+      if (phase === 'policy') policy.skills = [{ name: policy.skillContext.runbook, get content() {
+        selected.resolve();
+        return '发布说明';
+      } }];
+      const pending = phase === 'policy' ? select() : prepare();
+      if (phase === 'late') await Promise.resolve();
+      if (phase === 'policy') await selected.promise;
+      if (target === 'workspaceRuntime') manager.workspaceRuntime = { ...runtime };
+      else {
+        const db = new DatabaseSync(':memory:');
+        t.after(() => db.close());
+        const readOnly = new RepoRegistry(db);
+        readOnly.upsertProjectRepository({ projectId, repoId, alias: 'main', slug: 'org/code' });
+        readOnly.setOrgRepoPolicy({ orgId: input.instanceId, projectId, repoAccessRole: 'read-verify' });
+        runtime.workspaceHub = { db: hub.db, repositories: { registryFor: () => readOnly },
+          isSlotActive: hub.isSlotActive.bind(hub), listRevisions: hub.listRevisions.bind(hub) };
+      }
+      await assert.rejects(pending, phase === 'policy' ? runbookDenied : workspaceChanged);
+      const repoRole = target === 'workspaceHub' ? 'read-verify' : 'release-merge';
+      assert.deepEqual((await prepare()).repoScopes, [{ projectId, repoId, repoRole }]);
+      if (repoRole === 'read-verify') await assert.rejects(select(), runbookDenied);
+      else assert.deepEqual((await select()).skills.map(skill => skill.name), [policy.skillContext.runbook]);
+    });
+  }
+}
+
+for (const change of ['cold allocator swap', 'cold remount', 'remount before return']) {
+  test('prepared workspace rejects a stale branch after ' + change, async t => {
+    const { WorkspaceAllocator } = await import('./slot-workspace-mount.mjs');
+    const { manager, host, allocator, input, prepare } = await releasePrompt(t, 'first');
+    const next = change === 'cold allocator swap' ? new WorkspaceAllocator({ store: allocator.store }) : allocator;
+    const remount = async () => {
+      await allocator.unmountTicketSlots(input.ticketDir);
+      manager.workspaceAllocator = next;
+      await next.mountTicketSlots({ ...input, repositories: [{ ...input.repositories[0], alias: 'second' }] });
+    };
+    if (change === 'remount before return') {
+      const track = host.trackExecution.bind(host);
+      t.mock.method(host, 'trackExecution', async work => {
+        const response = await track(work);
+        await remount();
+        return response;
+      }, { times: 1 });
+    } else {
+      manager.workspaceAllocator = undefined;
+      host.workspaceAllocator = { async prepareTicketWorkspace(request, signal) {
+        const first = !manager.workspaceAllocator;
+        manager.workspaceAllocator ??= allocator;
+        const result = await manager.workspaceAllocator.prepareTicketWorkspace(request, signal);
+        if (first) {
+          assert.deepEqual(result.taskBranches, ['sj/JW-94/first']);
+          await remount();
+        }
+        return result;
+      } };
+    }
+    try {
+      await assert.rejects(prepare(), workspaceChanged);
+      assert.equal(next.isMountedWorkspaceActive(input), true);
+      const fresh = await prepare();
+      assert.deepEqual(fresh.taskBranches, ['sj/JW-94/second']);
+      assert.equal(fresh.repoScopes[0].repoRole, 'release-merge');
+    } finally {
+      if (next !== allocator) await next.close();
+    }
+  });
+}
+
+test('prepared workspace survives cold openWorkspaceHub and the allowedProjectIds spread without extra IPC fields', async t => {
+  const { manager, host, allocator, input, prepare } = await releasePrompt(t);
+  const runtime = manager.workspaceRuntime;
+  runtime.workspaceHub = undefined;
+  runtime.openWorkspaceHub = () => { runtime.workspaceHub = allocator.store; };
+  manager.workspaceAllocator = undefined;
+  let original;
+  host.workspaceAllocator = { async prepareTicketWorkspace(request, signal) {
+    runtime.openWorkspaceHub();
+    manager.workspaceAllocator = allocator;
+    original = await allocator.prepareTicketWorkspace(request, signal);
+    return { ...original, allowedProjectIds: ['project'] };
+  } };
+  const result = await prepare();
+  assert.deepEqual(result.allowedProjectIds, ['project']);
+  assert.equal(result.repoScopes[0].repoRole, 'release-merge');
+  assert.deepEqual(Reflect.ownKeys(original).sort(), ['managed', 'repositories', 'taskBranchBindings', 'taskBranches', 'workRef']);
+  assert.deepEqual(Reflect.ownKeys(original.repositories), ['0', 'length']);
+  assert.equal(allocator.ownsPreparedWorkspace(original, input), true);
+  assert.equal(allocator.ownsPreparedWorkspace(result, input), true);
+  assert.equal(allocator.ownsPreparedWorkspace(structuredClone(result), input), false);
+  assert.equal(allocator.ownsPreparedWorkspace({ ...result, workRef: 'other' }, input), false);
+  await allocator.unmountTicketSlots(input.ticketDir);
+  assert.equal(allocator.ownsPreparedWorkspace(result, input), false);
+});
+
+test('release runbook is available to the assignment that owns the active release mount', async t => {
+  const { select } = await releasePrompt(t);
+  assert.deepEqual((await select()).skills.map(skill => skill.name), ['superjarvis-self-update']);
+});
+
+test('release runbook rejects a different or missing assignment on an active mount', async t => {
+  const { policy, select } = await releasePrompt(t);
+  policy.assignmentId = 'old-assignment';
+  await assert.rejects(select(), runbookDenied);
+  delete policy.assignmentId;
+  await assert.rejects(select(), runbookDenied);
+});
+
+test('release runbook rejects a revoked mount while its database lease is still active', async t => {
+  const { allocator, input, select } = await releasePrompt(t);
+  const { pool, store } = allocator;
+  const resume = Promise.withResolvers();
+  const save = pool.saveSlotWip.bind(pool);
+  t.mock.method(pool, 'saveSlotWip', async (...args) => {
+    await resume.promise;
+    return save(...args);
+  });
+  const release = allocator.unmountTicketSlots(input.ticketDir, { saveWipEpoch: 'release' });
+  try {
+    const lease = store.db.prepare('SELECT s.* FROM ticket_slot_links l JOIN slot_leases s USING(leaseId, fence)').get();
+    assert.ok(lease && store.isSlotActive(lease));
+    await assert.rejects(select(), runbookDenied);
+  } finally {
+    resume.resolve();
+    await release;
+  }
+});
+
+test('release runbook rejects a released workspace after its database links are removed', async t => {
+  const { allocator, input, select } = await releasePrompt(t);
+  await allocator.unmountTicketSlots(input.ticketDir);
+  assert.equal(allocator.store.db.prepare('SELECT 1 FROM ticket_slot_links').get(), undefined);
+  await assert.rejects(select(), runbookDenied);
+});
+
+for (const after of ['workspace check', 'skill selection']) {
+  for (const change of ['demotion', 'revocation', 'detach', 'unchanged']) {
+    test('in-flight release runbook policy after ' + after + ' with ' + change, async t => {
+      const { allocator, input, policy, grant, detach, select } = await releasePrompt(t);
+      // Resume in the microtask before the caller consumes the checked result.
+      // Observe the real mount or saved card without substituting its value.
+      const checked = Promise.withResolvers();
+      if (after === 'workspace check') {
+        const active = allocator.isMountedWorkspaceActive.bind(allocator);
+        t.mock.method(allocator, 'isMountedWorkspaceActive', query => {
+          const current = active(query);
+          if (current) checked.resolve();
+          return current;
+        });
+      } else {
+        policy.skills = [{ name: policy.skillContext.runbook, get content() {
+          checked.resolve();
+          return '发布说明';
+        } }];
+      }
+      const pending = select();
+      await checked.promise;
+      if (change === 'unchanged') {
+        assert.deepEqual((await pending).skills.map(skill => skill.name), ['superjarvis-self-update']);
+        return;
+      }
+      let release;
+      if (change === 'demotion') grant('read-verify');
+      if (change === 'revocation') release = allocator.unmountTicketSlots(input.ticketDir);
+      if (change === 'detach') detach();
+      try {
+        await assert.rejects(pending, runbookDenied);
+      } finally {
+        await release;
+      }
+      await assert.rejects(select(), runbookDenied);
+    });
+  }
+}
+
+test('release runbook selection checks permission before returning to a two-argument caller', async t => {
+  const { sessionSkills } = await import('./native-host.mjs');
+  const { host, policy, grant } = await releasePrompt(t);
+  const result = await sessionSkills(host, policy);
+  assert.deepEqual(Object.keys(result).sort(), ['reserved', 'selectedSkills', 'skills']);
+  assert.deepEqual(result.skills.map(skill => skill.name), ['superjarvis-self-update']);
+  policy.skills = [{ name: policy.skillContext.runbook, get content() {
+    grant('read-verify');
+    return '发布说明';
+  } }];
+  await assert.rejects(sessionSkills(host, policy), runbookDenied);
+});
+
+test('release runbook selection rejects a manager detached during the initial workspace lookup', async t => {
+  const { sessionSkills } = await import('./native-host.mjs');
+  const { host, policy, detach } = await releasePrompt(t);
+  const pending = sessionSkills(host, policy);
+  detach();
+  await assert.rejects(pending, runbookDenied);
+});
 
 test('native workspace prompts distinguish writable local slots from inherited read-only Git access', { skip: !available, timeout: 30000 }, async t => {
   const f = await nativeFixture(t);
@@ -1027,7 +1804,7 @@ test('new native Sessions use the original controller and workspace account with
   assert.equal(f.observed.findLast(event => event.kind === 'restored' && event.sessionId === originalId).inboxEmpty, true);
   assert.ok(f.store.get(f.transport.cursorKey) >= f.host.bindings.get(originalId).restoredSeq, 'ensure returns only after the actual owner acknowledged restoration');
   assert.deepEqual(f.controllerCalls.find(call => call.type === 'create'), { type: 'create', sessionId: originalId,
-    workspaceId: workspace.id, agentPreset: 'dsh-superagent-worker' });
+    workspaceId: workspace.id, agentPreset: WORKER_PRESET });
   assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'model/selection').length, 1);
 });
 
@@ -1035,8 +1812,8 @@ test('a verified already-live blank Session is initialized and attached while la
   const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] });
   const { sessionId, role, cwd } = f.policy();
   f.host.journal.bind({ id: sessionId, role, cwd: realpathSync.native(cwd) });
-  const handle = await f.ctx.agents.create({ sessionId, meta: { cwd, agentPreset: 'dsh-superagent-worker' },
-    agentOptions: f.config.model, setup: scope => f.ctx.agentPresets.mount(scope, 'dsh-superagent-worker') });
+  const handle = await f.ctx.agents.create({ sessionId, meta: { cwd, agentPreset: WORKER_PRESET },
+    agentOptions: f.config.model, setup: scope => f.ctx.agentPresets.mount(scope, WORKER_PRESET) });
   f.beforeClose(() => handle.dispose());
   assert.equal(handle.agent.session.snapshotEvents().some(event => event.type === 'model/selection'), false);
   await f.ensure();
@@ -1101,7 +1878,7 @@ test('the original role preset is restored before first use and unknown presets 
   const f = await nativeFixture(t, { role: 'orchestrator', inherited: ['pwsh'], local: [], allowedTools: ['pwsh'] }); await f.ensure();
   const agent = f.ctx.agents.get(f.policy().sessionId);
   await f.ctx.agentPresets.select(agent, 'standard');
-  assert.equal(f.ctx.agentPresets.presetForSession(agent.session), 'dsh-superagent-router');
+  assert.equal(f.ctx.agentPresets.presetForSession(agent.session), ROUTER_PRESET);
   assert.equal((await f.execute('pwsh', { command: 'Write-Output 1' })).isError, false);
   const originalPreset = f.ctx.agentPresets.presetForSession;
   f.ctx.agentPresets.presetForSession = () => { throw new Error('Preset projection unavailable'); };
