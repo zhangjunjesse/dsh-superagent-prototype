@@ -9,7 +9,8 @@ import { assertCoordinateFields, collectWorkAssetScopes, normalizeAssetBranches,
   PROJECTS_MATTERS_SETTING_ID } from '../projects-matters.mjs';
 import { ensureBareHub, gitRun, syncLocalRepo, syncRemoteRepo, RepoRegistry, WarmSlotPool, withFileLock,
   resolveCredentialToken, redactCredentialSecrets } from '../workspace-hub/index.mjs';
-import { deliveredCheckpoints, remoteGrantScope, restrictRemoteGrant } from '../workspace-hub/shared-task-store.mjs';
+import { remoteRefKey } from '../workspace-hub/bare-hub.mjs';
+import { deliveredCheckpoints, hasWorkspaceRevision, remoteGrantScope, restrictRemoteGrant } from '../workspace-hub/shared-task-store.mjs';
 import { evaluateRepoPermission } from '../workspace-hub/repo-registry.mjs';
 import { createWorkerRepoShims } from './host-repo-broker.mjs';
 import { leaseFile, registerTicketWorkspace } from './worker-execution.mjs';
@@ -133,9 +134,47 @@ function encodeCoordinates(codeCoordinates) {
   return encoded;
 }
 
-function revisionCoordinate(lease, headSha, treeSha) {
-  const { repoId, alias, slug, coordinate, commitSha } = lease;
-  return { repoId, alias, ...(slug && { slug }), baseSha: coordinate?.baseSha ?? commitSha, headSha, treeSha };
+function revisionCoordinate(lease, headSha, treeSha, baseSha = lease.coordinate?.baseSha ?? lease.commitSha) {
+  const { repoId, alias, slug } = lease;
+  return { repoId, alias, ...(slug && { slug }), baseSha, headSha, treeSha };
+}
+
+async function isAncestor(hub, ancestor, descendant) {
+  try {
+    await gitRun(hub, ['merge-base', '--is-ancestor', ancestor, descendant]);
+    return true;
+  } catch (error) {
+    if (typeof error?.code === 'number') return false;
+    throw error;
+  }
+}
+
+async function validPublishedBase(hub, candidate, headSha, initialBaseSha) {
+  if (!oid.test(candidate) || candidate === headSha) return false;
+  const commit = (await gitRun(hub, ['rev-parse', '--verify', candidate + '^{commit}']).catch(() => '')).trim();
+  return commit === candidate && (initialBaseSha === undefined || await isAncestor(hub, initialBaseSha, candidate))
+    && await isAncestor(hub, candidate, headSha);
+}
+
+const registeredUpstream = repoId => 'refs/sj-upstream/' + hash(repoId) + '/';
+
+async function upstreamMergeBase(hub, lease, headSha) {
+  const { baseBranch, registered, repoId, remoteUrl, userLocalPath } = lease;
+  if (!baseBranch) return;
+  let ref;
+  if (registered) ref = registeredUpstream(repoId) + baseBranch;
+  else if (remoteUrl) ref = 'refs/sj-upstream/' + remoteRefKey(hub, remoteUrl) + '/' + baseBranch;
+  else if (userLocalPath) ref = 'refs/sj-local/' + baseBranch;
+  else return;
+  try { await gitRun(hub, ['check-ref-format', ref]); }
+  catch (error) { if (typeof error?.code === 'number') return; throw error; }
+  const upstreamTip = (await gitRun(hub, ['rev-parse', '--verify', ref + '^{commit}']).catch(() => '')).trim();
+  if (!oid.test(upstreamTip)) return;
+  // rev-parse also tries refs/heads/<ref>. Only the exact host ref counts.
+  const fetched = (await gitRun(hub, ['show-ref', '--verify', '--hash', ref]).catch(() => '')).trim();
+  if (fetched !== upstreamTip) return;
+  const mb = (await gitRun(hub, ['merge-base', upstreamTip, headSha]).catch(() => '')).trim();
+  if (oid.test(mb) && !(mb === headSha && headSha !== upstreamTip)) return mb;
 }
 
 // Object IDs have a fixed width in each repository. Check both possible
@@ -410,6 +449,10 @@ function validateRepos(repositories) {
   return repos;
 }
 
+// ProcessManager may spread a result to add allowedProjectIds. Its repositories
+// array survives that copy. Neither key adds anything to the IPC payload.
+const preparedMounts = new WeakMap();
+
 // The stable directory, its current lease and any paused work are independent.
 // Checkpoints are bound to the ticket in hub.sqlite. A Worker cannot select a
 // restore ref, change its own role or redirect a future mount by editing JSON.
@@ -533,9 +576,13 @@ export class WorkspaceAllocator {
         });
         const shellEnv = Object.fromEntries(Object.entries(lease.env).filter(([key]) =>
           runtimeKeys.has(key) || Object.hasOwn(repo.env ?? {}, key) && !/^GIT_|^SUPERJARVIS_/i.test(key)));
+        const baseBranch = (repo.remoteGrant?.baseBranch ?? repo.defaultBranch)?.replace(/^refs\/heads\//, '');
         const bound = { ...coordinates({ ...lease, repoId, alias, commitSha, repoAccessRole,
           offlineFallback: repo.offlineFallback, warning: repo.warning }), projectKey, workRef, shellEnv,
-          projectId: repo.projectId, slug: repo.slug, coordinate: delivered ?? repo.coordinate,
+          projectId: repo.projectId, slug: repo.slug,
+          coordinate: repo.coordinate?.headSha === commitSha && delivered?.headSha !== commitSha
+            ? repo.coordinate : delivered ?? repo.coordinate,
+          registered: !!repo.registered, remoteUrl: repo.remoteUrl, userLocalPath: repo.userLocalPath, ...(baseBranch && { baseBranch }),
           source: repo.remoteUrl || repo.userLocalPath,
           taskBranch: repo.taskBranch, boundPrBranch: repo.boundPrBranch, login: repo.login,
           runtimePath: lease.env.PATH ?? lease.env.Path ?? process.env.PATH ?? '' };
@@ -643,6 +690,71 @@ export class WorkspaceAllocator {
 
   remountTicketSlots(options) { return this.mountTicketSlots(options); }
 
+  #matchingMount({ ticketDir, instanceId, ticketId, assignmentId }) {
+    const entry = this.#mounted.get(ticketDir);
+    if (!entry || entry.instanceId !== instanceId || entry.ticketId !== ticketId || entry.assignmentId !== assignmentId) return;
+    return entry;
+  }
+
+  #activeMount(entry, lease) {
+    return !!entry && !entry.releasing && !entry.revoked && entry.verify(lease);
+  }
+
+  /**
+   * Check the live assignment and its links, including the interval between
+   * revocation and removal of the persisted slot links.
+   * @param {{ ticketDir: string, instanceId: string, ticketId: string, assignmentId: string,
+   *   workRef: string }} input Identity of the workspace being prepared.
+   * @returns {boolean} Whether the assignment still owns an active checkout.
+   */
+  isMountedWorkspaceActive(input) {
+    const entry = this.#matchingMount(input);
+    return entry?.workRef === input.workRef && this.#activeMount(entry);
+  }
+
+  /**
+   * Check that the exact mount which prepared this result still owns the checkout.
+   * @param {{ workRef?: string, repositories?: string[] }} prepared Local result or its shallow copy.
+   * @param {{ ticketDir: string, instanceId: string, ticketId: string, assignmentId: string,
+   *   workRef: string }} input Current assignment and work identity.
+   * @returns {boolean} Whether this allocator still owns the original active mount.
+   */
+  ownsPreparedWorkspace(prepared, input) {
+    const origin = preparedMounts.get(prepared) ?? preparedMounts.get(prepared?.repositories);
+    return !!origin && origin.allocator === this && origin.entry === this.#mounted.get(input?.ticketDir) &&
+      origin.workRef === input?.workRef && (prepared.workRef === undefined || prepared.workRef === origin.workRef) &&
+      this.isMountedWorkspaceActive(input);
+  }
+
+  /** Return a copy of the original pins, including any preview retained for recovery. */
+  mountedCoordinates(input) {
+    const entry = this.#matchingMount(input);
+    if (!entry) return;
+    const pinned = entry.leases.filter(lease => lease.coordinate).map(({ repoId, coordinate }) =>
+      ({ repoId, baseSha: coordinate.baseSha, headSha: coordinate.headSha }));
+    return pinned.length ? pinned : undefined;
+  }
+
+  /**
+   * Resolve the task base for the host's checkout using the same evidence as publication.
+   * @param {{ ticketDir: string, instanceId: string, ticketId: string, assignmentId: string,
+   *   repoId: string, headSha: string }} input Mounted assignment, repository and checkout commit.
+   * @returns {Promise<string | null | undefined>} A verified base, undefined when no pin belongs
+   *   to this mount, or null when a pinned checkout has no trustworthy comparison.
+   */
+  async resolveMountedBaseSha(input) {
+    const entry = this.#matchingMount(input);
+    const lease = entry?.leases.find(row => row.repoId === input.repoId);
+    if (!lease?.coordinate) return undefined;
+    const { headSha } = input;
+    if (headSha !== lease.commitSha || !oid.test(headSha) || !this.#activeMount(entry, lease)) return null;
+    const hub = join(this.store.dataRoot, 'repos', lease.projectKey + '.git');
+    const { baseSha } = await this.#publicationRange(hub, entry, lease, headSha);
+    if (this.#matchingMount(input) !== entry || !this.#activeMount(entry, lease)) return null;
+    if (baseSha === headSha && (lease.coordinate.headSha !== headSha || lease.coordinate.baseSha !== headSha)) return null;
+    return baseSha;
+  }
+
   // The host rechecks this binding before each individual supply read. Never
   // use the caller's directory, manifest or a stale copy of a released lease.
   supplyCheckout({ instanceId, ticketId, assignmentId, repoId, headSha }) {
@@ -658,7 +770,7 @@ export class WorkspaceAllocator {
 
   #publicationEntry(input) {
     const entry = this.#mounted.get(input.ticketDir);
-    if (!entry || entry.releasing || entry.revoked || !entry.verify() ||
+    if (!this.#activeMount(entry) ||
         ['instanceId','ticketId','assignmentId','workRef'].some(key => !input[key] || entry[key] !== input[key]))
       throw new Error('无法核对工单和当前工作目录，请重新打开工单。');
     return entry;
@@ -1050,7 +1162,141 @@ export class WorkspaceAllocator {
     return { managed: true, checkpoints, codeCoordinates };
   }
 
-  async #publish({ workRef, mountId }, lease, checkpoint, revisions) {
+  #observedBases(entry, lease) {
+    const { workRef, instanceId, assignmentId } = entry;
+    const { db } = this.store;
+    if (!assignmentId || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_operations'").get()) return [];
+    const rows = db.prepare(`SELECT expectedAfterJson, resultJson FROM external_operations
+      WHERE workRef=? AND repoId=? AND orgId=? AND assignmentId=?
+        AND kind IN ('git_push', 'gh_pr_create', 'gh_pr_edit') AND state='observed' ORDER BY rowid DESC`)
+      .all(workRef, lease.repoId, instanceId, assignmentId);
+    const observed = [];
+    for (const { expectedAfterJson, resultJson } of rows) {
+      let after;
+      try { after = JSON.parse(expectedAfterJson); } catch { continue; }
+      if (typeof after?.baseSha !== 'string' || !oid.test(after.baseSha) || typeof after.base !== 'string') continue;
+      const opBase = after.base.replace(/^refs\/heads\//, '');
+      if (!opBase || lease.baseBranch && opBase !== lease.baseBranch) continue;
+      // The number assigned on creation is normally only in the observed result.
+      let result;
+      try { result = resultJson ? JSON.parse(resultJson) : undefined; } catch {}
+      const rawPr = result?.number ?? result?.evidence?.number ?? result?.prNumber ?? result?.evidence?.prNumber
+        ?? after.number ?? after.prNumber;
+      const prNumber = rawPr != null && rawPr !== '' && Number.isSafeInteger(Number(rawPr)) && Number(rawPr) > 0
+        ? Number(rawPr) : undefined;
+      observed.push({ headSha: after.headSha, baseSha: after.baseSha, prNumber });
+    }
+    return observed;
+  }
+
+  async #resolvePublishedBaseSha(hub, entry, lease, headSha, initialBaseSha) {
+    const observed = this.#observedBases(entry, lease);
+    const validBase = candidate => validPublishedBase(hub, candidate, headSha, initialBaseSha);
+    // An edit for this head can explicitly restore the original base.
+    for (const row of observed) {
+      if (row.headSha === headSha && await validBase(row.baseSha)) return row.baseSha;
+    }
+    // Only a valid observation supersedes older operations on the same PR
+    // or commit. A reset supersedes them even when it adds no forward base.
+    const seenHeads = new Set(), seenPrs = new Set(), kept = [];
+    for (const row of observed) {
+      if (row.headSha === headSha) continue;
+      const hasHead = typeof row.headSha === 'string' && oid.test(row.headSha);
+      if (hasHead && !await isAncestor(hub, row.headSha, headSha)) continue;
+      // A superseded PR observation still links its head to an older push,
+      // and an already superseded head can identify an older PR.
+      if (row.prNumber != null && seenPrs.has(row.prNumber)) {
+        if (hasHead) seenHeads.add(row.headSha);
+        continue;
+      }
+      if (hasHead && seenHeads.has(row.headSha)) {
+        if (row.prNumber != null) seenPrs.add(row.prNumber);
+        continue;
+      }
+      if (!await validBase(row.baseSha)) continue;
+      if (hasHead) seenHeads.add(row.headSha);
+      if (row.prNumber != null) seenPrs.add(row.prNumber);
+      kept.push({ baseSha: row.baseSha, headSha: row.headSha, hasHead });
+    }
+    // A reset also supersedes PR-less pushes on its ancestry. Keep independent
+    // lines of a merge and observations without a comparable head.
+    const maximal = [];
+    for (const record of kept) {
+      let superseded = false;
+      if (record.hasHead) {
+        for (const other of kept) {
+          if (other.hasHead && other.headSha !== record.headSha && await isAncestor(hub, record.headSha, other.headSha)) {
+            superseded = true;
+            break;
+          }
+        }
+      }
+      if (!superseded) maximal.push(record);
+    }
+    const forward = maximal.filter(row => row.baseSha !== initialBaseSha).map(row => row.baseSha);
+    const upstream = await upstreamMergeBase(hub, lease, headSha);
+    let best = upstream && upstream !== initialBaseSha && await validBase(upstream) ? upstream : undefined;
+    for (const candidate of forward) {
+      if (!best || (best !== candidate && await isAncestor(hub, best, candidate))) best = candidate;
+    }
+    return best ?? initialBaseSha;
+  }
+
+  async #restoredBaseSha(hub, entry, lease, headSha, history, readOnly) {
+    // The preview base belongs to a different history. Check the restored
+    // commit itself before reusing a comparison from an older publication.
+    if (!readOnly) {
+      for (const row of this.#observedBases(entry, lease)) {
+        if (row.headSha === headSha && await validPublishedBase(hub, row.baseSha, headSha))
+          return { baseSha: row.baseSha, exactObserved: true };
+      }
+    }
+    for (const row of history.toReversed()) {
+      const base = row.taskBaseSha ?? row.baseSha;
+      if (oid.test(base) && base !== headSha && await isAncestor(hub, base, headSha))
+        return { baseSha: base, exactObserved: false };
+    }
+    if (!readOnly) {
+      const mb = await upstreamMergeBase(hub, lease, headSha);
+      if (mb && mb !== headSha && await isAncestor(hub, mb, headSha)) return { baseSha: mb, exactObserved: false };
+    }
+    return { baseSha: headSha, exactObserved: false };
+  }
+
+  /** Resolve the full task comparison and, only when needed, the base of the new revision. */
+  async #publicationRange(hub, entry, lease, headSha) {
+    const { commitSha, coordinate, projectKey } = lease;
+    const readOnly = lease.repoAccessRole === 'read-verify';
+    let initialBaseSha = coordinate?.baseSha ?? commitSha;
+    const followsCheckout = headSha === commitSha || await isAncestor(hub, commitSha, headSha);
+    // Follow the restored checkout through later commits. Edits continuing
+    // the preview itself still belong to the preview's base.
+    const restoreCheckout = coordinate && coordinate.headSha !== commitSha
+      ? followsCheckout && (headSha === commitSha || !await isAncestor(hub, coordinate.headSha, headSha))
+      : headSha === commitSha && initialBaseSha !== commitSha && !await isAncestor(hub, initialBaseSha, commitSha);
+    if (restoreCheckout) {
+      const history = this.store.listRevisions(entry.workRef).filter(row =>
+        row.kind === 'git-tree' && row.repoKey === projectKey && row.headSha === commitSha);
+      const { baseSha, exactObserved } = await this.#restoredBaseSha(hub, entry, lease, commitSha, history, readOnly);
+      if (headSha === commitSha) {
+        if (readOnly || baseSha === headSha || (!exactObserved && history.length)) return { baseSha };
+        return { baseSha, publishBaseSha: baseSha };
+      }
+      // With no earlier comparison the restored checkout itself is the
+      // starting point for new work. The preview may be on another branch.
+      initialBaseSha = baseSha;
+    }
+    const baseSha = readOnly ? initialBaseSha : await this.#resolvePublishedBaseSha(hub, entry, lease, headSha, initialBaseSha);
+    if (headSha === commitSha && baseSha === initialBaseSha) return { baseSha };
+    // Only an uninterrupted chain can describe this revision as an increment
+    // from the mounted commit. A rebase may have replaced it altogether.
+    const commitIsAncestor = baseSha === initialBaseSha && followsCheckout
+      && (initialBaseSha === commitSha || await isAncestor(hub, initialBaseSha, commitSha));
+    return { baseSha, publishBaseSha: commitIsAncestor ? commitSha : baseSha };
+  }
+
+  async #publish(entry, lease, checkpoint, revisions) {
+    const { workRef, mountId } = entry;
     const { projectKey, commitSha, wipRef, wipCommitSha, alias, repoId } = checkpoint;
     const hub = join(this.store.dataRoot, 'repos', projectKey + '.git');
     // A clean, committed checkout keeps the producer's real Git commit. An
@@ -1064,18 +1310,22 @@ export class WorkspaceAllocator {
       headSha: readOnly ? commitSha : headTree === savedTree ? head : wipCommitSha,
     });
     const treeSha = (await gitRun(hub, ['rev-parse', headSha + '^{tree}'])).trim();
-    const result = revisionCoordinate(lease, headSha, treeSha);
-    if (headSha === commitSha) {
+    const { baseSha: effectiveBaseSha, publishBaseSha } = await this.#publicationRange(hub, entry, lease, headSha);
+    const result = revisionCoordinate(lease, headSha, treeSha, effectiveBaseSha);
+    if (publishBaseSha === undefined) {
       const prior = lease.coordinate;
-      const coordinate = prior?.treeSha && prior.headSha === headSha && prior.treeSha === treeSha ? prior : result;
+      const coordinate = prior?.baseSha === effectiveBaseSha && prior.headSha === headSha && prior.treeSha === treeSha
+        ? prior : result;
       return { coordinate, snapshot };
     }
-    const changed = (await gitRun(hub, ['diff', '--name-only', '-z', commitSha, headSha, '--'])).split('\0').filter(Boolean);
+    const parentRevSha = publishBaseSha;
+    const changed = (await gitRun(hub, ['diff', '--name-only', '-z', publishBaseSha, headSha, '--'])).split('\0').filter(Boolean);
     if (changed.some(name => /(^|\/)(node_modules|\.venv|venv|playwright-report|test-results|\.sj-runtime|\.env(?:\..*)?)(\/|$)|\.sqlite[^/]*$/i.test(name)))
       throw new Error('有本机配置、依赖或测试数据，已保存改动，请检查后再交付。');
-    if (!this.store.listRevisions(workRef).some(row => row.repoKey === projectKey && row.headSha === headSha && row.baseSha === commitSha)) {
-      const revision = await this.store.publishRevision({ workRef, repoKey: projectKey, kind: 'git-tree', alias, baseSha: commitSha,
-        parentRevSha: commitSha, taskBaseSha: lease.coordinate?.baseSha ?? commitSha, stageOnly: !!revisions, headSha, treeSha,
+    const version = { repoKey: projectKey, headSha, baseSha: publishBaseSha, taskBaseSha: effectiveBaseSha };
+    if (!hasWorkspaceRevision(this.store.listRevisions(workRef), version)) {
+      const revision = await this.store.publishRevision({ workRef, ...version, kind: 'git-tree', alias,
+        parentRevSha, stageOnly: !!revisions, treeSha,
         changedFiles: changed, sourceBinding: { mountId, repoId, alias, projectId: lease.projectId, sourceKey: projectKey } });
       if (revisions) revisions.push(revision);
     }
@@ -1092,12 +1342,17 @@ export class WorkspaceAllocator {
       // edit must remount its saved trees, never reuse the detached paths.
       if (prior.checkpoints && prior.released?.size === prior.leases.length)
         await this.unmountTicketSlots(ticketDir, { assignmentId });
-      else if (!prior.verify()) throw new Error('仓库仍在被其他任务使用。');
     }
     if (!this.#mounted.has(ticketDir)) await this.mountTicketSlots({ ...input, signal });
-    const { leases, workRef } = this.#mounted.get(ticketDir);
-    return { managed: true, workRef, ...branchBindings(leases),
+    if (!this.isMountedWorkspaceActive(input)) throw new Error('仓库或权限已变化，请重新核对本次改动。');
+    const entry = this.#mounted.get(ticketDir);
+    const { leases, workRef } = entry;
+    const prepared = { managed: true, workRef, ...branchBindings(leases),
       repositories: leases.length > 1 ? ['repo', ...leases.map(item => 'repos/' + item.alias)] : ['repo'] };
+    const origin = { allocator: this, entry, workRef };
+    preparedMounts.set(prepared, origin);
+    preparedMounts.set(prepared.repositories, origin);
+    return prepared;
   }
 
   // These operations share the native lifecycle's tracked workspace channel.
@@ -1318,7 +1573,7 @@ function selectedProjects(runtime, command, orgNodes, registry) {
 // A remote-only project also needs an authenticated fetch before a slot
 // exists. This temporary read grant is never given to the Worker.
 async function fetchRegistered(hub, repo, broker, context, pinned) {
-  const prefix = 'refs/sj-upstream/' + hash(repo.repoId) + '/';
+  const prefix = registeredUpstream(repo.repoId);
   const cachedRef = prefix + (repo.defaultBranch ?? 'HEAD');
   await gitRun(hub, ['check-ref-format', cachedRef]);
   return withFileLock(join(hub, 'fetch.lock'), async () => {

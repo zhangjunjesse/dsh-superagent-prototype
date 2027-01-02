@@ -37,6 +37,8 @@ export interface DelegationBinding {
   commands: Record<string, { request: DelegationRequest; inputId?: string; settled?: boolean; rejected?: boolean; superseded?: true;
     appendAttempt?: 'queued' | 'sent' | 'terminal-conflict' }>;
   snapshot?: DelegationSnapshot; reportHash?: string; question?: { parentId: string; childId: string }; error?: string;
+  /** Only the local submit check can set this. Transport errors may quote arbitrary text. */
+  preflightBlocked?: string;
   retryAt?: number; failures?: number; submitAttempted?: boolean;
   reviewId?: string;
   /** Durable cleanup proof is separate from the result being judged; stopping execution does not rewrite its evidence. */
@@ -113,7 +115,20 @@ const TRANSPORT_UNAVAILABLE = 'Child connection or command outcome is unavailabl
 const INPUT_PENDING = 'Child completed before the newer input was admitted; review the result and pending request.'
 const TOOLS_UNAVAILABLE = '部门执行权限已变更，缺少任务所需的工具，尚未提交该部门的任务。'
 const PREFLIGHT_BLOCKED = '拉取请求还没通过检查，暂时不能交给独立测试或质量审核。请核对目标分支、提交、合并冲突、自动检查和研发自测记录后重试。'
+function formatPreflightBlocked(reason?: string): string {
+  return reason ? `${PREFLIGHT_BLOCKED}（${reason}）` : PREFLIGHT_BLOCKED
+}
+function isPreflightBlocked(summary?: string): boolean {
+  return typeof summary === 'string' && (summary === PREFLIGHT_BLOCKED || summary.startsWith(`${PREFLIGHT_BLOCKED}（`))
+}
+function activePreflightBlock(entries: readonly { name: BindingKey; row: Binding }[], excludeName?: BindingKey): string | undefined {
+  return entries.map(({ name, row }) => name !== excludeName && !row.stopped && !row.replacement
+    && !row.handoff && !row.snapshot?.ticketId ? row.preflightBlocked : undefined).find(Boolean)
+}
+/** Marks a local preflight block so transport errors with matching text cannot masquerade as preflight failures. */
+class PreflightBlockedError extends Later {}
 type PreflightRead = { context: string; candidates: CandidateObservation[]; authors: Set<string>; producerDigest: string }
+type PreflightResult = { ok: true; candidates: Assignment['verificationCandidates'] | undefined } | { ok: false; reason?: string }
 type Coordinates = NonNullable<TaskMaterialBundle['codeCoordinates']>
 const NO_CHILD_TICKET = 'The failed child has no receiving ticket. Its pending input could not be delivered.'
 function parallelSection(snapshot: DelegationSnapshot) {
@@ -599,7 +614,9 @@ export class DelegationExecutor {
    * Match the host's current published targets to an independent handoff,
    * registered grant or original dispatch. A bare subscription is not proof. */
   private publishedTargets(ticket: Ticket, observation: PreflightRead, coordinates?: Coordinates) {
-    const published = VerificationTargetsSchema.parse(observation.candidates.map(candidate => candidate.target))
+    const parsed = VerificationTargetsSchema.safeParse(observation.candidates.map(candidate => candidate.target))
+    if (!parsed.success) return
+    const published = parsed.data
     const assigned = [...ticket.completionPolicy?.requiredPulls ?? [], ...ticket.pullGrants ?? []]
     const changed = coordinates?.filter(c => c.prNumber || c.baseSha !== c.headSha) ?? []
     if (changed.some(c => published.filter(t => t.repoId === c.repoId
@@ -611,24 +628,30 @@ export class DelegationExecutor {
   }
   /** Re-read the exact owner inside the binding/submit transaction. One bad PR stops the entire group. */
   private checkPreflight(ticket: Ticket, assignment: Assignment, targets: string[], observation: PreflightRead | undefined,
-    coordinates?: Coordinates, pending?: DelegationRequest): Assignment['verificationCandidates'] | false {
+    coordinates?: Coordinates, pending?: DelegationRequest): PreflightResult {
     try {
       if (targets.length === 1 && documentWork(this.dispatchWork(ticket, assignment, targets[0]!, pending))
-        && !documentCoordinates(coordinates)) return false
-      if (!this.needsPreflight(ticket, targets, pending)) return observation || assignment.verificationCandidates ? false : undefined
+        && !documentCoordinates(coordinates)) return { ok: false }
+      if (!this.needsPreflight(ticket, targets, pending))
+        return observation || assignment.verificationCandidates ? { ok: false } : { ok: true, candidates: undefined }
       if (!observation || observation.context !== completionContext(ticket) || assignment.execution?.userCancelled
-        || observation.producerDigest !== fingerprint(this.businessProducers(ticket))) return false
+        || observation.producerDigest !== fingerprint(this.businessProducers(ticket)))
+        return { ok: false, reason: '拉取请求检查记录已过期或与当前分工不一致' }
+      const mismatch: PreflightResult = { ok: false, reason: '拉取请求记录与当前任务目标或负责部门不一致' }
       const expected = ticket.joinBarrier?.length ? ticket.joinBarrier : this.publishedTargets(ticket, observation, coordinates)
-      if (!expected?.length || observation.candidates.length !== expected.length) return false
+      if (!expected?.length || observation.candidates.length !== expected.length) return mismatch
       const verifier = (id: string) => expected.some(t => t.qaInstanceId === id || t.reviewInstanceId === id)
-      if (!targets.some(verifier) || targets.some(id => !verifier(id) && (!ticket.joinBarrier?.length || this.verificationRole(ticket, id)))) return false
+      if (!targets.some(verifier) || targets.some(id => !verifier(id) && (!ticket.joinBarrier?.length || this.verificationRole(ticket, id)))) return mismatch
       const matches = (item: { repoId: string; prNumber: number }) =>
         expected.some(t => t.repoId === item.repoId && t.prNumber === item.prNumber)
       if (new Set(expected.map(t => JSON.stringify([t.repoId, t.prNumber]))).size !== expected.length
         || ticket.completionPolicy?.requiredPulls.some(item => !matches(item))
         || ticket.pullGrants?.some(item => !matches(item))
-        || trackedPulls(ticket).some(item => item.follow.closed || !matches(item))
-        || coordinates?.some(c => c.prNumber && !matches({ repoId: c.repoId, prNumber: c.prNumber }))) return false
+        || trackedPulls(ticket).some(item => item.follow.closed || !matches(item))) return mismatch
+      const coordinateMismatch: PreflightResult = { ok: false, reason: '交接的代码基线或提交版本与拉取请求不一致，请同步最新目标分支并重新交付' }
+      if (coordinates?.some(c => c.prNumber ? !matches({ repoId: c.repoId, prNumber: c.prNumber })
+        : c.baseSha !== c.headSha && !expected.some(t => t.repoId === c.repoId))) return coordinateMismatch
+      const pinnedMismatch: PreflightResult = { ok: false, reason: '候选版本与已固定的验证版本不一致' }
       const bindings = []
       for (const target of expected) {
         const actors = [target.authorInstanceId, target.qaInstanceId, target.reviewInstanceId]
@@ -636,19 +659,36 @@ export class DelegationExecutor {
           c.target.repoId === target.repoId && c.target.prNumber === target.prNumber)
         if (!candidate || candidate.mergedCommit || candidate.merge || candidate.released
           || typeof target.isSelfRepo !== 'boolean' || new Set(actors).size !== actors.length
-          || actors.some(id => !VerificationReferenceSchema.safeParse(id).success)) return false
-        const binding = checkPullPreflight({ ...ticket, joinBarrier: expected }, candidate)
-        if (!revalidateCandidate(binding, candidate.currentRemoteState)
-          || coordinates?.some(c => c.repoId === binding.repoId && (c.prNumber === undefined || c.prNumber === target.prNumber)
-            && (c.baseSha !== binding.baseSha || c.headSha !== binding.headSha))) return false
+          || actors.some(id => !VerificationReferenceSchema.safeParse(id).success))
+          return { ok: false, reason: '拉取请求或负责部门信息不完整' }
+        let binding
+        try {
+          binding = checkPullPreflight({ ...ticket, joinBarrier: expected }, candidate)
+        } catch (error) {
+          if (error instanceof Error && error.message.includes('候选版本与开始独立验证时不同')) return pinnedMismatch
+          return { ok: false, reason: '拉取请求状态、合并冲突、自动检查或研发自测记录尚未满足要求' }
+        }
+        const remote = candidate.currentRemoteState
+        if (!revalidateCandidate(binding, remote)) {
+          const currentBase = remote?.currentBaseSha ?? remote?.baseSha
+          const onlyBaseChanged = !!remote && remote.repoId === binding.repoId && remote.baseRef === binding.baseRef
+            && remote.headSha === binding.headSha && remote.candidateTreeSha === binding.candidateTreeSha
+            && remote.acceptanceSpecDigest === binding.acceptanceSpecDigest
+            && currentBase !== binding.baseSha
+            && (remote.baseSha === undefined || remote.baseSha === currentBase || remote.baseSha === binding.baseSha)
+          return { ok: false, reason: onlyBaseChanged ? '目标分支已有新提交，请先同步最新目标分支并更新拉取请求'
+            : '拉取请求的提交版本或内容已变化，请重新核对候选版本' }
+        }
+        if (coordinates?.some(c => c.repoId === binding.repoId && (c.prNumber === undefined || c.prNumber === target.prNumber)
+          && (c.baseSha !== binding.baseSha || c.headSha !== binding.headSha))) return coordinateMismatch
         bindings.push({ ...binding, prNumber: target.prNumber })
       }
-      if (assignment.verificationCandidates && fingerprint(assignment.verificationCandidates) !== fingerprint(bindings)) return false
+      if (assignment.verificationCandidates && fingerprint(assignment.verificationCandidates) !== fingerprint(bindings)) return pinnedMismatch
       // Saved with verificationCandidates and the outbound submissions in
       // the same transaction, never on a failed or stale observation.
       if (!ticket.joinBarrier?.length) ticket.joinBarrier = expected
-      return bindings
-    } catch { return false }
+      return { ok: true, candidates: bindings }
+    } catch { return { ok: false } }
   }
   private async admit(ticket: Ticket, assignment: Assignment, signal?: AbortSignal, inspected?: InspectedTools): Promise<void> {
     if (signal?.aborted) throw new Later('Delegation admission is suspended')
@@ -855,16 +895,18 @@ export class DelegationExecutor {
     const contract = pull ? { requirements: inherited?.materialRequirements ?? declaredRequirements ?? [], facts: [] } : rootMaterials
     const bundle = contract && (pull || inherited ? refreshCodeCoordinates(contract, produced?.codeCoordinates) : contract)
     const coordinates = bundle?.codeCoordinates ?? bundle?.requirements.flatMap(item => item.codeCoordinates ?? [])
-    const candidates = this.checkPreflight(ticket, assignment, targetIds, observation, coordinates)
-    if (candidates === false) {
+    const preflight = this.checkPreflight(ticket, assignment, targetIds, observation, coordinates)
+    if (!preflight.ok) {
+      const blockedMessage = formatPreflightBlocked(preflight.reason)
       this.store.afterCommit(() => {
         const current = this.store.tickets.get(ticket.id), active = current && latestAssignment(current)
         if (current && liveTicket(current) && current.decisionId === ticket.decisionId && active?.id === assignment.id
-          && active.state !== 'ended' && !active.execution?.userCancelled && active.report?.summary !== PREFLIGHT_BLOCKED)
-          this.report(current, { state: 'blocked', summary: PREFLIGHT_BLOCKED })
+          && active.state !== 'ended' && !active.execution?.userCancelled && active.report?.summary !== blockedMessage)
+          this.report(current, { state: 'blocked', summary: blockedMessage })
       })
       return
     }
+    const { candidates } = preflight
     if (!inherited && !pull && produced && !saved) this.store.set(taskMaterialBindings(ticket.id), produced)
     const contexts = resolved.map(({ capability, tools }) => {
       const materials = bundle && taskMaterialBundleForTarget(bundle, capability.instanceId, targetIds.length)
@@ -2020,12 +2062,15 @@ export class DelegationExecutor {
     }
 
     if (entries.length < expectedCount || !entries.every(e => isSettled(e.row)) || !this.helpReady(ticket, latestAssignment(ticket)!)) {
+      // A running peer must not hide the reason another verifier cannot start.
+      const blockedSummary = activePreflightBlock(entries)
+      const state = blockedSummary ? 'blocked' : 'waiting'
       const statusSummary = entries.map(e => `${e.row.request.targetInstanceId}: ${e.row.snapshot?.status ?? 'pending'}`).join(', ')
-      const summary = `Parallel child execution in progress (${statusSummary}).`
+      const summary = blockedSummary ?? `Parallel child execution in progress (${statusSummary}).`
       const current = this.store.tickets.get(ticket.id)!, assignment = latestAssignment(current)!, report = assignment.report
-      if (report?.state !== 'waiting' || report.summary !== summary || current.attention
+      if (report?.state !== state || report.summary !== summary || current.attention
         || current.workerHelp?.failureAfterRead !== undefined || assignment.deliveredAt && assignment.deliveredAt > report.at)
-        this.report(current, { state: 'waiting', summary, question: null })
+        this.report(current, { state, summary, question: null })
       return
     }
 
@@ -2502,6 +2547,7 @@ export class DelegationExecutor {
       // Query before every possible submit: a lost acknowledgement never creates another task.
       if (row.stopped && this.missingBeforeSubmit(row, snapshot)) {
         this.store.atomic(() => {
+          delete row.preflightBlocked
           row.snapshot = this.stoppedSnapshot(row, snapshot)
           row.finished = true
           settleStoppedHelp(row)
@@ -2550,13 +2596,15 @@ export class DelegationExecutor {
           if (!row.supply) {
             const assignment = latestAssignment(active)!
             const targets = this.targets(active)
-            const candidates = this.checkPreflight(active, assignment, targets, observation, coordinates, row.request)
-            if (candidates === false) throw new Later(PREFLIGHT_BLOCKED)
+            const preflight = this.checkPreflight(active, assignment, targets, observation, coordinates, row.request)
+            if (!preflight.ok) throw new PreflightBlockedError(formatPreflightBlocked(preflight.reason))
+            const { candidates } = preflight
             if (candidates && !assignment.verificationCandidates) {
               assignment.verificationCandidates = candidates
               this.store.tickets.save(active)
             }
           }
+          delete row.preflightBlocked
           row.submitAttempted = true
           this.store.setIfChanged(name, row)
           return true
@@ -2576,6 +2624,7 @@ export class DelegationExecutor {
         row = reload()
         if (superseded(row)) return
         this.verify(row, snapshot, 'stop')
+        delete row.preflightBlocked
         row.snapshot = snapshot
         this.stoppedSnapshot(row, snapshot)
         row.finished = true
@@ -2642,6 +2691,7 @@ export class DelegationExecutor {
           // Do not mark a late terminal snapshot finished while delivery is suspended.
           const current = row.supply && this.current(row)
           if (current && this.hasTargetConflict(current)) return
+          delete row.preflightBlocked
           this.apply(row, snapshot)
           this.saveBinding(name, row)
           if (row.supply && row.finished) this.coordination?.complete(row)
@@ -2669,14 +2719,23 @@ export class DelegationExecutor {
       if (superseded(latest)) return
       const message = String(error), ticket = this.current(latest)
       const assignment = ticket && latestAssignment(ticket), report = assignment?.report
+      const preflightBlock = error instanceof PreflightBlockedError ? error.message : undefined
+      const siblingPreflight = ticket && assignment ? activePreflightBlock(this.entriesFor(ticket.id, assignment.id), name) : undefined
+      const effectivePreflight = preflightBlock ?? siblingPreflight
+      const summary = effectivePreflight ?? (error instanceof Later && error.message === TOOLS_UNAVAILABLE ? error.message : TRANSPORT_UNAVAILABLE)
+      const priorWasPreflight = report?.state === 'blocked' && isPreflightBlocked(report.summary)
+      const replacePreflight = Boolean(effectivePreflight && report?.summary !== effectivePreflight
+        || !effectivePreflight && priorWasPreflight)
       const preserve = assignment?.resultReviews?.at(-1)?.decision?.kind === 'accept'
-        || report && ['blocked', 'failed'].includes(report.state) && report.summary !== TRANSPORT_UNAVAILABLE
-      if (ticket && !latest.supply && !preserve && latest.error !== message)
-        this.report(ticket, { state: 'blocked', summary: error instanceof Later && [TOOLS_UNAVAILABLE, PREFLIGHT_BLOCKED].includes(error.message)
-          ? error.message : TRANSPORT_UNAVAILABLE })
+        || report && ['blocked', 'failed'].includes(report.state) && report.summary !== TRANSPORT_UNAVAILABLE && !replacePreflight
+      if (ticket && !latest.supply && !preserve && (latest.error !== message || replacePreflight))
+        this.report(ticket, { state: 'blocked', summary })
       delete latest.reportHash
       const failures = (latest.failures ?? 0) + 1
-      this.store.setIfChanged(name, { ...latest, error: message, failures, retryAt: Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) })
+      const updated = { ...latest, error: message, failures, retryAt: Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) }
+      if (preflightBlock !== undefined) updated.preflightBlocked = preflightBlock
+      else delete updated.preflightBlocked
+      this.store.setIfChanged(name, updated)
     } finally {
       if (poll) this.parallelPolls.delete(poll)
     }
