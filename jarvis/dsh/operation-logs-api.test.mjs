@@ -182,6 +182,7 @@ test('usage HTTP inherits login, origin, host, method, no-store and unexpected-e
   for (const [options,status] of [
     [{headers:{'x-test-login':''}},401],[{headers:{origin:'https://external.invalid'}},403],
     [{headers:{host:'external.invalid'}},403],[{headers:{'sec-fetch-site':'cross-site'}},403],
+    ...['POST','PUT','DELETE'].map(method=>[{method,headers:{'x-jarvis-csrf':''}},403]),
     [{method:'POST'},405],[{method:'PUT'},405],[{method:'DELETE'},405],[{method:'HEAD'},405],
   ]) {
     const response=await request(path,options);

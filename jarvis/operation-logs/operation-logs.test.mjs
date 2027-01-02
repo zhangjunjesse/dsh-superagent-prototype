@@ -3985,6 +3985,31 @@ function recordUsage(logs,binding,...events) {
   for (const row of events) assert.ok(logs.sessionEvent(binding,row,false)?.inserted,logs.storageFailure || row.type);
 }
 
+test('a conflicting matter identity cannot label a work trace or change its Token drill-down', async t => {
+  const { logs, db, runtime } = await fixture(t);
+  const workRef = 'JW-scope', trace = 'work:root:' + workRef;
+  const command = { id: 'cmd', operation: 'new', workRef, origin: { conversationId: 'here' } };
+  db.prepare('INSERT INTO commands VALUES (?,?,?,?,?,?)').run(command.id, JSON.stringify(command),
+    'recorded', 1, null, JSON.stringify({ outcome: 'applied', ticketId: 't' }));
+  logs.sources.gateway(db, { organizationId: 'root', organizationName: 'Root' }, 'gateway:root');
+  recordUsage(logs, usageOwner('scope', { org: 'root', refs: { workRef, ticketId: 't' } }), settlement(0, reportedUsage));
+  const current = { id: 'm-1', title: '当前事项', workRefs: [workRef], conversationId: 'here' };
+  const foreign = { ...current, title: '其他事项', conversationId: 'elsewhere' };
+  let matters = [current];
+  runtime.store.setting = () => ({ value: { matters } });
+  const label = async () => (await logs.list({ trace })).traces.find(row => row.traceId === trace).matter;
+  const requests = async () => (await logs.usage({ trace, groupBy: 'request' })).items;
+  assert.equal((await label()).title, current.title);
+  const before = await requests();
+  assert.deepEqual(before.map(row => row.usage.totalTokens), [20]);
+  for (matters of [[current, foreign], [foreign, current]]) {
+    assert.equal(await label(), undefined);
+    assert.deepEqual(await requests(), before);
+  }
+  matters = [current, { ...foreign, id: 'm-2' }];
+  assert.equal((await label()).title, current.title);
+});
+
 test('usage views reuse offline accounting for retries, separate session histories, compaction and shared works',async t=>{
   const {logs}=await fixture(t);
   const worker=usageOwner('first',{session:'again',refs:{ticketId:'case',workRef:'primary'}});
@@ -4068,6 +4093,25 @@ test('usage views reuse offline accounting for retries, separate session histori
   assert.equal(first.usage.reasoningTokens,5);
   const above=await logs.usage({groupBy:'step',minTokens:21});
   assert.deepEqual(above.items,[first],'threshold applies after the two settlements are combined');
+});
+
+test('usage keeps the work owner in a ticket drill-down, even when multiple owners use the same reference',async t=>{
+  const {logs}=await fixture(t);
+  const binding=usageOwner('owner-history',{refs:{ticketId:'case',workRef:'same'}});
+  recordUsage(logs,binding,settlement(0,reportedUsage),settlement(1,reportedZero,{turn:1}));
+  logs.store.linkTurn(binding.sessionId,1,{},'work:another:same',binding.historyId);
+  const query={trace:'ticket:sample:case',workRef:'same'};
+  const groups=await logs.usage(query);
+  assert.deepEqual(groups.items.map(row=>[row.workOrganizationId,row.usage.totalTokens]),[['sample',20],['another',0]]);
+  for (const row of groups.items) {
+    const scope={...query,workOrganizationId:row.workOrganizationId};
+    const requests=await logs.usage({...scope,groupBy:'request'});
+    assert.deepEqual(requests.items.map(item=>item.latestId),[row.latestId]);
+    assert.equal(requests.summary.verifiedTotalTokens,row.usage.totalTokens);
+    assert.equal(requests.allocations.exclusive.requests,1);
+    assert.deepEqual((await logs.usage(scope)).items,[row]);
+  }
+  await assert.rejects(logs.usage({workOrganizationId:'sample'}),{status:400});
 });
 
 test('usage statuses separate missing, anomalous, partial and measured zero, including threshold zero and recent order',async t=>{
@@ -4421,6 +4465,12 @@ test('usage EXPLAIN QUERY PLAN covers the production rankings, thresholds, filte
     t.diagnostic('PLAN '+name+' '+plan.split(' | ').filter(line=>line.includes('USING') && line.includes('usage_')).join(' | '));
   }
   await check({groupBy:'step',historyId:owner.historyId,turn:0,step:0},/usage_history \(history_id=\? AND turn=\? AND step=\?\)/);
+  const request = (await logs.usage({groupBy:'request'})).items[0];
+  assert.deepEqual((await logs.detail(request.latestId)).usageWorkTraces, ['work:sample:main']);
+  const detailPlan = prepare('EXPLAIN QUERY PLAN ' + logs.store.usageIndex.requestWorks.sourceSQL)
+    .all(request.latestId).map(row => row.detail).join(' | ');
+  assert.match(detailPlan, /usage_members_entry \(entry_id=\?\)/);
+  assert.doesNotMatch(detailPlan, /SEARCH g .*\(kind=\?\)/);
 });
 
 test('usage resolves finish and source response IDs independently and never bills conflicting identities',async t=>{
@@ -4631,7 +4681,8 @@ test('usage rejects group and summary overflow, preserves exact single requests,
 });
 
 test('usage bounds reads with a 2876-row backlog, reports partial coverage and completes in collector batches',async t=>{
-  const {logs}=await fixture(t),owner=usageOwner('backlog',{refs:{ticketId:'case',workRef:'main'}});
+  const {logs,db:business}=await fixture(t),owner=usageOwner('backlog',{refs:{ticketId:'case',workRef:'main'}});
+  const businessChanges=()=>business.prepare('SELECT total_changes() AS n').get().n;
   clearTimeout(logs.timer);
   logs.links.atomicPage(()=>{
     for (let seq=0;seq<2876;seq++) recordUsage(logs,owner,settlement(seq,reportedUsage,{step:seq}));
@@ -4648,12 +4699,13 @@ test('usage bounds reads with a 2876-row backlog, reports partial coverage and c
   const page=await logs.list({limit:10});
   assert.equal(page.items.length,10);
   assert.ok(page.coverage.sources.some(row=>row.id==='token-usage' && row.status==='partial'));
-  const remaining=backlog();
+  const remaining=backlog(),beforePendingRead=businessChanges();
   assert.ok(remaining>=2875-16);
   const readStart=performance.now();
   const partial=await logs.usage({groupBy:'request',limit:2});
   t.diagnostic(`usage() with ${remaining} pending rows: ${(performance.now()-readStart).toFixed(2)} ms, processed ${remaining-backlog()}`);
-  assert.ok(backlog()>=remaining-128,'one GET handles at most one bounded batch');
+  assert.equal(businessChanges(),beforePendingRead,'backfill only updates the independent log index');
+  assert.ok(backlog()<remaining && backlog()>=remaining-128,'one GET handles at most one bounded batch');
   assert.ok(partial.items.every(item=>item.complete===false));
   assert.ok(partial.coverage.sources.some(row=>row.id==='token-usage' && row.status==='partial'));
   assert.equal(partial.summary.verifiedTotalTokens,(2876-backlog())*20);
@@ -4665,7 +4717,9 @@ test('usage bounds reads with a 2876-row backlog, reports partial coverage and c
     error=>error.status===409 && error.statsVersion>partial.statsVersion);
   for (let pass=0;pass<5 && backlog();pass++) await logs.refresh();
   assert.equal(backlog(),0);
+  const beforeRead=[businessChanges(),logs.store.changes()];
   const final=await logs.usage({});
+  assert.deepEqual([businessChanges(),logs.store.changes()],beforeRead,'synced reads write neither store');
   assert.equal(final.summary.countedRequests,2876);
   assert.equal(final.summary.verifiedTotalTokens,57520);
   assert.ok(!final.coverage.sources.some(row=>row.id==='token-usage'));
